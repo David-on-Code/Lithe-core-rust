@@ -314,10 +314,12 @@ class Backend {
    * `didSetConfigOption` and `didExit` one at a time, in the order Core sent
    * them: each call waits for the promise of the one before. The handler has
    * `output(lines)`, `prompt(turn, text)` and `decidePermission(turn,
-   * permission, option)`, and may have `promptImages(turn, text, images)`,
-   * `cancel(turn)`, `setConfigOption(option, value)` and `exited(exitCode)`.
-   * A prompt with images, `[{ mimeType, path }]`, reaches `promptImages`;
-   * a handler without it fails that turn.
+   * permission, option)`, and may have `promptAttachments(turn, text,
+   * attachments)`, `cancel(turn)`, `setConfigOption(option, value)` and
+   * `exited(exitCode)`. A prompt with attachments, `[{ type, path, name, uri,
+   * mimeType? }]` in the user's order, reaches `promptAttachments`; a handler
+   * without it gets a prompt of file links in `prompt` as `textWithLinks(text,
+   * attachments)` and fails a turn with an image.
    * `handle` has `id`, `host`, `write(lines)` and `report(events)`. When
    * `start` fails, or a prompt fails, the SDK reports `turnEnded` with reason
    * `failed` for the turn. A later registration replaces the earlier one.
@@ -1121,6 +1123,38 @@ function agentSessionHandle(session, host) {
   });
 }
 
+/**
+ * A prompt attachment as a link in prompt text, `[@name](uri)`, the way ACP
+ * agents name a linked file so the CLI reads it with its own tools.
+ */
+export function attachmentLink(attachment) {
+  return `[@${attachment.name}](${attachment.uri})`;
+}
+
+/**
+ * `text` followed by the link of every attachment, each on its own line,
+ * after a blank line when `text` is not blank. This is how a prompt whose
+ * attachments are all file links reaches `prompt` of a session handler
+ * without `promptAttachments`.
+ */
+export function textWithLinks(text, attachments) {
+  const links = attachments.map(attachmentLink).join('\n');
+  if (text.trim() === '') return links;
+  return links === '' ? text : `${text}\n\n${links}`;
+}
+
+/** One attachment of a `didPrompt`, as Core described it. */
+function promptAttachment(fields, text) {
+  const attachment = {
+    type: fields?.type === 'image' && typeof fields?.mimeType === 'string' ? 'image' : 'file',
+    path: text(fields?.path),
+    name: text(fields?.name),
+    uri: text(fields?.uri),
+  };
+  if (attachment.type === 'image') attachment.mimeType = fields.mimeType;
+  return attachment;
+}
+
 /** Calls the handler method one agent notification is for. */
 async function deliverAgentNotification(handler, method, params, turn) {
   const text = (value) => (typeof value === 'string' ? value : '');
@@ -1128,12 +1162,17 @@ async function deliverAgentNotification(handler, method, params, turn) {
     case AGENT_NOTIFICATIONS.didOutput:
       return handler.output(Array.isArray(params.lines) ? params.lines.map(text) : []);
     case AGENT_NOTIFICATIONS.didPrompt: {
-      const images = Array.isArray(params.images)
-        ? params.images.map((image) => ({ mimeType: text(image?.mimeType), path: text(image?.path) }))
+      const attachments = Array.isArray(params.attachments)
+        ? params.attachments.map((fields) => promptAttachment(fields, text))
         : [];
-      if (images.length === 0) return handler.prompt(turn, text(params.text));
-      if (typeof handler.promptImages !== 'function') throw new Error('agent_images_unsupported');
-      return handler.promptImages(turn, text(params.text), images);
+      if (attachments.length === 0) return handler.prompt(turn, text(params.text));
+      if (typeof handler.promptAttachments === 'function') {
+        return handler.promptAttachments(turn, text(params.text), attachments);
+      }
+      if (attachments.some((attachment) => attachment.type === 'image')) {
+        throw new Error('agent_images_unsupported');
+      }
+      return handler.prompt(turn, textWithLinks(text(params.text), attachments));
     }
     case AGENT_NOTIFICATIONS.didCancel:
       return handler.cancel?.(turn);

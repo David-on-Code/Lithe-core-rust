@@ -177,14 +177,16 @@ pub struct NativeDeclaration {
     /// [`NativeDeclaration::timeout_milliseconds`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_milliseconds: Option<u64>,
-    /// The image types the CLI accepts with a prompt, from
-    /// [`IMAGE_TYPES`]. Empty means the agent takes text only.
+    /// The image types the CLI takes as images in a prompt, from
+    /// [`IMAGE_TYPES`]. Core sends any other attachment, and every attachment
+    /// when this is empty, as a file link.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub image_types: Vec<String>,
 }
 
-/// The image types a prompt may carry. Core reads each image's first bytes
-/// to tell its type, so only types with a fixed signature are listed.
+/// The image types a prompt may carry as images. Core reads each attachment's
+/// first bytes to tell its type, so only types with a fixed signature are
+/// listed.
 pub const IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
 
 impl NativeDeclaration {

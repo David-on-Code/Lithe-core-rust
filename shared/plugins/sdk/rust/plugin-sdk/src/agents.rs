@@ -36,15 +36,52 @@ pub struct AgentSessionStart {
     pub resume: Option<String>,
 }
 
-/// One image of a prompt: the type Core read from the file's first bytes
-/// and the file's absolute path. The file may be gone by the time the
-/// backend reads it, so bound what you read.
+/// One attachment of a prompt, the way an ACP client sends prompt content:
+/// an image of a type the agent declared in `native.imageTypes`, or a link to
+/// any other file or a directory, like ACP's `resource_link`. Core sets no
+/// size limit and hands paths, not bytes; the file may change or be gone by
+/// the time the backend or the CLI reads it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AgentImage {
-    /// `image/png`, `image/jpeg`, `image/gif` or `image/webp`.
-    pub mime_type: String,
-    /// The absolute path of the image file.
+pub struct AgentAttachment {
+    /// The image type Core read from the file's first bytes (`image/png`,
+    /// `image/jpeg`, `image/gif` or `image/webp`) when the attachment is an
+    /// image; `None` for a file link.
+    pub mime_type: Option<String>,
+    /// The absolute path of the file or directory.
     pub path: String,
+    /// The file or directory name.
+    pub name: String,
+    /// The `file:` URI of the path; a directory's ends in `/`.
+    pub uri: String,
+}
+
+impl AgentAttachment {
+    /// Whether Core sent the attachment as an image.
+    pub fn is_image(&self) -> bool {
+        self.mime_type.is_some()
+    }
+
+    /// The attachment as a link in prompt text, `[@name](uri)`, the way ACP
+    /// agents name a linked file so the CLI reads it with its own tools.
+    pub fn link(&self) -> String {
+        format!("[@{}]({})", self.name, self.uri)
+    }
+}
+
+/// `text` followed by the [link](AgentAttachment::link) of every attachment,
+/// each on its own line, after a blank line when `text` is not blank. This
+/// is how a prompt whose attachments are all file links reaches
+/// [`AgentSession::prompt`] unless the session handles attachments itself.
+pub fn text_with_links(text: &str, attachments: &[AgentAttachment]) -> String {
+    let links: Vec<String> = attachments.iter().map(AgentAttachment::link).collect();
+    let links = links.join("\n");
+    if text.trim().is_empty() {
+        links
+    } else if links.is_empty() {
+        text.to_string()
+    } else {
+        format!("{text}\n\n{links}")
+    }
 }
 
 /// The plugin's translation of one native session. Every method runs on
@@ -58,16 +95,23 @@ pub trait AgentSession: Send {
     fn output(&mut self, lines: Vec<String>) -> Result<(), FunctionError>;
     /// The user's prompt for `turn`; write what the CLI expects.
     fn prompt(&mut self, turn: u64, text: String) -> Result<(), FunctionError>;
-    /// The user's prompt for `turn` with images, sent only to an agent whose
-    /// manifest declares `native.imageTypes`; `text` may be empty. Hand each
-    /// image to the CLI in its own form. Fails the turn unless overridden.
-    fn prompt_images(
+    /// The user's prompt for `turn` with the files and images the user
+    /// attached, in the user's order; `text` may be empty. Hand each image to
+    /// the CLI in its own form and name each file link in the text. Unless
+    /// overridden, a prompt whose attachments are all file links reaches
+    /// [`prompt`](Self::prompt) as [`text_with_links`], and a prompt with an
+    /// image fails the turn.
+    fn prompt_attachments(
         &mut self,
-        _turn: u64,
-        _text: String,
-        _images: Vec<AgentImage>,
+        turn: u64,
+        text: String,
+        attachments: Vec<AgentAttachment>,
     ) -> Result<(), FunctionError> {
-        Err(FunctionError::internal("agent_images_unsupported"))
+        if attachments.iter().any(AgentAttachment::is_image) {
+            return Err(FunctionError::internal("agent_images_unsupported"));
+        }
+        let text = text_with_links(&text, &attachments);
+        self.prompt(turn, text)
     }
     /// The user cancelled `turn`.
     fn cancel(&mut self, _turn: u64) -> Result<(), FunctionError> {
@@ -171,7 +215,7 @@ pub(crate) type AgentFactory = Arc<
 /// One notification for a session's worker.
 enum Notice {
     Output(Vec<String>),
-    Prompt(u64, String, Vec<AgentImage>),
+    Prompt(u64, String, Vec<AgentAttachment>),
     Cancel(u64),
     Decide(u64, String, String),
     Configure(String, String),
@@ -246,14 +290,17 @@ impl AgentWorkers {
             methods::AGENTS_DID_PROMPT => Notice::Prompt(
                 turn(&params["turn"]),
                 text(&params["text"]),
-                params["images"]
+                params["attachments"]
                     .as_array()
-                    .map(|images| {
-                        images
+                    .map(|attachments| {
+                        attachments
                             .iter()
-                            .map(|image| AgentImage {
-                                mime_type: text(&image["mimeType"]),
-                                path: text(&image["path"]),
+                            .map(|attachment| AgentAttachment {
+                                mime_type: (attachment["type"] == "image")
+                                    .then(|| text(&attachment["mimeType"])),
+                                path: text(&attachment["path"]),
+                                name: text(&attachment["name"]),
+                                uri: text(&attachment["uri"]),
                             })
                             .collect()
                     })
@@ -348,8 +395,12 @@ fn run(
 fn deliver(handler: &mut dyn AgentSession, notice: Notice) -> Result<(), FunctionError> {
     match notice {
         Notice::Output(lines) => handler.output(lines),
-        Notice::Prompt(turn, text, images) if images.is_empty() => handler.prompt(turn, text),
-        Notice::Prompt(turn, text, images) => handler.prompt_images(turn, text, images),
+        Notice::Prompt(turn, text, attachments) if attachments.is_empty() => {
+            handler.prompt(turn, text)
+        }
+        Notice::Prompt(turn, text, attachments) => {
+            handler.prompt_attachments(turn, text, attachments)
+        }
         Notice::Cancel(turn) => handler.cancel(turn),
         Notice::Decide(turn, permission, option) => {
             handler.decide_permission(turn, permission, option)

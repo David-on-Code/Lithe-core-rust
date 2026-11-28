@@ -414,7 +414,7 @@
               "default": 15000
             },
             "imageTypes": {
-              "description": "The image types the CLI takes with a prompt. Without it the agent takes text only.",
+              "description": "The image types the CLI takes as images in a prompt. Core sends any other attachment, and every attachment to an agent without it, as a file link.",
               "type": "array",
               "uniqueItems": true,
               "items": {

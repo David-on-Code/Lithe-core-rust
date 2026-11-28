@@ -621,13 +621,19 @@ CLI's own session ID when the user resumes one, or nil). Embed
 the same `Write` and `Report` for any session ID, and `Usage(params)` for
 usage totals.
 
-A prompt with images reaches `PromptImages(turn, text, images)` of a
-handler that implements `AgentImagePrompter`; Core sends one only to an
-agent whose manifest declares `native.imageTypes`, and `text` may then be
-empty. Each `AgentImage` has the `MimeType` Core read from the file and its
-absolute `Path`. Hand the images to the CLI in its own form, by path or by
-reading the file with a size bound. A handler without `PromptImages` fails
-the turn.
+A prompt with attachments, the files, folders and images the user picked,
+pasted or dropped, reaches `PromptAttachments(turn, text, attachments)` of a
+handler that implements `AgentAttachmentPrompter`, in the user's order; `text`
+may then be empty. Core describes them the way an ACP client sends prompt
+content and sets no size limit. Each `AgentAttachment` has its absolute
+`Path`, `Name` and `file:` `URI`; `MimeType` is set when it is an image of a
+type the agent declares in `native.imageTypes`, and empty for a link to any
+other file or a folder. Hand an image to the CLI in its own form, by path or
+by reading the file (scale it down when the CLI's model takes smaller images
+instead of failing), and name a file link in the text with `Link()`,
+`[@name](file:///…)`, so the CLI reads it with its own tools. A handler without
+`PromptAttachments` gets a prompt of file links in `Prompt` as
+`lithe.TextWithLinks(text, attachments)` and fails a turn with an image.
 
 - Each session has its own worker. `didStart` makes the session's handler;
   the session's `didOutput`, `didPrompt`, `didCancel`, `didDecidePermission`,

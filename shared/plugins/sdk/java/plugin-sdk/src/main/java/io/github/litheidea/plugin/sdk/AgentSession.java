@@ -8,7 +8,7 @@ import java.util.List;
  * worker, one at a time and in the order Core sent the notifications, so a
  * method may wait for host requests.
  *
- * <p>A failing {@link #prompt} ends its turn: the SDK reports
+ * <p>A failing {@link #prompt} or {@link #promptAttachments} ends its turn: the SDK reports
  * {@code turnEnded} with reason {@code failed}. Other failures are only logged.
  */
 public interface AgentSession {
@@ -19,13 +19,21 @@ public interface AgentSession {
     void prompt(long turn, String text) throws Exception;
 
     /**
-     * The user's prompt for {@code turn} with images, sent only to an agent
-     * whose manifest declares {@code native.imageTypes}; {@code text} may be
-     * empty. Hand each image to the CLI in its own form. Fails the turn unless
-     * overridden.
+     * The user's prompt for {@code turn} with the files and images the user
+     * attached, in the user's order; {@code text} may be empty. Hand each
+     * image to the CLI in its own form and name each file link in the text.
+     * Unless overridden, a prompt whose attachments are all file links reaches
+     * {@link #prompt} as {@link AgentAttachment#textWithLinks}, and a prompt
+     * with an image fails the turn.
      */
-    default void promptImages(long turn, String text, List<AgentImage> images) throws Exception {
-        throw new UnsupportedOperationException("agent_images_unsupported");
+    default void promptAttachments(long turn, String text, List<AgentAttachment> attachments)
+            throws Exception {
+        for (AgentAttachment attachment : attachments) {
+            if (attachment.isImage()) {
+                throw new UnsupportedOperationException("agent_images_unsupported");
+            }
+        }
+        prompt(turn, AgentAttachment.textWithLinks(text, attachments));
     }
 
     /** The user cancelled {@code turn}. Does nothing unless overridden. */
