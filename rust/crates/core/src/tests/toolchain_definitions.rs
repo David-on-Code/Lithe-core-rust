@@ -150,11 +150,13 @@ fn registry_accepts_short_ids_from_any_enabled_plugin() {
     .is_err());
 }
 
-/// Install order and plugin ID must not pick an owner, so a contested ID has none.
+/// Install order and plugin ID must not pick an owner, so differing claims stay unowned.
 #[test]
 fn registry_leaves_a_contested_tool_id_unowned_and_registers_the_rest() {
     let first = manifest("dev.lithe.fixture.first", definition("compiler"));
-    let second = manifest("dev.lithe.fixture.second", definition("compiler"));
+    let mut different = definition("compiler");
+    different["executableLayouts"] = json!([{"path":"bin/other-compiler"}]);
+    let second = manifest("dev.lithe.fixture.second", different);
     let mut third = manifest("dev.lithe.fixture.third", definition("renderer"));
     third["toolDefinitions"]
         .as_array_mut()
@@ -184,11 +186,66 @@ fn registry_leaves_a_contested_tool_id_unowned_and_registers_the_rest() {
     .is_err());
 }
 
+/// Identical normalized short-ID definitions across plugins aggregate into one shared entry.
+#[test]
+fn registry_aggregates_identical_short_tool_definitions_across_plugins() {
+    let first = manifest("dev.lithe.fixture.first", definition("compiler"));
+    let second = manifest("dev.lithe.fixture.second", definition("compiler"));
+    for plugins in [
+        json!([{"manifest":first},{"manifest":second}]),
+        json!([{"manifest":second},{"manifest":first}]),
+    ] {
+        let result = registry(&json!({"plugins":plugins}), validated_manifest_json).unwrap();
+        assert_eq!(result["conflicts"], json!([]));
+        assert_eq!(result["definitions"].as_array().map(Vec::len), Some(1));
+        let entry = &result["definitions"][0];
+        assert_eq!(entry["definition"]["id"], "compiler");
+        assert_eq!(entry["pluginID"], "dev.lithe.fixture.first");
+        assert_eq!(
+            entry["pluginIDs"],
+            json!(["dev.lithe.fixture.first", "dev.lithe.fixture.second"])
+        );
+        let plan = crate::execute_json(
+            &json!({
+                "id": "shared-plan",
+                "command": "toolchains.discoveryPlan",
+                "payload": {
+                    "registry": {"plugins": plugins},
+                    "platform": "macos"
+                }
+            })
+            .to_string(),
+        );
+        let plan: Value = serde_json::from_str(&plan).unwrap();
+        assert_eq!(plan["ok"], true, "{plan}");
+        assert_eq!(
+            plan["data"]["plan"]["tools"][0]["pluginIDs"],
+            json!(["dev.lithe.fixture.first", "dev.lithe.fixture.second"])
+        );
+    }
+    // Any semantic difference still triggers a conflict instead of silently picking one.
+    let mut changed = definition("compiler");
+    changed["version"]["arguments"] = json!(["-v"]);
+    let differing = manifest("dev.lithe.fixture.second", changed);
+    let conflict = registry(
+        &json!({"plugins":[{"manifest":first},{"manifest":differing}]}),
+        validated_manifest_json,
+    )
+    .unwrap();
+    assert_eq!(conflict["definitions"], json!([]));
+    assert_eq!(
+        conflict["conflicts"],
+        json!([{"tool":"compiler","pluginIDs":["dev.lithe.fixture.first","dev.lithe.fixture.second"]}])
+    );
+}
+
 /// A provider that lists a contested tool still registers; only the definition is withheld.
 #[test]
 fn registry_keeps_providers_that_name_a_contested_tool() {
     let first = manifest("dev.lithe.fixture.first", definition("compiler"));
-    let second = manifest("dev.lithe.fixture.second", definition("compiler"));
+    let mut different = definition("compiler");
+    different["displayName"] = json!("Different compiler");
+    let second = manifest("dev.lithe.fixture.second", different);
     let provider = json!({"schemaVersion":0,"id":"dev.lithe.fixture.provider","displayName":"Provider","version":"1.0.0",
         "pluginAPIVersion":0,"requires":{"toolchainProviders":0,"backend":0},
         "vendor":{"id":"org.example","displayName":"Fixture","signatureRequirement":"publisherPackage"},

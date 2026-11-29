@@ -148,12 +148,17 @@ are not a substitute for that adapter. These commands perform no native I/O.
 Every `registry` input is the raw `{plugins:[{manifest}]}` request of the enabled
 plugins, not a previously normalized result. Core revalidates complete production
 manifests; the host supplies no proof of a plugin's origin, and a plugin's own
-claim of one is not read. Output is `{definitions:[{pluginID,definition}],
+claim of one is not read. Output is `{definitions:[{pluginID,pluginIDs?,definition}],
 providers:[{pluginID,version,provider}],conflicts:[{tool,pluginIDs}]}` in stable
 order. A provider row's `version` is its revalidated manifest's
 `requires.toolchainProviders`, never a number claimed by a query response.
 
-A short ID defined by more than one enabled plugin belongs to none of them. Core
+When multiple enabled plugins declare the same short ID with **identical**
+normalized definitions, Core aggregates them into a single `definitions` entry
+whose `pluginID` is the first sorted declaring plugin ID and whose `pluginIDs`
+array lists all sorted declaring plugin IDs (also forwarded to
+`toolchains.discoveryPlan`). When multiple enabled plugins declare the same short
+ID with **differing** normalized definitions, it belongs to none of them: Core
 registers none of those definitions and registers every other definition as
 usual. `conflicts` lists each contested tool once, sorted by `tool`, with the IDs
 of all plugins that defined it, sorted. Ownership is never decided by arrival
@@ -161,11 +166,13 @@ order or by plugin ID order, because a hostile plugin could take a tool by being
 loaded first or by choosing a smaller ID. A contested tool is absent from the
 registry: `discoveryPlan` lists no scans or providers for it, and a consumer that
 resolves it treats it as declared by nobody. A host should tell the user which
-plugins contest the tool; the macOS settings page shows one diagnostic per
+plugins contest the tool; the settings page shows one diagnostic per
 conflict and advises keeping only one of those plugins enabled. Qualified IDs
 cannot be contested, since their prefix is the defining plugin's ID. A repeated
 plugin ID still rejects the whole batch without replacing earlier owners. Limits
-are 128 plugins, 512 aggregate definitions and 256 aggregate providers.
+are 128 plugins, 512 aggregate definitions and 256 aggregate providers. This
+aggregation is compatible within `toolDefinitions: 0` / `1` and introduces no new
+capability version.
 
 ## Provider backend negotiation
 

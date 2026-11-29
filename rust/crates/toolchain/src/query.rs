@@ -507,23 +507,38 @@ fn same_target(known: &FileFact, target: &FileFact, facts: &Facts) -> bool {
         && known.executable == target.executable
 }
 
+/// Distinguishes an observed external directory that simply lacks any matching
+/// executable from an unobserved, escaping, or non-executable path.
+pub(crate) enum InstallationCheckError {
+    MissingExecutable,
+    Unsafe(PluginRejection),
+}
+
+impl From<PluginRejection> for InstallationCheckError {
+    fn from(error: PluginRejection) -> Self {
+        Self::Unsafe(error)
+    }
+}
+
 /// `layout_path` limits the search to one declared executable layout, as an environment
 /// candidate names; otherwise the first present platform layout is selected.
-fn checked_installation(
+fn checked_installation_detail(
     home: &str,
     definition: &Value,
     facts: &Facts,
     roots: &[String],
     layout_path: Option<&str>,
-) -> Validation<Value> {
+) -> Result<Value, InstallationCheckError> {
     let canonical_home = facts.canonical(home, Some("directory"))?;
     if roots.iter().any(|root| facts.within(&canonical_home, root)) {
         return Err(reject(
             UNSAFE,
             "installation.home",
             "A provider installation cannot be workspace code.",
-        ));
+        )
+        .into());
     }
+    let mut saw_unobserved_layout = false;
     for layout in definition["executableLayouts"]
         .as_array()
         .into_iter()
@@ -540,6 +555,7 @@ fn checked_installation(
         let path = paths::join(home, layout["path"].as_str().unwrap_or(""), &facts.platform)
             .ok_or_else(|| reject(UNSAFE, "executableLayouts", "Invalid executable layout."))?;
         let Some(fact) = facts.values.get(&facts.key(&path)?) else {
+            saw_unobserved_layout = true;
             continue;
         };
         if fact.kind == "missing" {
@@ -554,7 +570,7 @@ fn checked_installation(
             )
         };
         if roots.iter().any(|root| facts.within(&executable, root)) {
-            return Err(escapes());
+            return Err(escapes().into());
         }
         if facts.within(&executable, &canonical_home) {
             let executable = invoked_executable(&executable, &canonical_home, layout, facts)?;
@@ -564,7 +580,7 @@ fn checked_installation(
         // starts from the layout path so the program still finds the environment it was
         // started from; the canonical target would run the base installation instead.
         if definition["executableLinksOutsideHome"] != true {
-            return Err(escapes());
+            return Err(escapes().into());
         }
         let relative = layout["path"].as_str().unwrap_or("");
         contained_parents(home, relative, &canonical_home, facts, roots)?;
@@ -572,11 +588,34 @@ fn checked_installation(
             .ok_or_else(|| reject(UNSAFE, "executableLayouts", "Invalid executable layout."))?;
         return Ok(json!({"home":canonical_home,"executable":executable}));
     }
+    if !saw_unobserved_layout {
+        return Err(InstallationCheckError::MissingExecutable);
+    }
     Err(reject(
         UNSAFE,
         "installation.executable",
         "No validated executable matches the tool definition.",
-    ))
+    )
+    .into())
+}
+
+fn checked_installation(
+    home: &str,
+    definition: &Value,
+    facts: &Facts,
+    roots: &[String],
+    layout_path: Option<&str>,
+) -> Validation<Value> {
+    checked_installation_detail(home, definition, facts, roots, layout_path).map_err(
+        |err| match err {
+            InstallationCheckError::MissingExecutable => reject(
+                UNSAFE,
+                "installation.executable",
+                "No validated executable matches the tool definition.",
+            ),
+            InstallationCheckError::Unsafe(error) => error,
+        },
+    )
 }
 
 /// Checks the directories between a home and its layout's program (such as `bin` in
@@ -665,6 +704,34 @@ pub fn validate_installation(
         .map(|root| facts.canonical(root, Some("directory")))
         .collect::<Validation<Vec<_>>>()?;
     checked_installation(home, definition, &facts, &roots, layout_path)
+}
+
+/// Validates an installation for host resolution, returning `"notFound"` instead of
+/// `"unsafePath"` when an observed external directory simply lacks all declared layouts.
+pub(crate) fn validate_installation_reason(
+    home: &str,
+    definition: &Value,
+    filesystem: &[Value],
+    workspace_roots: &[String],
+    platform: &str,
+    case_sensitive: bool,
+    layout_path: Option<&str>,
+) -> Result<Value, &'static str> {
+    if !matches!(platform, "macos" | "windows" | "linux") {
+        return Err("unsafePath");
+    }
+    let facts = read_facts(filesystem, platform, case_sensitive).map_err(|_| "unsafePath")?;
+    let roots = workspace_roots
+        .iter()
+        .map(|root| facts.canonical(root, Some("directory")))
+        .collect::<Validation<Vec<_>>>()
+        .map_err(|_| "unsafePath")?;
+    checked_installation_detail(home, definition, &facts, &roots, layout_path).map_err(|err| {
+        match err {
+            InstallationCheckError::MissingExecutable => "notFound",
+            InstallationCheckError::Unsafe(_) => "unsafePath",
+        }
+    })
 }
 
 /// Decodes one provider reply using only the revalidated registry and native facts.

@@ -1208,9 +1208,10 @@ fn toolchain_resolution_contested_tool_id_is_unowned_for_every_consumer() {
     installation(&mut value, HOME, "21.0.4");
     value["local"] = local_pins();
     value["commandHomes"][tool.as_str()] = json!(HOME);
-    // The rival is a copy of the defining plugin under another ID.
+    // The rival claims the same short ID with a differing definition.
     let mut rival = value["registry"]["plugins"][0]["manifest"].clone();
     rival["id"] = json!("io.example.rival");
+    rival["toolDefinitions"][0]["displayName"] = json!("Rival Java");
     value["registry"]["plugins"]
         .as_array_mut()
         .unwrap()
@@ -2092,4 +2093,38 @@ fn toolchain_candidates_and_multi_hop_environment_links_use_synthetic_tool_defin
         );
         assert_eq!(selection["pathPrepend"], json!([dir]), "{platform}");
     }
+}
+
+/// An existing external scan root (such as `~/.local`) whose declared layouts are all observed
+/// as missing must resolve to `notFound` rather than `unsafePath`, and must not taint valid runs.
+#[test]
+fn empty_observed_system_scan_directory_does_not_report_unsafe_path() {
+    let mut value = input();
+    let empty_home = "/opt/lithe-fixtures/empty-local";
+    value["filesystem"].as_array_mut().unwrap().extend([
+        fact(empty_home, "directory", false),
+        fact(&format!("{empty_home}/bin/java"), "missing", false),
+    ]);
+    value["systemInstallations"] = json!([{"tool":"java","home":empty_home}]);
+    value["probes"] = json!([]);
+
+    let unresolved = resolve(&value);
+    assert_eq!(unresolved["outcome"]["kind"], "skip");
+    assert_eq!(unresolved["outcome"]["reason"]["code"], "notFound");
+    let listed_empty = candidates(&value);
+    assert_eq!(listed_empty["skipped"], json!([]));
+
+    // With another valid candidate, the empty scan directory does not leave any skipped error.
+    installation(&mut value, HOME, "21.0.4");
+    value["systemInstallations"] =
+        json!([{"tool":"java","home":empty_home},{"tool":"java","home":HOME}]);
+    let resolved = resolve(&value);
+    assert_eq!(resolved["outcome"]["kind"], "resolved");
+    assert_eq!(resolved["outcome"]["selection"]["home"], HOME);
+    assert_eq!(candidates(&value)["skipped"], json!([]));
+
+    // Unobserved directories and escaping links still fail closed as unsafePath.
+    let unobserved_home = "/opt/lithe-fixtures/unobserved";
+    value["systemInstallations"] = json!([{"tool":"java","home":unobserved_home}]);
+    assert_eq!(fixed_home_failure(&value, unobserved_home), "unsafePath");
 }
