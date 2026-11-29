@@ -1450,6 +1450,7 @@ dependencies = [
 name = "lithe-plugin-marketplace"
 version = "0.1.0"
 dependencies = [
+ "lithe-github",
  "lithe-plugin-manifest",
  "lithe-plugin-model",
  "lithe-protocol",

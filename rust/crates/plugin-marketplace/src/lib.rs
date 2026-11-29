@@ -377,11 +377,13 @@ fn validate_entry(
 
     let latest = &versions[0];
     let availability = availability(&versions, platform, host_capabilities);
+    let release_tag_prefix = release_tag_prefix(&versions, &repository);
     Ok(json!({
         "id": entry.id,
         "name": entry.name.trim(),
         "author": entry.author.trim(),
         "repository": repository.web_url(),
+        "releaseTagPrefix": release_tag_prefix,
         "homepage": entry.homepage,
         "description": entry.description.trim(),
         "localizedDescriptions": localized_descriptions,
@@ -402,6 +404,38 @@ fn validate_entry(
             })
         }).collect::<Vec<_>>(),
     }))
+}
+
+/// The release tag prefix an entry's plugin publishes under, derived from
+/// its download URLs because the index has no field for it (older hosts
+/// refuse unknown index fields): every download's tag must split (see
+/// [`lithe_github::split_release_tag`]) into one shared prefix and the
+/// version listing it. A host reads the plugin's changelog with this prefix,
+/// so plugins sharing one repository each see only their own releases. None
+/// when the index mixes conventions or a tag is percent-encoded; the host
+/// then lists every release of the repository.
+fn release_tag_prefix(versions: &[ListedVersion], repository: &GitHubRepository) -> Option<String> {
+    let mut prefix: Option<String> = None;
+    for listed in versions {
+        for download in &listed.version.downloads {
+            let tag = release_asset_tag(&download.download_url, repository, ".zip")?;
+            // The tag is a raw path segment; an escaped one would not equal
+            // the tag name GitHub reports for the release.
+            if tag.contains('%') {
+                return None;
+            }
+            let (own, version) = lithe_github::split_release_tag(&tag)?;
+            if version != listed.version.version {
+                return None;
+            }
+            match &prefix {
+                Some(known) if known != own => return None,
+                Some(_) => {}
+                None => prefix = Some(own.to_owned()),
+            }
+        }
+    }
+    prefix
 }
 
 /// One validated version of an entry.

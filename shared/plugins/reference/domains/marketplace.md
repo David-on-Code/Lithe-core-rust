@@ -62,6 +62,12 @@ raw.githubusercontent.com 会把分支地址缓存几分钟，刚合入的索引
 
 `downloadURL` 必须是条目自己仓库的 GitHub Release `.zip` 资源（`https://github.com/<owner>/<repo>/releases/download/<tag>/<asset>.zip`，owner 和仓库名不区分大小写），索引不能把插件指向别的项目的发布。
 
+#### 一个仓库发布多个插件
+
+发布标签写成 `<前缀><版本号>`：只有一个插件的仓库用 `v1.2.0`，同一个仓库里的多个插件各用自己的前缀，例如 `codex-v0.1.0`、`claude-code-v0.1.0`。前缀不能以数字或 `.` 结尾，这样每个标签最多拆出一种前缀和版本号，不同前缀的插件不会认领彼此的发布。
+
+索引没有前缀字段（旧宿主会拒绝不认识的字段），Core 从下载地址推出前缀：每个下载地址的 `<tag>` 都拆成同一个前缀加上列出它的那个版本号时，条目输出 `releaseTagPrefix`；混用写法、标签和版本号对不上或标签经过百分号编码时为 null。宿主读取插件的更新日志时把它当作 GitHub `listReleases` 的 `tagPrefix` 传入，只显示这个插件自己的发布，见 [GitHub 契约](../../../../rust/contracts/github.md)；为 null 时显示仓库的全部发布。
+
 ### 校验与可用性
 
 `validateIndex` 的输入是 `{index, sourceKind: "official" | "thirdParty", platform, hostCapabilities?}`。索引根对象格式错误或 `schemaVersion` 不是 `0` 时整份拒绝；否则返回 `{plugins, rejected}`：
@@ -69,7 +75,7 @@ raw.githubusercontent.com 会把分支地址缓存几分钟，刚合入的索引
 | 输出 | 内容 |
 | --- | --- |
 | `rejected` | 按索引顺序列出被拒绝的条目和错误：格式错误 `plugin.index.invalid`；第三方来源列出官方命名空间 ID `plugin.index.officialNamespace`；重复 ID 保留第一个，之后的 `plugin.index.duplicate` |
-| `plugins` | 按 ID 排序；每个条目规范化，`versions` 从新到旧（各带自己的 `requires`），带 `platforms`、`latestVersion`、`latestReleaseDate` 和 `availability` |
+| `plugins` | 按 ID 排序；每个条目规范化，`versions` 从新到旧（各带自己的 `requires`），带 `platforms`、`latestVersion`、`latestReleaseDate`、`releaseTagPrefix`（见[一个仓库发布多个插件](#一个仓库发布多个插件)）和 `availability` |
 
 | `availability` | 条件 |
 | --- | --- |
@@ -201,6 +207,12 @@ Fetched indexes are cached in platform cache or Application Support storage, nev
 
 A `downloadURL` must be a `.zip` GitHub Release asset of the entry's own repository (`https://github.com/<owner>/<repo>/releases/download/<tag>/<asset>.zip`, owner and repository compared case-insensitively), so an index cannot point a plugin at another project's release.
 
+#### Several plugins in one repository
+
+Tag releases `<prefix><version>`: a repository with one plugin uses `v1.2.0`, and plugins sharing a repository each use their own prefix, such as `codex-v0.1.0` and `claude-code-v0.1.0`. A prefix must not end in a digit or `.`, so each tag splits into at most one prefix and version and plugins with different prefixes never claim each other's releases.
+
+The index has no prefix field (older hosts refuse unknown fields), so Core derives it from the download URLs: when every download's `<tag>` splits into one shared prefix and the version listing it, the entry reports `releaseTagPrefix`; it is null when the index mixes conventions, a tag does not match its version, or a tag is percent-encoded. A host passes it as the `tagPrefix` of GitHub `listReleases` when it reads the plugin's changelog, so only the plugin's own releases are shown; see the [GitHub contract](../../../../rust/contracts/github.md). When it is null, the host shows every release of the repository.
+
 ### Validation and availability
 
 `validateIndex` takes `{index, sourceKind: "official" | "thirdParty", platform, hostCapabilities?}`. A malformed index root or a `schemaVersion` other than `0` rejects the whole index; otherwise it returns `{plugins, rejected}`:
@@ -208,7 +220,7 @@ A `downloadURL` must be a `.zip` GitHub Release asset of the entry's own reposit
 | Output | Contents |
 | --- | --- |
 | `rejected` | Refused entries in index order with their error: malformed entries `plugin.index.invalid`; an official-namespace ID from a third-party source `plugin.index.officialNamespace`; a repeated ID keeps the first listing and refuses later ones with `plugin.index.duplicate` |
-| `plugins` | Sorted by ID; each entry is normalized, lists `versions` newest first (each with its own `requires`), and carries `platforms`, `latestVersion`, `latestReleaseDate`, and `availability` |
+| `plugins` | Sorted by ID; each entry is normalized, lists `versions` newest first (each with its own `requires`), and carries `platforms`, `latestVersion`, `latestReleaseDate`, `releaseTagPrefix` (see [Several plugins in one repository](#several-plugins-in-one-repository)), and `availability` |
 
 | `availability` | When |
 | --- | --- |

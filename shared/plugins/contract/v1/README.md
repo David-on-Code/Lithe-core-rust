@@ -2014,6 +2014,15 @@ repository (`https://github.com/<owner>/<repo>/releases/download/<tag>/<asset>.z
 owner and repository compared case-insensitively), so an index cannot point a
 plugin at another project's release.
 
+Release tags are `<prefix><version>`: `v1.2.0` for a repository with one
+plugin, and a distinct prefix per plugin when a repository publishes several
+(`codex-v0.1.0`, `claude-code-v0.1.0`). A tag splits into the
+`MAJOR.MINOR.PATCH` it ends with, whose major number takes every digit before
+it, and the prefix before that; a prefix ending in `.` has no split, so each
+tag has at most one. The index carries no prefix field, because hosts that
+predate it refuse unknown fields; Core derives `releaseTagPrefix` instead (see
+below).
+
 ### Validation and availability
 
 `plugins.marketplace.validateIndex` accepts
@@ -2028,7 +2037,15 @@ index. Otherwise it returns `{ "status": "ok", "index": { "plugins", "rejected" 
 - `plugins` is sorted by ID. Each accepted entry is normalized, lists
   `versions` newest first (each with its `requires`), reports
   `platforms`, `latestVersion`, and `latestReleaseDate` of the newest
-  version, and an `availability`:
+  version, a `releaseTagPrefix`, and an `availability`.
+- `releaseTagPrefix` is the prefix every download tag of the entry splits
+  into, each with the version listing it, or null when the tags mix
+  conventions, a tag does not match its version, or a tag is percent-encoded.
+  A host reads the plugin's changelog with GitHub `listReleases` and this value
+  as `tagPrefix` (see `rust/contracts/github.md`), so plugins sharing a
+  repository each see only their own releases; null lists every release of the
+  repository.
+- `availability` is:
   - `{status: "available", version, pluginAPIVersion, releaseDate, downloadURL, sha256}`
     for the newest version with this platform's archive that the host can
     run: `pluginAPIVersion` `0` and every capability of its `requires` hosted

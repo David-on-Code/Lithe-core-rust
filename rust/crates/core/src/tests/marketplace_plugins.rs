@@ -146,6 +146,40 @@ fn accepted_entries_are_normalized_newest_first() {
 }
 
 #[test]
+fn a_release_tag_prefix_is_derived_only_from_one_consistent_convention() {
+    let elixir = |edit: Option<&str>| {
+        let mut entry = json_file(INDEX)["plugins"][3].clone();
+        assert_eq!(entry["id"], "io.example.elixir-tools");
+        if let Some(url) = edit {
+            *entry
+                .pointer_mut("/versions/1/downloads/0/downloadURL")
+                .unwrap() = json!(url);
+        }
+        let outcome = validate(
+            json!({ "schemaVersion": 0, "plugins": [entry] }),
+            "thirdParty",
+            "darwin-arm64",
+        );
+        assert_eq!(outcome["index"]["rejected"], json!([]), "{outcome}");
+        outcome["index"]["plugins"][0]["releaseTagPrefix"].clone()
+    };
+    assert_eq!(elixir(None), json!("v"));
+    let base = "https://github.com/example/lithe-elixir/releases/download";
+    for tag in [
+        // Another plugin's prefix in the same entry: two conventions.
+        "elixir-v2.0.0",
+        // A tag for a version other than the one listing it.
+        "v2.0.1",
+        // No version at the end, and an escaped segment.
+        "latest",
+        "v%32.0.0",
+    ] {
+        let url = format!("{base}/{tag}/elixir-tools-2.0.0.zip");
+        assert_eq!(elixir(Some(&url)), Value::Null, "{tag}");
+    }
+}
+
+#[test]
 fn invalid_index_entries_report_their_stable_codes() {
     let cases = json_file(INVALID_ENTRIES);
     for case in cases["cases"].as_array().unwrap() {
