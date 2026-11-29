@@ -18,6 +18,10 @@ const DEVICE_SLOW_DOWN_SECONDS: u64 = 5;
 // The changelog shows the newest releases; one bounded page keeps the
 // anonymous request small.
 const RELEASE_PAGE_SIZE: u64 = 20;
+// With a tag prefix, the releases of other plugins sharing the repository
+// are filtered out, so one larger page (GitHub's maximum) is read to still
+// find RELEASE_PAGE_SIZE of the plugin's own.
+const PREFIXED_RELEASE_PAGE_SIZE: u64 = 100;
 // A Git ref name is bounded like a file name; GitHub refuses longer ones.
 const GIT_REF_MAX_BYTES: usize = 255;
 
@@ -244,6 +248,12 @@ pub struct RequestPlanRequest {
     /// Optional assignee logins for issue metadata updates.
     #[serde(default)]
     pub assignees: Option<Vec<String>>,
+    /// `listReleases` only: the release tag prefix of one plugin in a
+    /// repository that publishes several (see [`split_release_tag`]). Absent
+    /// lists every release; present, even empty, reads a larger page so the
+    /// plugin's own releases remain after `normalizeResponse` filters.
+    #[serde(default)]
+    pub tag_prefix: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -285,6 +295,11 @@ pub struct NormalizeResponseRequest {
     pub status: u16,
     /// UTF-8 response body, or an empty string for a bodyless response.
     pub body: String,
+    /// `listReleases` only: the same `tagPrefix` the request was planned
+    /// with. Present, only releases tagged `<tagPrefix><MAJOR.MINOR.PATCH>`
+    /// are kept.
+    #[serde(default)]
+    pub tag_prefix: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -466,6 +481,10 @@ pub struct GitHubComparison {
 pub struct GitHubRelease {
     /// Git tag the release was published from.
     pub tag_name: String,
+    /// `MAJOR.MINOR.PATCH` the tag ends with (see [`split_release_tag`]),
+    /// which a host compares with an installed plugin version; null for a tag
+    /// that does not end with one.
+    pub version: Option<String>,
     /// Release title; null when the author left it empty.
     pub name: Option<String>,
     /// Markdown release notes; empty when the author wrote none.
@@ -476,6 +495,47 @@ pub struct GitHubRelease {
     pub prerelease: bool,
     /// Browser URL of the release page.
     pub url: String,
+}
+
+/// Splits a release tag into its prefix and the `MAJOR.MINOR.PATCH` it ends
+/// with: `v1.2.0` is `("v", "1.2.0")`, `codex-v0.1.0` is `("codex-v",
+/// "0.1.0")`, and `1.2.0` has the empty prefix.
+///
+/// The major number takes every digit before it, and a prefix ending in `.`
+/// is refused (`x1.2.3.4` has no split). Each tag therefore has at most one
+/// split, so plugins sharing a repository under different prefixes never
+/// claim each other's releases.
+pub fn split_release_tag(tag: &str) -> Option<(&str, &str)> {
+    let bytes = tag.as_bytes();
+    let mut start = bytes.len();
+    for part in 0..3 {
+        let end = start;
+        while start > 0 && bytes[start - 1].is_ascii_digit() {
+            start -= 1;
+        }
+        if start == end {
+            return None;
+        }
+        if part < 2 {
+            if start == 0 || bytes[start - 1] != b'.' {
+                return None;
+            }
+            start -= 1;
+        }
+    }
+    let prefix = &tag[..start];
+    (!prefix.ends_with('.')).then(|| (prefix, &tag[start..]))
+}
+
+/// Whether `prefix` can be the prefix [`split_release_tag`] returns. A
+/// prefix ending in a digit or `.` would never match, so it is a caller error
+/// rather than an empty list.
+fn is_release_tag_prefix(prefix: &str) -> bool {
+    prefix.len() <= GIT_REF_MAX_BYTES
+        && !prefix
+            .chars()
+            .any(|character| character.is_whitespace() || character.is_control())
+        && !prefix.ends_with(|character: char| character == '.' || character.is_ascii_digit())
 }
 
 /// Parses one supported GitHub remote URL.
@@ -677,7 +737,11 @@ pub fn request_plan(request: RequestPlanRequest) -> Result<GitHubRequestPlan, Co
         }
         "listReleases" => {
             let repository = repository_path(&request)?;
-            query.insert("per_page".to_string(), RELEASE_PAGE_SIZE.to_string());
+            let page_size = match release_tag_prefix(request.tag_prefix.as_deref())? {
+                Some(_) => PREFIXED_RELEASE_PAGE_SIZE,
+                None => RELEASE_PAGE_SIZE,
+            };
+            query.insert("per_page".to_string(), page_size.to_string());
             (
                 GitHubHost::Api,
                 "GET",
@@ -797,7 +861,9 @@ pub fn normalize_response(request: NormalizeResponseRequest) -> Result<Value, Co
         "listCheckRuns" => normalize_check_run_list(value),
         "getCombinedStatus" => normalize_combined_status(value),
         "latestCommit" => normalize_latest_commit(value),
-        "listReleases" => normalize_release_list(value),
+        "listReleases" => {
+            normalize_release_list(value, release_tag_prefix(request.tag_prefix.as_deref())?)
+        }
         "createPullRequestComment" => {
             Ok(serde_json::to_value(normalize_comment(&value)?).expect("comment encodes"))
         }
@@ -835,6 +901,15 @@ fn git_ref(request: &RequestPlanRequest) -> Result<&str, CoreError> {
         Ok(value)
     } else {
         Err(invalid_field("ref"))
+    }
+}
+
+/// Validates an optional `tagPrefix`; the empty prefix is a real filter (bare
+/// `MAJOR.MINOR.PATCH` tags), so only absence means "every release".
+fn release_tag_prefix(value: Option<&str>) -> Result<Option<&str>, CoreError> {
+    match value {
+        Some(prefix) if !is_release_tag_prefix(prefix) => Err(invalid_field("tagPrefix")),
+        other => Ok(other),
     }
 }
 
@@ -1184,14 +1259,21 @@ fn normalize_latest_commit(value: Value) -> Result<Value, CoreError> {
     Ok(json!({ "sha": sha.to_ascii_lowercase() }))
 }
 
-/// Drafts are dropped (an anonymous reader never sees them). The newest
-/// publication comes first; equal timestamps fall back to the tag so the
-/// order does not depend on GitHub's.
-fn normalize_release_list(value: Value) -> Result<Value, CoreError> {
+/// Drafts are dropped (an anonymous reader never sees them). With a tag
+/// prefix, so are the releases of other plugins sharing the repository. The
+/// newest publication comes first; equal timestamps fall back to the tag so
+/// the order does not depend on GitHub's. At most `RELEASE_PAGE_SIZE` remain,
+/// whatever page size the request read.
+fn normalize_release_list(value: Value, tag_prefix: Option<&str>) -> Result<Value, CoreError> {
     let mut releases = Vec::new();
     for value in value.as_array().ok_or_else(parse_shape_error)? {
         let object = object(value)?;
         if object.get("draft").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        let tag_name = text(object, "tag_name")?;
+        let split = split_release_tag(tag_name);
+        if tag_prefix.is_some_and(|prefix| split.map(|(own, _)| own) != Some(prefix)) {
             continue;
         }
         let optional = |key: &str| {
@@ -1202,7 +1284,8 @@ fn normalize_release_list(value: Value) -> Result<Value, CoreError> {
                 .map(str::to_string)
         };
         releases.push(GitHubRelease {
-            tag_name: text(object, "tag_name")?.to_string(),
+            tag_name: tag_name.to_string(),
+            version: split.map(|(_, version)| version.to_string()),
             name: optional("name"),
             body: optional("body").unwrap_or_default(),
             published_at: optional("published_at"),
@@ -1219,6 +1302,7 @@ fn normalize_release_list(value: Value) -> Result<Value, CoreError> {
             .cmp(&left.published_at)
             .then_with(|| right.tag_name.cmp(&left.tag_name))
     });
+    releases.truncate(RELEASE_PAGE_SIZE as usize);
     Ok(serde_json::to_value(releases).expect("release list encodes"))
 }
 

@@ -6,6 +6,7 @@ license = "Apache-2.0"
 description = "Plugin marketplace indexes: validation, platform and plugin API filtering, source URL resolution and install reviews"
 
 [dependencies]
+lithe-github = { path = "../github" }
 lithe-plugin-manifest = { path = "../plugin-manifest" }
 lithe-plugin-model = { path = "../plugin-model" }
 lithe-protocol = { path = "../protocol" }

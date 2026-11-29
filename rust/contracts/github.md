@@ -52,8 +52,9 @@ GitHub sign-in unavailable rather than asking the user for a personal token.
 - `github.requestPlan` accepts an `operation` and typed operation fields. It
   returns `host`, uppercase `method`, absolute `path`, ordered `query`, optional
   JSON `body`, and `requiresAuthentication`.
-- `github.normalizeResponse` accepts `operation`, HTTP `status`, and raw UTF-8
-  JSON `body`. It returns a normalized value or the standard Core error.
+- `github.normalizeResponse` accepts `operation`, HTTP `status`, raw UTF-8
+  JSON `body`, and, for `listReleases`, the optional `tagPrefix` the request was
+  planned with. It returns a normalized value or the standard Core error.
 - `github.deviceAuthorizationTransition` accepts `event`, `expiresIn`,
   `interval`, `elapsedMilliseconds`, and optional `suggestedInterval`. It
   returns `action`, `intervalSeconds`, and `waitMilliseconds`; it accepts no
@@ -100,9 +101,23 @@ leading `-` and the revision operators `~ ^ : ? * [ \` are refused) and returns
 Hosts use it to pin a marketplace index to a commit, because raw file URLs of a
 branch are cached for minutes (see `plugins.marketplace.resolveSource`).
 `listReleases` (`GET /repos/{owner}/{name}/releases`, first page of 20) returns
-`[{ tagName, name, body, publishedAt, prerelease, url }]` newest publication
-first, ties ordered by tag; drafts are dropped, an empty title is `null` and
-missing notes are `""`.
+`[{ tagName, version, name, body, publishedAt, prerelease, url }]` newest
+publication first, ties ordered by tag; drafts are dropped, an empty title is
+`null` and missing notes are `""`. `version` is the `MAJOR.MINOR.PATCH` the tag
+ends with, or `null`: the major number takes every digit before it and a
+prefix ending in `.` has no split, so `v1.2.0`, `codex-v1.2.0` and `1.2.0` all
+read `1.2.0` while `x1.2.3.4` and `v1.2.0-beta.1` read `null`. Hosts compare it
+with an installed plugin version.
+
+A repository that publishes several plugins tags each plugin's releases with
+its own prefix (`codex-v0.1.0`, `claude-code-v0.1.0`). Pass the plugin's prefix
+as `tagPrefix` (the marketplace entry's `releaseTagPrefix`) to both
+`github.requestPlan` and `github.normalizeResponse`: the plan reads one page of
+100, and normalization keeps only tags that split into exactly that prefix and
+a version, newest first, at most 20. The empty prefix keeps bare
+`MAJOR.MINOR.PATCH` tags; an absent `tagPrefix` keeps every release. A prefix
+ending in a digit or `.`, or containing whitespace or a control character, can
+never match and is refused with `invalid_request` (details `tagPrefix`).
 
 `listReviewComments` (`GET /repos/{owner}/{name}/pulls/{number}/comments`, first
 page of 100) needs `pullNumber` and returns a flat array of
