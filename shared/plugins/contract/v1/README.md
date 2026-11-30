@@ -4110,12 +4110,22 @@ state?}` and has 30 seconds. It answers:
   conversation text;
 - `rateLimits`: `{atMs, windows, plan?}`, the latest quota the file shows.
 
-`read` receives `{agentID, sourceID, mode, items: [{path, lines}]}` and has
+`read` receives `{agentID, sourceID, mode, messageIDs?, items: [{path, lines}]}` and has
 15 seconds. It answers exactly `{items}`, one per request item: in `titles`
 mode `{title}` (cut to 512 bytes), in `messages` mode `{messages}`, at most
-2048 `{role, text, atMs?, toolName?}` with `role` one of `user`,
+2048 `{role, text, id?, atMs?, toolName?}` with `role` one of `user`,
 `assistant`, `thought` and `tool`, `text` at most 1 MiB and `toolName` 1–256
-bytes.
+bytes. Optional `id` is 1–256 visible ASCII bytes, opaque to the host, stable
+within the source session, and equal for mirrored representations of the same
+message. Return it only when `messageIDs` is `true`; when absent or `false`,
+omit every `id` so older Core revisions keep accepting the original shape.
+Omit it when the format has no reliable identity. Hosts may use it to
+remove mirrors across adjacent record pages; it does not identify a live turn.
+This optional field remains within `agents` 0. Core's `agentSessions.page`
+requests IDs; title reads and the original `agentSessions.read` do not.
+Existing backends may ignore `messageIDs` and keep returning no IDs. This is
+a normal plugin function in all four official SDKs; no new handler or SDK
+version is required. Fixture: `fixtures/agents/record-read.json`.
 
 A summary is `{key, calls, failedCalls, compactionCalls, tokens: {input,
 output, cacheRead, cacheWrite5m, cacheWrite1h, reasoning}, cacheHitRate?,

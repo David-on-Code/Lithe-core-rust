@@ -23,7 +23,7 @@ use lithe_agent_sessions::stats::{call_speed, model_name, GroupBy, SpeedRanker, 
 use lithe_agent_sessions::{
     discover, ByteRange, CallEntry, CallFilter, ScanChunk, ScanOutput, SearchQuery, SessionFilter,
     SessionOrder, SessionParser, SessionSource, SessionStore, MAX_FILTER_DIRECTORIES,
-    MAX_SEARCH_HITS, MAX_SESSIONS_PAGE,
+    MAX_READ_BYTES, MAX_SEARCH_HITS, MAX_SESSIONS_PAGE,
 };
 use lithe_lsp_engine::agent_host::AgentHostFailure;
 use lithe_plugin_agents::SessionSourceDeclaration;
@@ -48,6 +48,14 @@ const MAX_TITLE_BYTES: usize = 512;
 
 /// Most messages one read item returns.
 const MAX_MESSAGES_PER_ITEM: usize = 2048;
+
+/// Initial source window of a recorded page, grown only for a long line.
+const RECORD_PAGE_BYTES: u64 = 256 * 1024;
+/// Source bytes and lines of a single plugin read batch.
+const RECORD_BATCH_BYTES: usize = 64 * 1024;
+const RECORD_BATCH_LINES: usize = 128;
+/// Encoded message budget of a recorded page.
+const RECORD_RESULT_BYTES: usize = 768 * 1024;
 
 /// Longest text of one read message, in bytes.
 const MAX_MESSAGE_TEXT_BYTES: usize = 1024 * 1024;
@@ -488,6 +496,7 @@ impl Records {
                     &sources[source].source,
                     "titles",
                     items,
+                    false,
                 ) else {
                     continue;
                 };
@@ -628,6 +637,7 @@ impl Records {
             &sources[source].source,
             "messages",
             items,
+            false,
         )?;
         let messages = answers
             .into_iter()
@@ -636,6 +646,200 @@ impl Records {
             .transpose()?
             .unwrap_or_default();
         Ok(json!({ "changed": false, "messages": messages, "end": end }))
+    }
+
+    /// `agentSessions.page`: a bounded window before or after a whole-line cursor.
+    /// Core owns range growth and the output budget; hosts retain only a few pages.
+    /// The plugin still receives the existing, format-neutral `read` request.
+    pub fn page(&self, runtime: &Runtime, payload: Value) -> Result<Value, CoreError> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct PageRequest {
+            agent: String,
+            path: String,
+            size: u64,
+            cursor: u64,
+            direction: String,
+        }
+        let request: PageRequest = crate::decode(payload)?;
+        let invalid = || {
+            refusal(
+                ErrorCode::InvalidRequest,
+                "agentSessions.invalidPage",
+                "The session page or direction is invalid.",
+            )
+        };
+        if request.size == 0
+            || request.cursor > request.size
+            || !matches!(request.direction.as_str(), "before" | "after")
+        {
+            return Err(invalid());
+        }
+        let before = request.direction == "before";
+        let config = self.config().ok_or_else(not_configured)?;
+        let (plugin_id, agent_id) = split_record_key(&request.agent).ok_or_else(invalid)?;
+        let agent = readable_agent(runtime, plugin_id, agent_id)?;
+        let sources = rooted_sources(&agent, &config);
+        let source = source_index(&sources, Path::new(&request.path)).ok_or_else(|| {
+            refusal(
+                ErrorCode::InvalidRequest,
+                "agentSessions.outsideSources",
+                "The file is not in a session directory of the agent.",
+            )
+        })?;
+        let empty = |changed: bool, too_long: bool| json!({ "changed": changed, "tooLong": too_long, "start": request.cursor, "end": request.cursor, "messages": [] });
+        // Validate the snapshot even for an exhausted edge. A cursor inside a line cannot
+        // silently discard that line; callers must use the boundaries returned by Core.
+        if request.size > 0 {
+            let reader = self.lock_reader();
+            let store = reader.as_ref().ok_or_else(not_configured)?;
+            if store
+                .read_range(
+                    &request.agent,
+                    &request.path,
+                    ByteRange {
+                        start: request.size - 1,
+                        end: request.size,
+                    },
+                )?
+                .is_none()
+            {
+                return Ok(empty(true, false));
+            }
+            if request.cursor > 0 && request.cursor < request.size {
+                let preceding = store.read_range(
+                    &request.agent,
+                    &request.path,
+                    ByteRange {
+                        start: request.cursor - 1,
+                        end: request.cursor,
+                    },
+                )?;
+                match preceding {
+                    None => return Ok(empty(true, false)),
+                    Some(byte) if byte != b"\n" => return Err(invalid()),
+                    _ => {}
+                }
+            }
+        }
+        if (before && request.cursor == 0) || (!before && request.cursor == request.size) {
+            return Ok(empty(false, false));
+        }
+        let mut span = RECORD_PAGE_BYTES;
+        let (start, bytes) = loop {
+            let start = if before {
+                request.cursor.saturating_sub(span)
+            } else {
+                request.cursor
+            };
+            let end = if before {
+                request.cursor
+            } else {
+                request.cursor.saturating_add(span).min(request.size)
+            };
+            let (bytes, preceding) = {
+                let reader = self.lock_reader();
+                let store = reader.as_ref().ok_or_else(not_configured)?;
+                let bytes =
+                    store.read_range(&request.agent, &request.path, ByteRange { start, end })?;
+                let preceding = if before && start > 0 {
+                    store.read_range(
+                        &request.agent,
+                        &request.path,
+                        ByteRange {
+                            start: start - 1,
+                            end: start,
+                        },
+                    )?
+                } else {
+                    Some(Vec::new())
+                };
+                (bytes, preceding)
+            };
+            let (Some(mut bytes), Some(preceding)) = (bytes, preceding) else {
+                return Ok(empty(true, false));
+            };
+            let mut aligned = start;
+            if before && start > 0 && preceding != b"\n" {
+                let skip = bytes
+                    .iter()
+                    .position(|byte| *byte == b'\n')
+                    .map_or(bytes.len(), |index| index + 1);
+                bytes.drain(..skip);
+                aligned += skip as u64;
+            } else if !before && end < request.size && bytes.last() != Some(&b'\n') {
+                bytes.truncate(whole_lines(&bytes));
+            }
+            if !bytes.is_empty() {
+                break (aligned, bytes);
+            }
+            if span >= MAX_READ_BYTES || (!before && end == request.size) || (before && start == 0)
+            {
+                return Ok(empty(false, true));
+            }
+            span = (span * 4).min(MAX_READ_BYTES);
+        };
+        // Small batches keep a backend's encoded answer below its function limit.
+        // Accept batches atomically, so no message can be skipped at a page boundary.
+        let mut groups = Vec::new();
+        let mut group_start = 0;
+        let mut lines = 0;
+        for (index, byte) in bytes.iter().enumerate() {
+            if *byte == b'\n' {
+                lines += 1;
+                if index + 1 - group_start >= RECORD_BATCH_BYTES || lines >= RECORD_BATCH_LINES {
+                    groups.push((group_start, index + 1));
+                    group_start = index + 1;
+                    lines = 0;
+                }
+            }
+        }
+        if group_start < bytes.len() {
+            groups.push((group_start, bytes.len()));
+        }
+        if before {
+            groups.reverse();
+        }
+        let mut collected = VecDeque::new();
+        let mut total = 0;
+        let mut count = 0;
+        let (mut from, mut to) = if before {
+            (bytes.len(), bytes.len())
+        } else {
+            (0, 0)
+        };
+        for (low, high) in groups {
+            let answer = call_read(
+                &*runtime.link,
+                &agent,
+                &sources[source].source,
+                "messages",
+                vec![json!({ "path": request.path, "lines": text_lines(&bytes[low..high]) })],
+                true,
+            )?;
+            let messages = decode_messages(answer.into_iter().next().unwrap_or_else(|| json!({})))?;
+            let size =
+                serde_json::to_vec(&messages).map_or(RECORD_RESULT_BYTES + 1, |data| data.len());
+            if count > 0
+                && (total + size > RECORD_RESULT_BYTES
+                    || count + messages.len() > MAX_MESSAGES_PER_ITEM)
+            {
+                break;
+            }
+            total += size;
+            count += messages.len();
+            if before {
+                from = low;
+                collected.push_front(messages);
+            } else {
+                to = high;
+                collected.push_back(messages);
+            }
+        }
+        let messages: Vec<ReadMessage> = collected.into_iter().flatten().collect();
+        Ok(
+            json!({ "changed": false, "tooLong": false, "start": start + from as u64, "end": start + to as u64, "messages": messages }),
+        )
     }
 
     /// `agentSessions.stats`: usage of the readable agents for the host.
@@ -838,7 +1042,7 @@ impl Records {
                     return Err(AgentHostFailure::new(
                         codes::HOST_BUSY,
                         "The session records are busy; try again shortly.",
-                    ))
+                    ));
                 }
             };
             let Some(store) = reader.as_ref() else {
@@ -1161,15 +1365,21 @@ fn call_read(
     source: &SessionSourceDeclaration,
     mode: &str,
     items: Vec<Value>,
+    message_ids: bool,
 ) -> Result<Vec<Value>, CoreError> {
     let backend = backend_for(link, &agent.plugin_id, &source.read)?;
     let count = items.len();
-    let params = json!({
+    let mut params = json!({
         "agentID": agent.agent.id,
         "sourceID": source.id,
         "mode": mode,
         "items": items,
     });
+    // Older hosts reject unknown message fields. Backends emit IDs only when the
+    // caller explicitly asks for them; ordinary reads keep the original wire shape.
+    if message_ids {
+        params["messageIDs"] = true.into();
+    }
     let answer = link
         .call(
             &backend,
@@ -1219,6 +1429,9 @@ struct ReadMessage {
     /// `user`, `assistant`, `thought` or `tool`.
     role: String,
     text: String,
+    /// An optional opaque identity shared by mirrored records in the source file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     at_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1247,6 +1460,9 @@ fn decode_messages(item: Value) -> Result<Vec<ReadMessage>, CoreError> {
                 message.role.as_str(),
                 "user" | "assistant" | "thought" | "tool"
             ) && message.text.len() <= MAX_MESSAGE_TEXT_BYTES
+                && message.id.as_deref().is_none_or(|id| {
+                    !id.is_empty() && id.len() <= 256 && id.bytes().all(|b| b.is_ascii_graphic())
+                })
                 && message
                     .tool_name
                     .as_deref()
