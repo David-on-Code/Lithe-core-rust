@@ -4093,7 +4093,7 @@ fn editing_observed_choices_keeps_implicit_activation_with_the_tool() {
     };
     let blank = json!({"version":1,"systems":{}});
     let baseline = json!({
-        "root":"", "optionID":"profiles", "document":blank, "local":{"version":1,"document":blank},
+        "root":".", "optionID":"profiles", "document":blank, "local":{"version":1,"document":blank},
         "modelValues":{"profiles":["dev","local","nexus","prod"]},
         "modelDefaults":{"profiles":["local","nexus"]},"modelExcludePrefixes":{"profiles":"-"},
         "modelSelection":{"fingerprint":fingerprint(json!({})),"activeChoices":{"profiles":["local","nexus"]}}
