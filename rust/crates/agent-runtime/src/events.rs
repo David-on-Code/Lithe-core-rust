@@ -69,6 +69,11 @@ pub(crate) enum SessionEvent {
     TurnEnded(TurnEnded),
     Notice(Notice),
     ConfigOptions(ConfigOptions),
+    InteractionCapabilities(crate::interaction::Capabilities),
+    QuestionRequested(crate::interaction::QuestionRequest),
+    QuestionClosed(crate::interaction::QuestionClosed),
+    QuestionAnswered(crate::interaction::QuestionAnswered),
+    InputResolved(crate::interaction::InputResolved),
 }
 
 /// What the agent says about its session.
@@ -384,6 +389,8 @@ pub(crate) struct TurnState {
     pub agent_session_id: Option<String>,
     /// The settings the backend last reported: ID to the values it may take.
     pub config: BTreeMap<String, Vec<String>>,
+    /// User collaboration state; queued bodies are shared across atomic report checks.
+    pub interaction: crate::interaction::Interaction,
 }
 
 impl TurnState {
@@ -417,6 +424,54 @@ impl TurnState {
         match event {
             SessionEvent::Session(info) => {
                 self.agent_session_id = Some(info.agent_session_id.clone());
+            }
+            SessionEvent::InteractionCapabilities(capabilities) => {
+                self.interaction.capabilities = capabilities.clone();
+            }
+            SessionEvent::QuestionRequested(request) => {
+                self.require_active(request.turn)?;
+                self.interaction
+                    .ask(request)
+                    .map_err(|code| (code, "has an invalid question request".to_string()))?;
+            }
+            SessionEvent::QuestionAnswered(answer) => {
+                self.require_active(answer.turn)?;
+                if !self.interaction.answering.remove(&answer.request) {
+                    return Err((
+                        PRECONDITION_FAILED,
+                        "names an answer not being delivered".to_string(),
+                    ));
+                }
+                if answer.accepted {
+                    self.interaction.questions.remove(&answer.request);
+                }
+            }
+            SessionEvent::QuestionClosed(request) => {
+                self.interaction.answering.remove(&request.request);
+                self.require_active(request.turn)?;
+                if self
+                    .interaction
+                    .questions
+                    .remove(&request.request)
+                    .is_none()
+                {
+                    return Err((
+                        PRECONDITION_FAILED,
+                        "names a question no longer pending".to_string(),
+                    ));
+                }
+            }
+            SessionEvent::InputResolved(input) => {
+                let Some(pending) = &self.interaction.steering else {
+                    return Err((
+                        PRECONDITION_FAILED,
+                        "names an input no longer pending".to_string(),
+                    ));
+                };
+                if pending.id != input.input || pending.turn != input.turn {
+                    return Err((PRECONDITION_FAILED, "names a different input".to_string()));
+                }
+                self.interaction.steering = None;
             }
             SessionEvent::Message(message) => self.require_active(message.turn)?,
             SessionEvent::ToolCall(call) => self.require_active(call.turn)?,
@@ -464,6 +519,12 @@ impl TurnState {
             SessionEvent::TurnEnded(ended) => {
                 self.require_active(ended.turn)?;
                 self.active_turn = None;
+                self.interaction.stopping = false;
+                self.interaction.questions.clear();
+                self.interaction.answering.clear();
+                if ended.reason != StopReason::Completed {
+                    self.interaction.paused = true;
+                }
                 self.pending.retain(|_, (turn, _)| *turn != ended.turn);
             }
         }
@@ -603,6 +664,22 @@ fn check_bounds(event: &SessionEvent) -> Result<(), String> {
             optional_label(&notice.code, "code")?;
         }
         SessionEvent::ConfigOptions(options) => check_config_options(options)?,
+        SessionEvent::InteractionCapabilities(_) => {}
+        SessionEvent::QuestionRequested(request) => request.check_bounds()?,
+        SessionEvent::QuestionAnswered(request) => label(&request.request, "request")?,
+        SessionEvent::QuestionClosed(request) => label(&request.request, "request")?,
+        SessionEvent::InputResolved(input) => {
+            label(&input.input, "input")?;
+            text(input.message.as_deref().unwrap_or_default(), "message")?;
+            if input.code.as_deref().is_some_and(|code| {
+                !matches!(
+                    code,
+                    "plugin_error" | "internal_error" | "panic" | "cancelled"
+                )
+            }) {
+                return Err("has an invalid SDK input failure category".into());
+            }
+        }
     }
     Ok(())
 }

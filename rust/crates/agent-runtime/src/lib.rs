@@ -38,6 +38,7 @@
 mod backend;
 mod catalog;
 mod events;
+mod interaction;
 mod library;
 mod live;
 mod records;
@@ -67,6 +68,8 @@ pub const AGENT_COMMANDS: &[&str] = &[
     "agents.start",
     "agents.prompt",
     "agents.cancel",
+    "agents.updateQueue",
+    "agents.respondQuestion",
     "agents.respondPermission",
     "agents.setConfigOption",
     "agents.close",
@@ -137,6 +140,8 @@ impl Runtime {
             "agents.start" => live::start(self, payload),
             "agents.prompt" => live::prompt(self, payload),
             "agents.cancel" => live::cancel(self, payload),
+            "agents.updateQueue" => interaction::update_queue(self, payload),
+            "agents.respondQuestion" => interaction::respond_question(self, payload),
             "agents.respondPermission" => live::respond_permission(self, payload),
             "agents.setConfigOption" => live::set_config_option(self, payload),
             "agents.close" => live::close(self, payload),

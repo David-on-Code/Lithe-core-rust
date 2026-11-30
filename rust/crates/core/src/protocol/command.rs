@@ -236,6 +236,10 @@ pub enum AgentsCommand {
     Cancel,
     /// Answers a pending permission request (`agents.respondPermission`).
     RespondPermission,
+    /// Removes a queued prompt or resumes its paused queue (`agents.updateQueue`).
+    UpdateQueue,
+    /// Answers a structured question of the active turn (`agents.respondQuestion`).
+    RespondQuestion,
     /// Picks a value of a session setting the backend reported (`agents.setConfigOption`).
     SetConfigOption,
     /// Ends a live session (`agents.close`).
@@ -283,6 +287,8 @@ impl AgentsCommand {
             Self::Prompt => "agents.prompt",
             Self::Cancel => "agents.cancel",
             Self::RespondPermission => "agents.respondPermission",
+            Self::UpdateQueue => "agents.updateQueue",
+            Self::RespondQuestion => "agents.respondQuestion",
             Self::SetConfigOption => "agents.setConfigOption",
             Self::Close => "agents.close",
             Self::WaitEvents => "agents.waitEvents",
@@ -1287,6 +1293,8 @@ impl CoreCommand {
             "agents.prompt" => Some(Self::Agents(AgentsCommand::Prompt)),
             "agents.cancel" => Some(Self::Agents(AgentsCommand::Cancel)),
             "agents.respondPermission" => Some(Self::Agents(AgentsCommand::RespondPermission)),
+            "agents.updateQueue" => Some(Self::Agents(AgentsCommand::UpdateQueue)),
+            "agents.respondQuestion" => Some(Self::Agents(AgentsCommand::RespondQuestion)),
             "agents.setConfigOption" => Some(Self::Agents(AgentsCommand::SetConfigOption)),
             "agents.close" => Some(Self::Agents(AgentsCommand::Close)),
             "agents.waitEvents" => Some(Self::Agents(AgentsCommand::WaitEvents)),

@@ -13,9 +13,9 @@ use lithe_lsp_engine::agent_host::{AgentBackend, AgentCallFailure, AgentHost, Ag
 use lithe_lsp_transport::process::{LspProcessLauncher, LspProcessSpec, LspProcessStreams};
 use lithe_lsp_transport::scripted::ScriptedServer;
 use lithe_plugin_rpc::{
-    codes, AGENTS_DID_CANCEL, AGENTS_DID_DECIDE_PERMISSION, AGENTS_DID_EXIT, AGENTS_DID_OUTPUT,
-    AGENTS_DID_PROMPT, AGENTS_DID_SET_CONFIG_OPTION, AGENTS_DID_START, AGENTS_REPORT, AGENTS_USAGE,
-    AGENTS_WRITE,
+    codes, AGENTS_DID_ANSWER_QUESTION, AGENTS_DID_CANCEL, AGENTS_DID_DECIDE_PERMISSION,
+    AGENTS_DID_EXIT, AGENTS_DID_OUTPUT, AGENTS_DID_PROMPT, AGENTS_DID_SET_CONFIG_OPTION,
+    AGENTS_DID_START, AGENTS_REPORT, AGENTS_USAGE, AGENTS_WRITE,
 };
 use lithe_protocol::{CoreError, ErrorCode};
 use lithe_request_context::{trace, Source};
@@ -1837,3 +1837,347 @@ fn chunk_lines_keep_byte_offsets_and_text_lines_drop_line_breaks() {
 }
 
 mod library;
+
+#[test]
+fn turn_interaction_follows_the_shared_application_fixture() {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../fixtures/agents/turn-interaction-v1.json"
+    ))
+    .unwrap();
+    let harness = Harness::new("interaction-fixture", ALL_GRANTS);
+    let session = harness.start();
+    let mut cursor = 0;
+    for phase in fixture["phases"].as_array().unwrap() {
+        for action in phase["actions"].as_array().unwrap() {
+            if let Some(command) = action["command"].as_str() {
+                let mut payload = action["payload"].clone();
+                payload["session"] = json!(session);
+                let result = harness.run(command, payload);
+                if command == "agents.prompt" && action["payload"]["mode"] == "steer" {
+                    harness
+                        .link
+                        .await_notice(AGENTS_DID_PROMPT, |p| p["input"] == result["input"]);
+                }
+            } else {
+                harness.report(&session, action["report"].clone()).unwrap();
+            }
+        }
+        let active = &phase["interaction"]["activeTurn"];
+        if active.as_u64().unwrap() > 1 {
+            harness
+                .link
+                .await_notice(AGENTS_DID_PROMPT, |p| &p["turn"] == active);
+        }
+        assert_eq!(harness.sessions()[0]["interaction"], phase["interaction"]);
+        let batch = harness.run("agents.waitEvents", json!({"after":cursor}));
+        cursor = batch["next"].as_u64().unwrap();
+        let events: Vec<_> = batch["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| &entry["event"])
+            .filter(|event| {
+                matches!(
+                    event["kind"].as_str(),
+                    Some(
+                        "turnStarted"
+                            | "turnEnded"
+                            | "promptDispatched"
+                            | "promptRetracted"
+                            | "inputResolved"
+                            | "questionRequested"
+                            | "questionAnswered"
+                    )
+                )
+            })
+            .cloned()
+            .collect();
+        assert_eq!(json!(events), phase["events"]);
+    }
+    assert_eq!(harness.link.notices_of(AGENTS_DID_PROMPT).len(), 3);
+}
+
+#[test]
+fn queued_inputs_follow_fifo_and_stop_pauses_even_a_completed_turn() {
+    let harness = Harness::new("queue-stop", ALL_GRANTS);
+    let session = harness.start();
+    harness.run("agents.prompt", json!({"session":session,"text":"first"}));
+    let second = harness.run(
+        "agents.prompt",
+        json!({"session":session,"text":"second","mode":"queue"}),
+    );
+    let third = harness.run(
+        "agents.prompt",
+        json!({"session":session,"text":"third","mode":"queue"}),
+    );
+    assert_eq!(harness.link.notices_of(AGENTS_DID_PROMPT).len(), 1);
+    harness
+        .report(
+            &session,
+            json!([{"kind":"turnEnded","turn":1,"reason":"completed"}]),
+        )
+        .unwrap();
+    harness.link.await_notice(AGENTS_DID_PROMPT, |p| {
+        p["turn"] == 2 && p["text"] == "second"
+    });
+    harness.run("agents.cancel", json!({"session":session}));
+    assert_eq!(harness.sessions()[0]["interaction"]["stopping"], true);
+    // A result racing the stop cannot silently restart the queue.
+    harness
+        .report(
+            &session,
+            json!([{"kind":"turnEnded","turn":2,"reason":"completed"}]),
+        )
+        .unwrap();
+    let state = &harness.sessions()[0]["interaction"];
+    assert_eq!(state["paused"], true);
+    assert_eq!(state["queue"][0]["id"], third["input"]);
+    assert_eq!(harness.link.notices_of(AGENTS_DID_PROMPT).len(), 2);
+    harness.run(
+        "agents.updateQueue",
+        json!({"session":session,"remove":third["input"]}),
+    );
+    assert_eq!(harness.sessions()[0]["interaction"]["queue"], json!([]));
+    harness.run(
+        "agents.prompt",
+        json!({"session":session,"mode":"queue","text":"fourth"}),
+    );
+    harness.run(
+        "agents.updateQueue",
+        json!({"session":session,"resume":true}),
+    );
+    harness.link.await_notice(AGENTS_DID_PROMPT, |p| {
+        p["turn"] == 3 && p["text"] == "fourth"
+    });
+    assert_ne!(second["input"], third["input"]);
+}
+
+#[test]
+fn steering_requires_capability_and_expected_turn_and_retains_rejected_content() {
+    let mut harness = Harness::new("steering", ALL_GRANTS);
+    let session = harness.start();
+    harness.run("agents.prompt", json!({"session":session,"text":"first"}));
+    let input =
+        json!({"session":session,"mode":"steer","expectedTurn":1,"text":"also keep comments"});
+    assert_eq!(
+        harness.refused("agents.prompt", input.clone()),
+        "agents.steeringUnavailable"
+    );
+    harness
+        .report(
+            &session,
+            json!([{"kind":"interactionCapabilities","steering":true}]),
+        )
+        .unwrap();
+    let mut stale = input.clone();
+    stale["expectedTurn"] = json!(2);
+    assert_eq!(
+        harness.refused("agents.prompt", stale),
+        "agents.turnChanged"
+    );
+    let sent = harness.run("agents.prompt", input.clone());
+    let notice = harness
+        .link
+        .await_notice(AGENTS_DID_PROMPT, |p| p["mode"] == "steer");
+    assert_eq!(notice["turn"], 1);
+    assert_eq!(notice["input"], sent["input"]);
+    assert_eq!(
+        harness.refused("agents.prompt", input),
+        "agents.steeringUnavailable"
+    );
+    let invalid = harness
+        .report(
+            &session,
+            json!([{
+                "kind":"inputResolved", "turn":1, "input":sent["input"],
+                "accepted":false, "code":"private details"
+            }]),
+        )
+        .expect_err("failure categories are closed");
+    assert_eq!(invalid.code, codes::HOST_INVALID_PARAMS);
+    assert_eq!(
+        harness.sessions()[0]["interaction"]["steering"]["id"],
+        sent["input"]
+    );
+    let (result, logs) =
+        capture::run(false, || {
+            harness.report(&session, json!([{
+        "kind":"inputResolved", "turn":1, "input":sent["input"],
+        "accepted":false, "code":"internal_error", "message":"private failure explanation"
+    }]))
+        });
+    result.unwrap();
+    let failures: Vec<_> = logs
+        .iter()
+        .filter(|log| log.event == "agent.interaction.failed")
+        .collect();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].fields["code"], "internal_error");
+    let fields = serde_json::to_string(&failures[0].fields).unwrap();
+    assert!(
+        !fields.contains("private failure explanation") && !fields.contains("also keep comments")
+    );
+    let event = harness.next_event(&session, "inputResolved");
+    assert_eq!(event["content"]["text"], "also keep comments");
+    assert_eq!(harness.sessions()[0]["activeTurn"], 1);
+    assert_eq!(harness.sessions()[0]["interaction"]["canSteer"], true);
+
+    let cancelled = harness.run(
+        "agents.prompt",
+        json!({
+            "session":session, "mode":"steer", "expectedTurn":1, "text":"cancel this input"
+        }),
+    );
+    let (result, logs) = capture::run(false, || {
+        harness.report(&session, json!([{
+        "kind":"inputResolved", "turn":1, "input":cancelled["input"], "accepted":false, "code":"cancelled"
+    }]))
+    });
+    result.unwrap();
+    assert!(!logs
+        .iter()
+        .any(|log| log.event == "agent.interaction.failed"));
+}
+
+#[test]
+fn questions_validate_every_answer_and_retry_failed_delivery_without_losing_the_request() {
+    let harness = Harness::new("questions", ALL_GRANTS);
+    let session = harness.start();
+    harness.run("agents.prompt", json!({"session":session,"text":"first"}));
+    harness.report(&session, json!([
+        {"kind":"interactionCapabilities","questions":true},
+        {"kind":"questionRequested","turn":1,"request":"q1","questions":[
+            {"id":"one","title":"Choice","text":"Choose one","options":[{"id":"a","label":"A"},{"id":"b","label":"B"}]},
+            {"id":"two","title":"Details","text":"Why?","allowText":true}
+        ]}
+    ])).unwrap();
+    let mut answer = json!({"session":session,"request":"q1","answers":[{"question":"one","options":["a","b"]},{"question":"two","text":"reason"}]});
+    assert_eq!(
+        harness.refused("agents.respondQuestion", answer.clone()),
+        "agents.invalidQuestionAnswer"
+    );
+    answer["answers"][0]["options"] = json!(["a"]);
+    harness.run("agents.respondQuestion", answer.clone());
+    assert_eq!(
+        harness.sessions()[0]["interaction"]["answering"],
+        json!(["q1"])
+    );
+    assert_eq!(
+        harness.refused("agents.respondQuestion", answer.clone()),
+        "agents.questionNotPending"
+    );
+    harness
+        .link
+        .await_notice(AGENTS_DID_ANSWER_QUESTION, |p| p["request"] == "q1");
+    // The SDK reports failure and the same card becomes answerable again.
+    harness
+        .report(
+            &session,
+            json!([{"kind":"questionAnswered","turn":1,"request":"q1","accepted":false}]),
+        )
+        .unwrap();
+    assert_eq!(
+        harness.sessions()[0]["interaction"]["questions"][0]["request"],
+        "q1"
+    );
+    harness.run("agents.respondQuestion", answer);
+    harness
+        .report(
+            &session,
+            json!([{"kind":"questionAnswered","turn":1,"request":"q1","accepted":true}]),
+        )
+        .unwrap();
+    assert_eq!(harness.sessions()[0]["interaction"]["questions"], json!([]));
+    let previous = trace::replace(trace::Context {
+        op: None,
+        source: Source::Background,
+    });
+    for (command, payload) in [
+        ("agents.cancel", json!({"session":session})),
+        (
+            "agents.updateQueue",
+            json!({"session":session,"resume":true}),
+        ),
+        (
+            "agents.respondQuestion",
+            json!({"session":session,"request":"q1","cancelled":true}),
+        ),
+    ] {
+        assert_eq!(
+            harness.refused(command, payload),
+            "agents.userActionRequired"
+        );
+    }
+    trace::replace(previous);
+}
+
+#[test]
+fn user_cancellation_restores_unconfirmed_input_without_a_failure() {
+    for action in ["stop", "close"] {
+        let mut harness = Harness::new("steer-cancelled", ALL_GRANTS);
+        let session = harness.start();
+        harness.run("agents.prompt", json!({"session":session,"text":"first"}));
+        harness
+            .report(
+                &session,
+                json!([{"kind":"interactionCapabilities","steering":true}]),
+            )
+            .unwrap();
+        let sent = harness.run(
+            "agents.prompt",
+            json!({"session":session,"mode":"steer","expectedTurn":1,"text":"keep this input"}),
+        );
+        harness
+            .link
+            .await_notice(AGENTS_DID_PROMPT, |p| p["input"] == sent["input"]);
+        let (_, logs) = capture::run(false, || {
+            if action == "stop" {
+                harness.run("agents.cancel", json!({"session":session}));
+                // A completed report racing Stop is still a user cancellation.
+                harness
+                    .report(
+                        &session,
+                        json!([{"kind":"turnEnded","turn":1,"reason":"completed"}]),
+                    )
+                    .unwrap();
+            } else {
+                harness.run("agents.close", json!({"session":session}));
+            }
+        });
+        assert!(
+            !logs
+                .iter()
+                .any(|log| log.event == "agent.interaction.failed"),
+            "{action} must not record a rejected input"
+        );
+        let restored = harness.next_event(&session, "inputResolved");
+        assert_eq!(restored["code"], "cancelled");
+        assert_eq!(restored["accepted"], false);
+        assert_eq!(restored["content"]["text"], "keep this input");
+    }
+}
+
+#[test]
+fn exiting_before_steering_acknowledgement_returns_the_original_input() {
+    let mut harness = Harness::new("steer-exit", ALL_GRANTS);
+    let session = harness.start();
+    harness.run("agents.prompt", json!({"session":session,"text":"first"}));
+    harness
+        .report(
+            &session,
+            json!([{"kind":"interactionCapabilities","steering":true}]),
+        )
+        .unwrap();
+    let sent = harness.run(
+        "agents.prompt",
+        json!({"session":session,"mode":"steer","expectedTurn":1,"text":"keep this input"}),
+    );
+    harness
+        .link
+        .await_notice(AGENTS_DID_PROMPT, |p| p["input"] == sent["input"]);
+    harness.link.server(0).exit(Some(1));
+    let restored = harness.next_event(&session, "inputResolved");
+    assert_eq!(restored["accepted"], false);
+    assert_eq!(restored["content"]["text"], "keep this input");
+    assert_eq!(harness.next_event(&session, "exited")["exitCode"], 1);
+}

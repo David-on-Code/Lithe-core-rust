@@ -87,6 +87,19 @@ func (r *recorder) PromptAttachments(turn uint64, text string, attachments []lit
 // gets: the SDK's default turns file links into prompt text.
 type plain struct{ lithe.AgentSession }
 
+func (r *recorder) Steer(turn uint64, input, text string, attachments []lithe.AgentAttachment) error {
+	r.record("steer", turn, input, text, []any{})
+	if text == "fail" {
+		return errors.New("steer_failed")
+	}
+	return nil
+}
+
+func (r *recorder) AnswerQuestion(turn uint64, request string, answers []lithe.AgentQuestionAnswer, cancelled bool) error {
+	r.record("answerQuestion", turn, request, answers, cancelled)
+	return nil
+}
+
 func (r *recorder) Cancel(turn uint64) error {
 	r.record("cancel", turn)
 	return nil
@@ -291,4 +304,32 @@ func TestAgentNotificationsAreRoutedOnlyThroughAgentSessions(t *testing.T) {
 		t.Errorf("exit code %d", code)
 	}
 	eq(t, failureCodes(t, host), `["agent_unhandled"]`)
+}
+
+func TestCollaborationRoutesSteeringAndConfirmsQuestionDelivery(t *testing.T) {
+	fixture := agentsFixture(t)
+	part := at(fixture, "collaboration")
+	expected := at(part, "calls")
+	calls := make(chan []any, 64)
+	host := startHost(t, recordingBackend(t, calls))
+	host.initialize([]any{0})
+	sendAll(host, at(part, "notifications"))
+	for _, expectedReport := range at(part, "reports").([]any) {
+		for {
+			report := host.next()
+			if report["method"] != "lithe/host/agents/report" {
+				continue
+			}
+			eq(t, report["params"], encode(t, expectedReport))
+			host.reply(report, map[string]any{})
+			break
+		}
+	}
+	eq(t, callsBySession(t, calls, callCount(expected)), encode(t, expected))
+	if code := host.close(); code != 1 {
+		t.Errorf("exit code %d", code)
+	}
+	if failures := failureCodes(t, host); len(failures) != 0 {
+		t.Fatalf("steering failure must be diagnosed by Core only: %v", failures)
+	}
 }

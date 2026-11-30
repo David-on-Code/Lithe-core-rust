@@ -29,6 +29,16 @@
 
 工具一律来自插件的 `requiresTools`：宿主发现并探测版本，会话运行的始终是用户装好的那份 CLI，插件不能指定路径。会话只在可信的本地工作区运行，远程工作区按 API-40 拒绝。
 
+### 进行中的输入、队列和问答
+
+Core 区分三种输入：默认 `send` 在空闲且队列为空时开始新轮，`queue` 排到下一轮，`steer` 携带 `expectedTurn` 补充当前轮。插件先根据 CLI 的真实能力报告 `interactionCapabilities`；没有报告的能力默认关闭。立即补充必须等 CLI 确认后报告 `inputResolved`，拒绝时由 Core 把原输入交回宿主草稿，不把一次普通写入当作接收成功。
+
+队列是 Core 内存中的 FIFO，最多 8 条、正文与附件元数据合计 4 MiB。成功结束自动推进，失败或停止保留并暂停；用户用 `agents.updateQueue` 移除或继续。`agents.cancel` 先进入 stopping，等真实 `turnEnded`，停止与完成竞争时仍保持队列暂停。宿主直接显示 Core 的 `interactionState`，不在界面维护第二套可用性规则。
+
+支持提问的插件用 `questionRequested` 报告普通文本问题及不透明选项 ID，最多 8 批、每批 8 题、每题 16 选项。`agents.respondQuestion` 校验单选、多选、允许的文字及取消操作，然后通过 `didAnswerQuestion` 发给插件。四语 SDK 在处理器真正交付后报告 `questionAnswered`，失败保留请求和用户草稿供重试；插件不要重复确认。秘密输入不得转成普通文本提问。
+
+本次扩展仍是 API-45 / `agents` 0 / `litheFunctions` 0。首个支持这些交互的 Core revision 和桌面版本尚未发布；旧 Core 严格拒绝新字段和事件，插件不能仅凭能力版本 0 推断支持。字段、失败分类与日志归属见[正式契约](../../contract/v1/README.md#native-sessions)。四语 SDK 读取[同一组通知用例](../../contract/v1/fixtures/agents/native-session.json)，Core 和宿主读取[同一组应用交互用例](../../../../rust/fixtures/agents/turn-interaction-v1.json)。
+
 ### 会话记录与用量
 
 - 用户逐个 Agent 同意后，Core 才读取 `sessionSources` 声明的目录：只读匹配 `include` 的普通文件，不跟随符号链接；后端的 `scan` 函数把新增的行变成记录，`read` 函数把记录的范围变成标题或消息。
@@ -99,6 +109,35 @@ A plugin can connect an agent command-line tool that the user installed and sign
 | `update` | After the user confirms the command line, runs the CLI's self-update command with the declared arguments |
 
 The tool always comes from the plugin's `requiresTools`: the host discovers it and probes its version, so a session always runs the CLI the user installed and the plugin cannot name a path. Sessions run only in trusted local workspaces; remote workspaces are refused as API-40 describes.
+
+### Running input, queue and questions
+
+Core distinguishes default `send` (a new turn only when idle with no queued input),
+`queue` (a later turn), and `steer` (the current turn, guarded by `expectedTurn`).
+The plugin reports only real CLI support through `interactionCapabilities`,
+whose absent flags default to false. It reports `inputResolved` only after
+the CLI accepts or rejects steering; refusal returns the retained content
+to the host draft.
+
+Core's in-memory FIFO holds eight inputs and 4 MiB of text plus attachment
+metadata. Completed turns advance it; failure and stop pause and retain it.
+The user removes or resumes entries with `agents.updateQueue`. Cancel marks
+stopping until a real `turnEnded`; a racing completion cannot resume the
+queue. Hosts render Core's `interactionState` action flags.
+
+Plugins supporting questions report `questionRequested` with opaque IDs:
+eight pending batches, eight questions per batch, sixteen options per question.
+Core validates choices, allowed text and cancellation before
+`didAnswerQuestion`. SDKs report `questionAnswered` after handler delivery;
+failure retains the question and draft for retry. Handlers must not duplicate
+that report. Secret input must never become an ordinary text question.
+
+This extends API-45 / `agents` 0 / `litheFunctions` 0 without new versions.
+The first supporting Core revision and desktop release are not published.
+Older Core strictly rejects the new fields and events; capability 0 alone
+does not establish support. See the [contract](../../contract/v1/README.md#native-sessions),
+the [four-SDK notification fixture](../../contract/v1/fixtures/agents/native-session.json),
+and the [shared Core/desktop fixture](../../../../rust/fixtures/agents/turn-interaction-v1.json).
 
 ### Session records and usage
 
