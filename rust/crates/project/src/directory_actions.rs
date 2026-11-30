@@ -268,6 +268,9 @@ struct PluginDirectoryMark {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ResolvePresentationRequest {
+    /// Request the reusable indexing policy rather than expanding globs against known rows.
+    #[serde(default)]
+    indexing_policy: bool,
     /// Local user rules (highest priority).
     rules: Rules,
     /// Optional project-shared rules (e.g. `.lithe/directories.json`, lower than user rules).
@@ -731,7 +734,9 @@ pub fn resolve_presentation_command(payload: Value) -> Result<Value, CoreError> 
         let effective_role = user_marks
             .get(&key)
             .map(String::as_str)
+            .or_else(|| user_colors.contains_key(&key).then_some("plain"))
             .or_else(|| shared_marks.get(&key).map(String::as_str))
+            .or_else(|| shared_colors.contains_key(&key).then_some("plain"))
             .or_else(|| plugin_marks_map.get(&key).map(|(r, _)| r.as_str()));
         if let Some(effective) = effective_role {
             if role_excludes_indexing(effective, &custom_types) && !user_included.contains(&key) {
@@ -740,6 +745,7 @@ pub fn resolve_presentation_command(payload: Value) -> Result<Value, CoreError> 
         }
     }
 
+    let explicit_exclusions = request.indexing_policy.then(|| json!(manual_excluded));
     let mut entries = BTreeMap::new();
     for raw_path in &request.paths {
         let resolved = resolve_one(
@@ -768,10 +774,36 @@ pub fn resolve_presentation_command(payload: Value) -> Result<Value, CoreError> 
         entries.insert(raw_path.clone(), resolved);
     }
 
-    Ok(json!({
+    let mut result = json!({
         "entries": entries,
-        "manualExcludedDirectories": manual_excluded.into_iter().collect::<Vec<_>>(),
-    }))
+        "manualExcludedDirectories": manual_excluded,
+    });
+    if let Some(explicit_exclusions) = explicit_exclusions {
+        // A non-excluding type can win before an excluding one, and any explicit
+        // role or color wins before globs. Preserve both facts in the walk policy.
+        let globs: Vec<_> = custom_types
+            .values()
+            .filter(|ct| !ct.match_glob.is_empty())
+            .map(|ct| (&ct.match_glob, ct.exclude_indexing))
+            .collect();
+        let overrides: BTreeSet<_> = user_marks
+            .keys()
+            .chain(shared_marks.keys())
+            .chain(plugin_marks_map.keys())
+            .chain(user_colors.keys())
+            .chain(shared_colors.keys())
+            .chain(plugin_colors_map.keys())
+            .chain(user_included.iter())
+            .collect();
+        result["indexingPolicy"] = json!({
+            "manualExcludedDirectories": explicit_exclusions,
+            "includedDirectories": request.rules.included_directories,
+            "directoryGlobs": globs,
+            "globOverrides": overrides,
+            "globCaseInsensitive": ident.0,
+        });
+    }
+    Ok(result)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -847,6 +879,9 @@ fn resolve_one(
 
     let (icon, base_color, base_tint_bg, tint_text, tag, mut excluded, read_only_hint) =
         style_for_role(&role, custom_types);
+    // Opting in suppresses exclusion at this directory, not its styling or
+    // exclusion inherited from a different ancestor.
+    excluded &= !user_included.contains(&key);
 
     let effective_color = user_color
         .cloned()
@@ -868,8 +903,10 @@ fn resolve_one(
         let anc_key = ident.key(&ancestor);
         let anc_role = user_marks
             .get(&anc_key)
-            .or_else(|| shared_marks.get(&anc_key))
             .cloned()
+            .or_else(|| user_colors.contains_key(&anc_key).then(|| "plain".into()))
+            .or_else(|| shared_marks.get(&anc_key).cloned())
+            .or_else(|| shared_colors.contains_key(&anc_key).then(|| "plain".into()))
             .or_else(|| plugin_marks.get(&anc_key).map(|(r, _)| r.clone()))
             .or_else(|| find_glob_match(&ancestor, custom_types, ident.0).map(|ct| ct.id.clone()))
             .or_else(|| {
@@ -885,7 +922,7 @@ fn resolve_one(
             .or_else(|| plugin_colors.get(&anc_key).map(|(c, _)| c));
 
         if let Some(ref ar) = anc_role {
-            if role_excludes_indexing(ar, custom_types) {
+            if !user_included.contains(&anc_key) && role_excludes_indexing(ar, custom_types) {
                 excluded = true;
             }
         }
@@ -1061,37 +1098,31 @@ fn find_glob_match<'a>(
     custom_types: &'a BTreeMap<String, CustomDirectoryType>,
     case_insensitive: bool,
 ) -> Option<&'a CustomDirectoryType> {
-    let candidate = if case_insensitive {
-        path.to_lowercase()
-    } else {
-        path.to_owned()
-    };
-    let basename = candidate.rsplit('/').next().unwrap_or(&candidate);
-    for ct in custom_types.values() {
-        if ct.match_glob.is_empty() {
-            continue;
-        }
-        for raw_pat in ct.match_glob.split(',') {
-            let pat = raw_pat.trim();
-            if pat.is_empty() {
-                continue;
-            }
-            let pat = if case_insensitive {
-                pat.to_lowercase()
+    custom_types
+        .values()
+        .find(|ct| matches_directory_glob(&ct.match_glob, path, case_insensitive))
+}
+
+/// Matches directory type alternatives, using the basename for slashless patterns.
+pub(crate) fn matches_directory_glob(patterns: &str, path: &str, insensitive: bool) -> bool {
+    patterns
+        .split(',')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .any(|p| {
+            let target = if p.contains('/') {
+                path
             } else {
-                pat.to_owned()
+                path.rsplit('/').next().unwrap_or(path)
             };
-            let target = if pat.contains('/') {
-                candidate.as_str()
+            if insensitive {
+                simple_glob_match(&p.to_lowercase(), &target.to_lowercase())
+            } else if p.contains(['*', '?']) {
+                simple_glob_match(p, target)
             } else {
-                basename
-            };
-            if simple_glob_match(&pat, target) {
-                return Some(ct);
+                p == target
             }
-        }
-    }
-    None
+        })
 }
 
 /// Matches a glob supporting `*`, `?` and `**` against a workspace-relative path.
