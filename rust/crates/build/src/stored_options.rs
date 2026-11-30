@@ -163,7 +163,7 @@ fn effective(
     root: &str,
 ) -> BTreeMap<String, Value> {
     let stored = &document["systems"][&system.id];
-    system
+    let mut values: BTreeMap<_, _> = system
         .options
         .iter()
         .filter_map(|option| {
@@ -184,7 +184,23 @@ fn effective(
             };
             value.map(|value| (option.id.clone(), value.clone()))
         })
-        .collect()
+        .collect();
+    // Detection also reports obsolete keys from all three layers visible at
+    // this root. Preserve them until option resolution records them as dropped.
+    for layer in [
+        &stored["options"],
+        &stored["instanceDefaults"],
+        &stored["instances"][root],
+    ] {
+        if let Some(entries) = layer.as_object() {
+            for (id, value) in entries {
+                if system.option(id).is_none() {
+                    values.entry(id.clone()).or_insert_with(|| value.clone());
+                }
+            }
+        }
+    }
+    values
 }
 
 /// Resolves storage only, retaining inactive systems and custom choices.
