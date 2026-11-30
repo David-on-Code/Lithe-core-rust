@@ -734,7 +734,9 @@ pub fn resolve_presentation_command(payload: Value) -> Result<Value, CoreError> 
         let effective_role = user_marks
             .get(&key)
             .map(String::as_str)
+            .or_else(|| user_colors.contains_key(&key).then_some("plain"))
             .or_else(|| shared_marks.get(&key).map(String::as_str))
+            .or_else(|| shared_colors.contains_key(&key).then_some("plain"))
             .or_else(|| plugin_marks_map.get(&key).map(|(r, _)| r.as_str()));
         if let Some(effective) = effective_role {
             if role_excludes_indexing(effective, &custom_types) && !user_included.contains(&key) {
@@ -743,6 +745,7 @@ pub fn resolve_presentation_command(payload: Value) -> Result<Value, CoreError> 
         }
     }
 
+    let explicit_exclusions = request.indexing_policy.then(|| json!(manual_excluded));
     let mut entries = BTreeMap::new();
     for raw_path in &request.paths {
         let resolved = resolve_one(
@@ -775,7 +778,7 @@ pub fn resolve_presentation_command(payload: Value) -> Result<Value, CoreError> 
         "entries": entries,
         "manualExcludedDirectories": manual_excluded,
     });
-    if request.indexing_policy {
+    if let Some(explicit_exclusions) = explicit_exclusions {
         // A non-excluding type can win before an excluding one, and any explicit
         // role or color wins before globs. Preserve both facts in the walk policy.
         let globs: Vec<_> = custom_types
@@ -793,7 +796,7 @@ pub fn resolve_presentation_command(payload: Value) -> Result<Value, CoreError> 
             .chain(user_included.iter())
             .collect();
         result["indexingPolicy"] = json!({
-            "manualExcludedDirectories": manual_excluded,
+            "manualExcludedDirectories": explicit_exclusions,
             "includedDirectories": request.rules.included_directories,
             "directoryGlobs": globs,
             "globOverrides": overrides,
@@ -876,6 +879,9 @@ fn resolve_one(
 
     let (icon, base_color, base_tint_bg, tint_text, tag, mut excluded, read_only_hint) =
         style_for_role(&role, custom_types);
+    // Opting in suppresses exclusion at this directory, not its styling or
+    // exclusion inherited from a different ancestor.
+    excluded &= !user_included.contains(&key);
 
     let effective_color = user_color
         .cloned()
@@ -897,8 +903,10 @@ fn resolve_one(
         let anc_key = ident.key(&ancestor);
         let anc_role = user_marks
             .get(&anc_key)
-            .or_else(|| shared_marks.get(&anc_key))
             .cloned()
+            .or_else(|| user_colors.contains_key(&anc_key).then(|| "plain".into()))
+            .or_else(|| shared_marks.get(&anc_key).cloned())
+            .or_else(|| shared_colors.contains_key(&anc_key).then(|| "plain".into()))
             .or_else(|| plugin_marks.get(&anc_key).map(|(r, _)| r.clone()))
             .or_else(|| find_glob_match(&ancestor, custom_types, ident.0).map(|ct| ct.id.clone()))
             .or_else(|| {
@@ -914,7 +922,7 @@ fn resolve_one(
             .or_else(|| plugin_colors.get(&anc_key).map(|(c, _)| c));
 
         if let Some(ref ar) = anc_role {
-            if role_excludes_indexing(ar, custom_types) {
+            if !user_included.contains(&anc_key) && role_excludes_indexing(ar, custom_types) {
                 excluded = true;
             }
         }

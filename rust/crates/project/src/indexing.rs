@@ -193,7 +193,18 @@ pub fn configure(
     let root = existing_root(&request.root)?;
     validate_paths(&mut request.policy.manual_excluded_directories)?;
     validate_paths(&mut request.policy.included_directories)?;
-    validate_paths(&mut request.policy.glob_overrides)?;
+    // Override keys are presentation identities, never filesystem paths. Keep
+    // their spelling (including a harmless "./" from a shared rules file).
+    for key in &request.policy.glob_overrides {
+        if invalid_relative_path(key, Platform::HOST) {
+            return Err(CoreError::new(
+                ErrorCode::InvalidRequest,
+                "Invalid glob override",
+            ));
+        }
+    }
+    request.policy.glob_overrides.sort();
+    request.policy.glob_overrides.dedup();
     if request.policy.directory_globs.len() > 384
         || request
             .policy
@@ -739,15 +750,13 @@ impl IndexingContext {
                 "Indexing glob decisions lock was poisoned",
             )
         })?;
-        for end in relative
+        let components = relative
             .match_indices('/')
             .map(|(offset, _)| offset)
             .chain(is_directory.then_some(relative.len()))
-        {
-            let dir = &relative[..end];
-            if dir.is_empty() || dir == "." {
-                continue;
-            }
+            .map(|end| &relative[..end])
+            .filter(|dir| !dir.is_empty() && *dir != ".");
+        for dir in std::iter::once(".").chain(components) {
             if let Some(&excluded) = decisions.get(dir) {
                 if excluded {
                     return Ok(true);
@@ -1492,6 +1501,28 @@ mod tests {
             search_index::invalidate_root(&self.0);
             files::DIRECTORY_VISITS.with_borrow_mut(|trace| *trace = None);
             let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn root_glob_and_exact_opt_in_agree_with_presentation() {
+        let workspace = Workspace::new();
+        for opt_in in [false, true] {
+            let resolved = crate::directory_actions::resolve_presentation_command(json!({
+                "rules":{"includedDirectories":if opt_in {vec!["."]} else {vec![]}},
+                "sharedRules":{"marks":{"./src":"sources"}},
+                "pluginTypes":[{"pluginId":"dev.lithe.test.policy","id":"plugin.root",
+                    "icon":"folder","name":"Root","color":"#008844","matchGlob":".","excludeIndexing":true}],
+                "paths":[".", "src"], "indexingPolicy":true
+            })).unwrap();
+            for path in [".", "src"] {
+                assert_eq!(resolved["entries"][path]["excluded"], !opt_in);
+            }
+            let mut policy = resolved["indexingPolicy"].clone();
+            policy["root"] = json!(workspace.0);
+            policy["gitIgnoreEnabled"] = json!(false);
+            configure(serde_json::from_value(policy).unwrap(), |_| Ok(())).unwrap();
+            assert_eq!(workspace.files().is_empty(), !opt_in);
         }
     }
 
