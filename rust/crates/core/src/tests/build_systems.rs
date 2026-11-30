@@ -4078,3 +4078,59 @@ fn observed_model_choices_apply_only_to_the_matching_build_options() {
         "{tree}"
     );
 }
+
+#[test]
+fn editing_observed_choices_keeps_implicit_activation_with_the_tool() {
+    use crate::build::build_edit_stored_option_command;
+    let fixture = option_edit_fixture();
+    let manifest = &fixture["manifest"];
+    let fingerprint = |profiles: Value| {
+        build_resolve_options_command::<Manifest>(json!({
+            "manifest":manifest,"buildSystemID":"fixture","request":{"options":profiles}
+        }))
+        .unwrap()["options"]["fingerprint"]
+            .clone()
+    };
+    let blank = json!({"version":1,"systems":{}});
+    let baseline = json!({
+        "root":"", "optionID":"profiles", "document":blank, "local":{"version":1,"document":blank},
+        "modelValues":{"profiles":["dev","local","nexus","prod"]},
+        "modelDefaults":{"profiles":["local","nexus"]},"modelExcludePrefixes":{"profiles":"-"},
+        "modelSelection":{"fingerprint":fingerprint(json!({})),"activeChoices":{"profiles":["local","nexus"]}}
+    });
+    let edit = |req: &mut Value, checked: Value| {
+        req["selectedChoices"] = checked;
+        let outcome = build_edit_stored_option_command::<Manifest>(json!({
+            "manifest":manifest, "buildSystemID":"fixture","request":req
+        }))
+        .unwrap();
+        assert_eq!(outcome["status"], "ok", "{outcome}");
+        req["local"] = outcome["edit"]["local"].clone();
+        req["local"]["document"]["systems"]["fixture"]["options"]["profiles"].clone()
+    };
+    let mut request = baseline.clone();
+    assert_eq!(
+        edit(&mut request, json!(["local", "nexus", "prod"])),
+        json!(["prod"])
+    );
+    assert_eq!(
+        edit(&mut request, json!(["nexus", "prod"])),
+        json!(["-local", "prod"])
+    );
+    // A workspace with an older exclusion must preserve it on the next click.
+    let mut request = baseline.clone();
+    assert_eq!(edit(&mut request, json!(["nexus"])), json!(["-local"]));
+    assert_eq!(
+        edit(&mut request, json!(["nexus", "prod"])),
+        json!(["-local", "prod"])
+    );
+    // A reloaded model can suppress a baseline default when prod is active.
+    let mut request = baseline;
+    request["local"]["document"]["systems"]["fixture"] = json!({"options":{"profiles":["prod"]}});
+    request["modelSelection"] = json!({"fingerprint":fingerprint(json!({"profiles":["prod"]})),
+        "activeChoices":{"profiles":["nexus","prod"]}});
+    assert_eq!(
+        edit(&mut request, json!(["nexus", "dev", "prod"])),
+        json!(["dev", "prod"])
+    );
+}
