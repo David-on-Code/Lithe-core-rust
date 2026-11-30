@@ -28,6 +28,9 @@ pub(crate) struct ModelOptionFacts<'a> {
 pub(crate) struct ModelOptionSelection {
     pub(crate) fingerprint: String,
     pub(crate) active_choices: BTreeMap<String, Vec<String>>,
+    /// Tokens actually passed for tool-observed options when the model was loaded.
+    #[serde(default)]
+    pub(crate) invocation_choices: BTreeMap<String, Vec<String>>,
 }
 
 impl ModelOptionSelection {
@@ -510,7 +513,11 @@ pub(crate) fn encode_selected_choices(
                     && choice.default_active
                     && observation
                         .reported(option)
-                        .is_some_and(|active| active.contains(&choice.value));
+                        .is_some_and(|active| active.contains(&choice.value))
+                    && !observation
+                        .selection
+                        .and_then(|selection| selection.invocation_choices.get(&option.id))
+                        .is_some_and(|arguments| arguments.contains(&choice.value));
                 if !undo_exclusion || !implicit {
                     tokens.insert(choice.value);
                 }

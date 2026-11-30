@@ -4037,6 +4037,10 @@ fn observed_model_choices_apply_only_to_the_matching_build_options() {
     .unwrap();
     let model = &result["model"];
     assert_eq!(
+        model["optionSelection"]["invocationChoices"]["profiles"],
+        json!(["prod"])
+    );
+    assert_eq!(
         model["optionSelection"]["activeChoices"]["profiles"],
         json!(["dev", "prod"]),
         "{result}"
@@ -4128,6 +4132,25 @@ fn editing_observed_choices_keeps_implicit_activation_with_the_tool() {
     assert_eq!(
         edit(&mut request, json!(["local", "nexus", "prod"])),
         json!(["prod"])
+    );
+    // local was explicitly enabled alongside prod, which would suppress its
+    // POM default. Uncheck/recheck must retain that enable across other edits.
+    let mut request = baseline.clone();
+    let stored = json!({"profiles":["local","prod"]});
+    request["local"]["document"]["systems"]["fixture"] = json!({"options":stored});
+    request["modelSelection"] = json!({"fingerprint":fingerprint(stored.clone()),
+        "activeChoices":{"profiles":["local","nexus","prod"]}, "invocationChoices":stored});
+    assert_eq!(
+        edit(&mut request, json!(["nexus", "prod"])),
+        json!(["-local", "prod"])
+    );
+    assert_eq!(
+        edit(&mut request, json!(["dev", "nexus", "prod"])),
+        json!(["-local", "dev", "prod"])
+    );
+    assert_eq!(
+        edit(&mut request, json!(["dev", "local", "nexus", "prod"])),
+        json!(["dev", "local", "prod"])
     );
     let mut request = baseline;
     request["local"]["document"]["systems"]["fixture"] = json!({"options":{"profiles":["prod"]}});

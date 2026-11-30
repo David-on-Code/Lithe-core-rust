@@ -5716,7 +5716,9 @@ user to trust the workspace before an action the user started.
 | `build.modelTree` | `{ model: { projects, targets, tasks, optionValues?, optionDefaults?, optionExcludePrefixes?, optionSelection? }, options?, query?, groupHeadings?: { <group>: heading } }`; `model` is a `build.decodeModel` result, other model fields are ignored | `tree`: `{ project?, nodes, truncated? }`; see below |
 
 When the plugin reports actual active choices, `build.decodeModel` returns
-`optionSelection: { fingerprint, activeChoices: { <optionID>: [...] } }`.
+`optionSelection: { fingerprint, activeChoices: { <optionID>: [...] }, invocationChoices: { <optionID>: [...] } }`.
+For observed options, invocationChoices records the argument tokens used to load
+the model so undoing a staged exclusion preserves an explicit enable.
 Hosts pass this snapshot as `modelSelection` when resolving or editing options
 and in the tree's `model`. Core uses observed choices only when the fingerprint
 matches the effective invocation options. An explicit empty array represents
