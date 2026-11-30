@@ -483,8 +483,10 @@ pub(crate) fn encode_selected_choices(
     if let Some(prefix) = exclude_prefix.filter(|_| observation.reported(option).is_some()) {
         // Only a change in a checkbox expresses new intent. The tool can
         // activate a default without receiving any explicit option for it.
+        // Manifest defaults are invocation arguments too. Only defaults reported
+        // by the tool itself are implicit and must be left out of this set.
         let mut tokens: BTreeSet<String> = previous
-            .chosen_values
+            .values
             .get(&option.id)
             .and_then(Value::as_array)
             .into_iter()
@@ -507,11 +509,17 @@ pub(crate) fn encode_selected_choices(
             }
         }
         tokens.extend(remaining);
-        return Ok(if !keep_override && tokens.is_empty() {
-            Value::Null
-        } else {
-            json!(tokens)
-        });
+        let restores_arguments = option
+            .default
+            .as_ref()
+            .is_some_and(|v| contributes(option, v));
+        return Ok(
+            if !keep_override && tokens.is_empty() && !restores_arguments {
+                Value::Null
+            } else {
+                json!(tokens)
+            },
+        );
     }
     let defaults: Vec<String> = default_choice_set(option, facts).into_iter().collect();
     if !keep_override && checked == defaults {

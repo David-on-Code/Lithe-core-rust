@@ -4134,3 +4134,40 @@ fn editing_observed_choices_keeps_implicit_activation_with_the_tool() {
         json!(["dev", "prod"])
     );
 }
+
+#[test]
+fn observed_edits_preserve_manifest_arguments_and_explicit_clears() {
+    let mut manifest = option_edit_fixture()["manifest"].clone();
+    let option = &mut manifest["buildSystems"][0]["options"][0];
+    option["allowCustom"] = json!(true);
+    option["default"] = json!(["dev"]);
+    let resolve = |request| {
+        build_resolve_options_command::<Manifest>(json!({
+            "manifest":manifest, "buildSystemID":"fixture", "request":request
+        }))
+        .unwrap()
+    };
+    let edit = |stored: Value, active: Value, selected: Value| {
+        let baseline = resolve(json!({"options": stored}));
+        assert_eq!(baseline["status"], "ok", "{baseline}");
+        let result = resolve(json!({
+            "options":stored, "modelValues":{"profiles":["dev","prod","extra"]},
+            "modelExcludePrefixes":{"profiles":"-"},
+            "modelSelection":{"fingerprint":baseline["options"]["fingerprint"],"activeChoices":{"profiles":active}},
+            "selectedChoices":{"profiles":selected}
+        }));
+        assert_eq!(result["status"], "ok", "{result}");
+        result["options"]["options"][0].clone()
+    };
+    assert_eq!(
+        edit(
+            json!({}),
+            json!(["dev", "extra"]),
+            json!(["dev", "extra", "prod"])
+        )["value"],
+        json!(["dev", "prod"])
+    );
+    let cleared = edit(json!({"profiles":["prod"]}), json!(["prod"]), json!([]));
+    assert_eq!(cleared["source"], "user");
+    assert_eq!(cleared["value"], json!([]));
+}
