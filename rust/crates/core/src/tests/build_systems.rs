@@ -4125,6 +4125,10 @@ fn editing_observed_choices_keeps_implicit_activation_with_the_tool() {
         json!(["-local", "prod"])
     );
     // A reloaded model can suppress a baseline default when prod is active.
+    assert_eq!(
+        edit(&mut request, json!(["local", "nexus", "prod"])),
+        json!(["prod"])
+    );
     let mut request = baseline;
     request["local"]["document"]["systems"]["fixture"] = json!({"options":{"profiles":["prod"]}});
     request["modelSelection"] = json!({"fingerprint":fingerprint(json!({"profiles":["prod"]})),

@@ -502,8 +502,18 @@ pub(crate) fn encode_selected_choices(
             }
             let excluded = format!("{prefix}{}", choice.value);
             if selected {
-                tokens.remove(&excluded);
-                tokens.insert(choice.value);
+                let undo_exclusion = tokens.remove(&excluded);
+                // Undoing a staged exclusion can return to the activation the
+                // tool already reported. An inactive choice still needs an
+                // explicit enable, even if it is nominally a default.
+                let implicit = option.default.is_none()
+                    && choice.default_active
+                    && observation
+                        .reported(option)
+                        .is_some_and(|active| active.contains(&choice.value));
+                if !undo_exclusion || !implicit {
+                    tokens.insert(choice.value);
+                }
             } else if !tokens.remove(&choice.value) || choice.default_active {
                 tokens.insert(excluded);
             }
