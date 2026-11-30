@@ -185,7 +185,7 @@ Lithe 的插件公共 API 按 [API 实施计划](https://github.com/1lck/Lithe-I
 | API-45 | `agents/didStart` | Core 为本插件启动了一个原生会话，带 `session`、`agentID`、`cwd`，续接时带 `resume` | `agents.native` |
 | API-45 | `agents/didOutput` | CLI 标准输出的完整行，按顺序；每条最多 64 行或 4 MiB | `agents.native` |
 | API-45 | `agents/didPrompt` | 提示正文和附件；省略 `mode` 开始新回合（包括队列派发），`mode: "steer"` 与 `input` 向当前 `turn` 补充，插件在 CLI 确认后报告 `inputResolved` | `agents.native` |
-| API-45 | `agents/didCancel` | 用户取消了当前回合 | `agents.native` |
+| API-45 | `agents/didCancel` | 用户停止当前回合并暂停剩余队列；Core 等待工具报告真实结束，主动取消不记错误终态 | `agents.native` |
 | API-45 | `agents/didAnswerQuestion` | 用户回答或取消结构化提问，带 `turn`、`request`、`answers`、`cancelled`；SDK 在处理器成功交付后自动报告 `questionAnswered`，失败保留提问供重试 | `agents.native` |
 | API-45 | `agents/didDecidePermission` | 用户回答了权限请求，带所选的 `option`；后端照此回复 CLI，自己不做决定 | `agents.native` |
 | API-45 | `agents/didSetConfigOption` | 用户为后端报告的会话设置（模型、推理等级、模式等）选了一个值，带 `option` 和 `value`；后端在 CLI 能接受时应用，再报告一次设置 | `agents.native` |
@@ -406,7 +406,7 @@ Notifications the host sends to a backend (the backend answers none), also prefi
 | API-45 | `agents/didStart` | Core started a native session for this plugin, with `session`, `agentID`, `cwd`, and `resume` when it continues one | `agents.native` |
 | API-45 | `agents/didOutput` | Complete lines of the CLI's standard output, in order; at most 64 lines or 4 MiB per notification | `agents.native` |
 | API-45 | `agents/didPrompt` | Prompt text and attachments; absent `mode` starts a new turn (including queued dispatch), while `mode: "steer"` and `input` supplement the current `turn`, confirmed by the plugin's `inputResolved` after the CLI responds | `agents.native` |
-| API-45 | `agents/didCancel` | The user cancelled the active turn | `agents.native` |
+| API-45 | `agents/didCancel` | The user stopped the active turn and paused the remaining queue; Core waits for the tool to report its actual end, without an error outcome for user cancellation | `agents.native` |
 | API-45 | `agents/didAnswerQuestion` | The user's answer or cancellation of a structured question, with `turn`, `request`, `answers`, `cancelled`; the SDK reports `questionAnswered` after handler delivery, retaining failed questions for retry | `agents.native` |
 | API-45 | `agents/didDecidePermission` | The user answered a permission request with `option`; the backend relays it to the CLI and decides nothing itself | `agents.native` |
 | API-45 | `agents/didSetConfigOption` | The user picked a value, `value`, for a session setting the backend reported, `option` (a model, reasoning level, mode, and so on); the backend applies it when the CLI can take it and reports the settings again | `agents.native` |
