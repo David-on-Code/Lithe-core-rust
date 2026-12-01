@@ -280,6 +280,35 @@ fn git_comparison_pathspecs_limit_tracked_and_untracked_files() {
     .unwrap();
     assert_eq!(response["ok"], true, "{response}");
     assert_eq!(response["data"]["files"], fixture["expected"]);
+
+    let compare_paths = |pathspecs: &[&str]| {
+        let response: Value = serde_json::from_str(&execute_json(
+            &serde_json::json!({
+                "id": "comparison-pathspecs-normalized",
+                "command": "git.comparison",
+                "payload": {
+                    "root": root.clone(),
+                    "reference": "HEAD",
+                    "includeUntracked": true,
+                    "pathspecs": pathspecs,
+                }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(response["ok"], true, "{response}");
+        response["data"]["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|file| file["path"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        compare_paths(&["."]),
+        vec!["a-first.txt", "a-untracked.txt", "z-target.txt"]
+    );
+    assert_eq!(compare_paths(&["./z-target.txt"]), vec!["z-target.txt"]);
 }
 
 #[test]

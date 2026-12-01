@@ -2172,8 +2172,9 @@ range comparisons.
 `git.comparison` accepts `root` plus the same `reference` or `gitReference` /
 `targetGitReference` forms and returns the deterministically ordered changed
 files. Optional `pathspecs` limit both sides of the comparison as literal
-repository-relative paths; naming a directory covers the paths below it, and
-omitting the list keeps the whole-repository response. `includeUntracked: true`
+repository-relative paths; naming a directory covers the paths below it, `.`
+names the repository root, and empty or `.` path components are normalized as
+in Git. Omitting the list keeps the whole-repository response. `includeUntracked: true`
 adds untracked worktree files with status `A` and `isUntracked: true`,
 deduplicated by path and limited by the same pathspecs; omitted or false keeps
 the previous response. The flag is invalid for a two-reference range. If status

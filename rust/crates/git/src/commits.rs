@@ -325,12 +325,20 @@ pub fn comparison(request: GitComparisonRequest) -> Result<GitComparisonResponse
 }
 
 /// Matches a repository-relative status path against a literal pathspec. As in
-/// Git, naming a directory also covers everything below it.
+/// Git, naming a directory also covers everything below it, and `.` or empty
+/// path components do not change the pathspec.
 fn literal_pathspec_matches(pathspec: &str, path: &str) -> bool {
-    let pathspec = pathspec.trim_end_matches('/');
+    let components = pathspec
+        .split('/')
+        .filter(|component| !component.is_empty() && *component != ".")
+        .collect::<Vec<_>>();
+    if components.is_empty() {
+        return true;
+    }
+    let pathspec = components.join("/");
     path == pathspec
         || path
-            .strip_prefix(pathspec)
+            .strip_prefix(&pathspec)
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
