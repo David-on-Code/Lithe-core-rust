@@ -427,6 +427,12 @@ pub struct SearchHit {
     pub at_ms: Option<i64>,
     /// The bytes of `path` the span covers.
     pub range: ByteRange,
+    /// How many bytes of `path` the cache has read, where reading the file
+    /// from the hit on ends.
+    #[serde(rename = "readBytes")]
+    pub read_bytes: u64,
+    /// The cache's reading of `path`, which `agentSessions.page` takes back.
+    pub generation: i64,
 }
 
 /// How a failure while syncing one file affects the rest of the sync.
@@ -792,7 +798,8 @@ impl SessionStore {
     /// A query without letters or digits finds nothing.
     pub fn search(&self, query: &SearchQuery) -> Result<Vec<SearchHit>, CoreError> {
         const SQL: &str = "
-            SELECT f.agent, f.path, s.session_id, s.at_ms, s.range_start, s.range_end
+            SELECT f.agent, f.path, s.session_id, s.at_ms, s.range_start, s.range_end,
+                   f.cursor_offset, f.generation
             FROM span_terms
             JOIN spans s ON s.id = span_terms.rowid
             JOIN files f ON f.id = s.file_id
@@ -828,6 +835,8 @@ impl SessionStore {
                             start: row.get(4)?,
                             end: row.get(5)?,
                         },
+                        read_bytes: row.get(6)?,
+                        generation: row.get(7)?,
                     })
                 },
             )
