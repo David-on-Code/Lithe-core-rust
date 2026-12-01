@@ -1962,6 +1962,7 @@ fn records_page_message_ids_are_opt_in_and_validated() {
     harness.link.set_answer(|function, params| {
         if function == "sessions.read" && params["mode"] == "messages" {
             assert_eq!(params["messageIDs"], true);
+            assert_eq!(params["toolCalls"], true);
             let mut answer = read(params);
             for message in answer["items"][0]["messages"].as_array_mut().unwrap() {
                 message["id"] = "source-message-1".into();
@@ -1979,6 +1980,43 @@ fn records_page_message_ids_are_opt_in_and_validated() {
         harness.link.set_answer(move |_, _| {
             Ok(json!({ "items": [{ "messages": [{ "role": "user", "text": "text", "id": id }] }] }))
         });
+        assert_eq!(
+            harness.refused("agentSessions.page", request.clone()),
+            "agentSessions.invalidRead"
+        );
+    }
+}
+
+#[test]
+fn records_page_tool_call_details_follow_the_live_bounds() {
+    let harness = Harness::new("record-tool-calls", ALL_GRANTS);
+    let file = write_session_file(&harness, 1_795_824_000_000);
+    harness.run(
+        "agentSessions.sync",
+        json!({ "pluginID": PLUGIN, "agentID": AGENT }),
+    );
+    let request = json!({ "agent": AGENT_KEY, "path": path_text(&file), "size": fs::metadata(&file).unwrap().len(), "cursor": 0, "direction": "after" });
+    let call = json!({ "role": "tool", "text": "", "toolName": "Read", "toolCallID": "call-1",
+        "status": "inProgress", "toolKind": "read", "title": "Read main.go",
+        "locations": [{ "path": "/work/main.go", "line": 3 }] });
+    let result = json!({ "role": "tool", "text": "package main", "toolCallID": "call-1", "status": "completed" });
+    let answer = json!({ "items": [{ "messages": [call, result] }] });
+    harness.link.set_answer(move |_, _| Ok(answer.clone()));
+    let page = harness.run("agentSessions.page", request.clone());
+    assert_eq!(page["messages"][0]["locations"][0]["line"], 3);
+    assert_eq!(page["messages"][1]["status"], "completed");
+    let refused = [
+        json!({ "role": "assistant", "text": "x", "toolCallID": "call-1" }),
+        json!({ "role": "tool", "text": "x", "status": "completed" }),
+        json!({ "role": "tool", "text": "x", "toolCallID": "call-1", "status": "done" }),
+        json!({ "role": "tool", "text": "x", "toolCallID": "call-1", "toolKind": "shell" }),
+        json!({ "role": "tool", "text": "x", "toolCallID": "", "title": "t" }),
+        json!({ "role": "tool", "text": "x", "toolCallID": "c", "locations": [{ "path": "" }] }),
+    ];
+    for message in refused {
+        harness
+            .link
+            .set_answer(move |_, _| Ok(json!({ "items": [{ "messages": [message.clone()] }] })));
         assert_eq!(
             harness.refused("agentSessions.page", request.clone()),
             "agentSessions.invalidRead"

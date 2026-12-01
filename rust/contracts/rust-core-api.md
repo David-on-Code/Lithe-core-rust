@@ -9209,5 +9209,8 @@ long conversations. The backend `read` request includes `messageIDs: true`;
 only then may a backend return the optional message `id`, an opaque source
 identity for mirrors. Deduplicate it within the same agent, session and source
 snapshot. The original read and title requests omit this flag, preserving the
-strict message shape understood by older Core versions. See the executable
+strict message shape understood by older Core versions. The page request also sends
+`toolCalls: true`, which lets a `tool` message carry the live `toolCall`
+details (`toolCallID`, `status`, `toolKind`, `title`, `locations`); Core checks
+them against the live event's bounds. See the executable
 examples in [`record-page-v1.json`](../fixtures/agents/record-page-v1.json).

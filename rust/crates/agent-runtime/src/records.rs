@@ -1377,8 +1377,10 @@ fn call_read(
     });
     // Older hosts reject unknown message fields. Backends emit IDs only when the
     // caller explicitly asks for them; ordinary reads keep the original wire shape.
+    // A page also asks for tool-call details, so recorded turns can show as live ones.
     if message_ids {
         params["messageIDs"] = true.into();
+        params["toolCalls"] = true.into();
     }
     let answer = link
         .call(
@@ -1436,6 +1438,70 @@ struct ReadMessage {
     at_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tool_name: Option<String>,
+    /// Tool-call details in the live `toolCall` shape, only when `toolCalls` was asked for.
+    /// Messages of one call share its ID: the call, then its result.
+    #[serde(
+        default,
+        rename = "toolCallID",
+        skip_serializing_if = "Option::is_none"
+    )]
+    tool_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tool_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    locations: Option<Vec<ReadLocation>>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ReadLocation {
+    path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    line: Option<u64>,
+}
+
+const MAX_TOOL_LABEL_BYTES: usize = 1024;
+const MAX_TOOL_LOCATIONS: usize = 64;
+
+/// Checks a message's tool-call details against the live `toolCall` event's bounds.
+fn valid_tool_details(message: &ReadMessage) -> bool {
+    let label = |text: &str| !text.is_empty() && text.len() <= MAX_TOOL_LABEL_BYTES;
+    let details = message.tool_call_id.is_some()
+        || message.status.is_some()
+        || message.tool_kind.is_some()
+        || message.title.is_some()
+        || message.locations.is_some();
+    if !details {
+        return true;
+    }
+    message.role == "tool"
+        && message.tool_call_id.as_deref().is_some_and(label)
+        && message.status.as_deref().is_none_or(|status| {
+            matches!(status, "pending" | "inProgress" | "completed" | "failed")
+        })
+        && message.tool_kind.as_deref().is_none_or(|kind| {
+            matches!(
+                kind,
+                "read"
+                    | "edit"
+                    | "delete"
+                    | "move"
+                    | "search"
+                    | "execute"
+                    | "think"
+                    | "fetch"
+                    | "other"
+            )
+        })
+        && message.title.as_deref().is_none_or(label)
+        && message.locations.as_ref().is_none_or(|locations| {
+            locations.len() <= MAX_TOOL_LOCATIONS
+                && locations.iter().all(|location| label(&location.path))
+        })
 }
 
 #[derive(Deserialize)]
@@ -1467,6 +1533,7 @@ fn decode_messages(item: Value) -> Result<Vec<ReadMessage>, CoreError> {
                     .tool_name
                     .as_deref()
                     .is_none_or(|name| !name.is_empty() && name.len() <= 256)
+                && valid_tool_details(message)
         });
     if valid {
         Ok(item.messages)

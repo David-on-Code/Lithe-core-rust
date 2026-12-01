@@ -4123,6 +4123,20 @@ Omit it when the format has no reliable identity. Hosts may use it to
 remove mirrors across adjacent record pages; it does not identify a live turn.
 This optional field remains within `agents` 0. Core's `agentSessions.page`
 requests IDs; title reads and the original `agentSessions.read` do not.
+
+`agentSessions.page` also sends `toolCalls: true`. Only then may a `tool`
+message carry the live [`toolCall`](#native-sessions) details: `toolCallID`
+(required with any other detail), `status` (`pending`, `inProgress`,
+`completed`, `failed`), `toolKind` (`read`, `edit`, `delete`, `move`,
+`search`, `execute`, `think`, `fetch`, `other`), `title` and `locations`
+(at most 64 `{path, line?}`), labels and paths 1 byte to 1 KiB. A call and
+its result are separate messages with the same `toolCallID`, in file order;
+`text` holds the result's output. A host folds them into one tool call the
+way it folds live `toolCall` updates, and starts a turn at each `user`
+message, so a recorded turn shows like a live one. Details on another role,
+or without `toolCallID`, are `agentSessions.invalidRead`. A backend
+translates its records with the same mapping its live session uses. This
+remains within `agents` 0; a backend that ignores `toolCalls` keeps working.
 Existing backends may ignore `messageIDs` and keep returning no IDs. This is
 a normal plugin function in all four official SDKs; no new handler or SDK
 version is required. Fixture: `fixtures/agents/record-read.json`.
