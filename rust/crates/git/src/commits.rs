@@ -279,8 +279,13 @@ pub fn comparison(request: GitComparisonRequest) -> Result<GitComparisonResponse
         "--".to_string(),
     ]);
     arguments.extend(pathspecs.iter().cloned());
+    let command_root = if pathspecs.is_empty() {
+        root.clone()
+    } else {
+        repository_root(&root)?.to_string_lossy().into_owned()
+    };
     let response = readonly_command(GitCommandRequest {
-        root: root.clone(),
+        root: command_root,
         arguments,
         input: None,
     })?;

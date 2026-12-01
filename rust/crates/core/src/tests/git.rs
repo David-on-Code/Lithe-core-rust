@@ -264,6 +264,7 @@ fn git_comparison_pathspecs_limit_tracked_and_untracked_files() {
     fs::write(root.join("a-first.txt"), "after\n").unwrap();
     fs::write(root.join("z-target.txt"), "after\n").unwrap();
     fs::write(root.join("a-untracked.txt"), "new\n").unwrap();
+    fs::create_dir(root.join("subdirectory")).unwrap();
 
     let fixture: Value = serde_json::from_str(include_str!(
         "../../../../fixtures/git/comparison-pathspecs-v1.json"
@@ -281,13 +282,13 @@ fn git_comparison_pathspecs_limit_tracked_and_untracked_files() {
     assert_eq!(response["ok"], true, "{response}");
     assert_eq!(response["data"]["files"], fixture["expected"]);
 
-    let compare_paths = |pathspecs: &[&str]| {
+    let compare_paths = |command_root: std::path::PathBuf, pathspecs: &[&str]| {
         let response: Value = serde_json::from_str(&execute_json(
             &serde_json::json!({
                 "id": "comparison-pathspecs-normalized",
                 "command": "git.comparison",
                 "payload": {
-                    "root": root.clone(),
+                    "root": command_root,
                     "reference": "HEAD",
                     "includeUntracked": true,
                     "pathspecs": pathspecs,
@@ -305,10 +306,17 @@ fn git_comparison_pathspecs_limit_tracked_and_untracked_files() {
             .collect::<Vec<_>>()
     };
     assert_eq!(
-        compare_paths(&["."]),
+        compare_paths(root.clone(), &["."]),
         vec!["a-first.txt", "a-untracked.txt", "z-target.txt"]
     );
-    assert_eq!(compare_paths(&["./z-target.txt"]), vec!["z-target.txt"]);
+    assert_eq!(
+        compare_paths(root.clone(), &["./z-target.txt"]),
+        vec!["z-target.txt"]
+    );
+    assert_eq!(
+        compare_paths(root.join("subdirectory"), &["."]),
+        vec!["a-first.txt", "a-untracked.txt", "z-target.txt"]
+    );
 }
 
 #[test]
