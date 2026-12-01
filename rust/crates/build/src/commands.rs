@@ -442,6 +442,18 @@ pub fn build_decode_test_results_command<M: BuildManifest>(
     )
 }
 
+/// Decodes a standalone runner's inline canonical report under its workspace root.
+pub fn build_decode_inline_test_results_command(payload: Value) -> Result<Value, CoreError> {
+    let results = if payload.get("tests").is_none() {
+        Err(super::decode::invalid_output(
+            "The standalone test report is missing its tests array.",
+        ))
+    } else {
+        outputs::inline_test_results(&payload, ".")
+    };
+    Ok(outcome(results.map(|results| ("results", results))))
+}
+
 /// `build.decodeDiagnostics`: file diagnostics from process output.
 pub fn build_decode_diagnostics_command<M: BuildManifest>(
     payload: Value,
