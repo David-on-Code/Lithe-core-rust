@@ -1823,6 +1823,268 @@ fn wait_events_says_when_events_were_dropped() {
 }
 
 #[test]
+fn event_replay_is_bounded_by_bytes_and_reports_an_oversized_gap() {
+    let queue = crate::events::EventQueue::default();
+    for _ in 0..20 {
+        queue.push(
+            "agent-0",
+            json!({"kind":"notice", "text":"x".repeat(1024 * 1024)}),
+        );
+    }
+    let batch = queue.wait(0, Duration::ZERO, 512);
+    let bytes = serde_json::to_vec(&batch["events"]).unwrap().len();
+    eprintln!("retained replay JSON: {bytes} bytes");
+    assert!(bytes <= 16 * 1024 * 1024, "replay retained {bytes} bytes");
+    assert_eq!(batch["missed"], true);
+    queue.push(
+        "agent-0",
+        json!({"kind":"notice", "text":"x".repeat(17 * 1024 * 1024)}),
+    );
+    let gap = queue.wait(20, Duration::ZERO, 512);
+    assert_eq!(gap["missed"], true);
+    assert_eq!(gap["next"], 21);
+}
+
+#[test]
+fn interaction_replay_keeps_one_current_snapshot_without_losing_queued_content() {
+    let harness = Harness::new("snapshot-memory", ALL_GRANTS);
+    let session = harness.start();
+    harness.run("agents.prompt", json!({"session":session,"text":"first"}));
+    for _ in 0..3 {
+        harness.run(
+            "agents.prompt",
+            json!({"session":session,"mode":"queue","text":"x".repeat(128 * 1024)}),
+        );
+    }
+    for _ in 0..64 {
+        harness
+            .report(
+                &session,
+                json!([{"kind":"interactionCapabilities","questions":true}]),
+            )
+            .unwrap();
+    }
+    let batch = harness.run("agents.waitEvents", json!({"limit":512}));
+    let snapshots: Vec<_> = batch["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["event"]["kind"] == "interactionState")
+        .collect();
+    let bytes = serde_json::to_vec(&snapshots).unwrap().len();
+    eprintln!(
+        "retained interaction JSON: {bytes} bytes in {} snapshots",
+        snapshots.len()
+    );
+    assert_eq!(
+        snapshots.len(),
+        1,
+        "only the latest interaction is replayable"
+    );
+    assert_eq!(
+        snapshots[0]["event"]["queue"],
+        harness.sessions()[0]["interaction"]["queue"]
+    );
+    assert_eq!(
+        batch["missed"], false,
+        "superseding a snapshot loses no current state"
+    );
+}
+
+#[test]
+fn stopping_suppresses_late_questions_but_validates_the_report_and_allows_resume() {
+    let harness = Harness::new("stop-question", ALL_GRANTS);
+    let session = harness.start();
+    harness.run("agents.prompt", json!({"session":session,"text":"first"}));
+    harness.run(
+        "agents.prompt",
+        json!({"session":session,"mode":"queue","text":"next"}),
+    );
+    harness
+        .report(
+            &session,
+            json!([{"kind":"interactionCapabilities","questions":true}]),
+        )
+        .unwrap();
+    harness.run("agents.cancel", json!({"session":session}));
+    let question = json!({"kind":"questionRequested","turn":1,"request":"late","questions":[
+        {"id":"scope","title":"Scope","text":"Which scope?","allowText":true}
+    ]});
+    let ended = json!({"kind":"turnEnded","turn":1,"reason":"cancelled"});
+    let mut foreign = question.clone();
+    foreign["turn"] = json!(2);
+    assert_eq!(
+        harness
+            .report(&session, json!([foreign, ended]))
+            .unwrap_err()
+            .code,
+        codes::HOST_PRECONDITION_FAILED
+    );
+    let mut malformed = question.clone();
+    malformed["questions"] = json!([]);
+    assert_eq!(
+        harness
+            .report(&session, json!([malformed, ended]))
+            .unwrap_err()
+            .code,
+        codes::HOST_INVALID_PARAMS
+    );
+    harness.report(&session, json!([question])).unwrap();
+    assert_eq!(harness.sessions()[0]["interaction"]["questions"], json!([]));
+    assert_eq!(
+        harness.refused(
+            "agents.respondQuestion",
+            json!({"session":session,"request":"late","cancelled":true})
+        ),
+        "agents.questionNotPending"
+    );
+    harness
+        .report(
+            &session,
+            json!([question, {"kind":"questionClosed","turn":1,"request":"late"}, ended]),
+        )
+        .unwrap();
+    let state = &harness.sessions()[0]["interaction"];
+    assert_eq!(state["activeTurn"], 0);
+    assert_eq!(state["stopping"], false);
+    assert_eq!(state["paused"], true);
+    assert_eq!(state["questions"], json!([]));
+    assert_eq!(state["answering"], json!([]));
+    let batch = harness.run("agents.waitEvents", json!({}));
+    assert!(!batch["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|entry| entry["event"]["kind"] == "questionRequested"));
+    harness.run(
+        "agents.updateQueue",
+        json!({"session":session,"resume":true}),
+    );
+    harness
+        .link
+        .await_notice(AGENTS_DID_PROMPT, |p| p["turn"] == 2 && p["text"] == "next");
+}
+
+#[test]
+fn rejected_input_recovery_survives_eviction_lost_reads_exit_and_explicit_acknowledgement() {
+    let harness = Harness::new("recovery-replay", ALL_GRANTS);
+    let session = harness.start();
+    harness.run("agents.prompt", json!({"session":session,"text":"first"}));
+    harness
+        .report(
+            &session,
+            json!([{"kind":"interactionCapabilities","steering":true}]),
+        )
+        .unwrap();
+    let sent = harness.run("agents.prompt", json!({"session":session,"mode":"steer","expectedTurn":1,"text":"keep this original input"}));
+    harness
+        .link
+        .await_notice(AGENTS_DID_PROMPT, |p| p["input"] == sent["input"]);
+    harness.report(&session, json!([{"kind":"inputResolved","turn":1,"input":sent["input"],"accepted":false,"code":"cancelled"}])).unwrap();
+    let first = harness.run("agents.waitEvents", json!({}));
+    let recovery = first["recoveries"][0].clone();
+    let sequence = recovery["sequence"].as_u64().unwrap();
+    assert_eq!(
+        recovery["event"]["content"]["text"],
+        "keep this original input"
+    );
+    // Another window's future probe neither consumes nor receives the draft.
+    let probe = harness.run("agents.waitEvents", json!({"after":1_u64 << 53}));
+    assert_eq!(probe["recoveries"], json!([]));
+    harness.run("agents.close", json!({"session":session}));
+    harness.link.server(0).exit(Some(0));
+    assert!(harness.settle(), "closed synthetic CLI must end");
+    for _ in 0..8200 {
+        harness
+            .runtime
+            .live
+            .queue
+            .push("other-window", json!({"kind":"notice"}));
+    }
+    let batch = harness.run("agents.waitEvents", json!({"after":first["next"]}));
+    assert_eq!(batch["missed"], true);
+    assert!(!batch["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|event| event["sequence"] == sequence));
+    assert_eq!(batch["recoveries"], json!([recovery]));
+    // Losing an entire response cannot consume its one-shot recovery.
+    assert_eq!(
+        harness.run("agents.waitEvents", json!({"after":batch["next"]}))["recoveries"],
+        batch["recoveries"]
+    );
+    let acknowledged = harness.run(
+        "agents.waitEvents",
+        json!({"after":batch["next"],"acknowledge":[sequence]}),
+    );
+    assert_eq!(acknowledged["recoveries"], json!([]));
+}
+
+#[test]
+fn recovery_capacity_refuses_new_steering_before_delivery_until_a_draft_is_acknowledged() {
+    let harness = Harness::new("recovery-limit", ALL_GRANTS);
+    let session = harness.start();
+    harness.run("agents.prompt", json!({"session":session,"text":"first"}));
+    harness
+        .report(
+            &session,
+            json!([{"kind":"interactionCapabilities","steering":true}]),
+        )
+        .unwrap();
+    let queue = &harness.runtime.live.queue;
+    for index in 0..64 {
+        let input = crate::interaction::Input {
+            id: format!("reserved-{index}"),
+            text: "retained".into(),
+            attachments: vec![],
+            turn: 1,
+        };
+        assert!(queue.reserve_input("closed-session", &input));
+        queue.push("closed-session", json!({"kind":"inputResolved","turn":1,"input":input.id,"accepted":false,"content":input}));
+    }
+    let request =
+        json!({"session":session,"mode":"steer","expectedTurn":1,"text":"must remain in draft"});
+    assert_eq!(
+        harness.refused("agents.prompt", request.clone()),
+        "agents.interactionBusy"
+    );
+    assert!(!harness
+        .link
+        .notices_of(AGENTS_DID_PROMPT)
+        .iter()
+        .any(|p| p["mode"] == "steer"));
+    let batch = queue.wait(0, Duration::ZERO, 512);
+    let sequence = batch["recoveries"][0]["sequence"].as_u64().unwrap();
+    queue.acknowledge(&[sequence]);
+    let sent = harness.run("agents.prompt", request);
+    harness
+        .link
+        .await_notice(AGENTS_DID_PROMPT, |p| p["input"] == sent["input"]);
+    harness
+        .report(
+            &session,
+            json!([{"kind":"inputResolved","turn":1,"input":sent["input"],"accepted":true}]),
+        )
+        .unwrap();
+    // Successful input consumes no recovery capacity, even without host ack.
+    assert!(queue.reserve_input(
+        "closed-session",
+        &crate::interaction::Input {
+            id: "next".into(),
+            text: "retained".into(),
+            attachments: vec![],
+            turn: 1
+        }
+    ));
+    let invalid = harness
+        .runtime
+        .execute("agents.waitEvents", json!({"acknowledge":vec![0;513]}))
+        .unwrap_err();
+    assert!(matches!(invalid.code, ErrorCode::InvalidRequest));
+}
+
+#[test]
 fn chunk_lines_keep_byte_offsets_and_text_lines_drop_line_breaks() {
     assert_eq!(
         crate::records::chunk_lines_for_test(10, b"a\r\nbb\nccc"),

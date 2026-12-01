@@ -358,7 +358,18 @@ impl Live {
             || events.iter().any(|event| {
                 matches!(event, SessionEvent::TurnEnded(ended) if ended.reason == crate::events::StopReason::Cancelled)
             });
-        state
+        let changed = events.iter().any(|event| {
+            matches!(
+                event,
+                SessionEvent::InteractionCapabilities(_)
+                    | SessionEvent::QuestionRequested(_)
+                    | SessionEvent::QuestionClosed(_)
+                    | SessionEvent::QuestionAnswered(_)
+                    | SessionEvent::InputResolved(_)
+                    | SessionEvent::TurnEnded(_)
+            )
+        });
+        let events = state
             .apply(&events)
             .map_err(|ReportRefusal { code, message }| refuse(code, message))?;
         for event in &events {
@@ -384,17 +395,6 @@ impl Live {
             }
             self.queue.push(&session.id, value);
         }
-        let changed = events.iter().any(|event| {
-            matches!(
-                event,
-                SessionEvent::InteractionCapabilities(_)
-                    | SessionEvent::QuestionRequested(_)
-                    | SessionEvent::QuestionClosed(_)
-                    | SessionEvent::QuestionAnswered(_)
-                    | SessionEvent::InputResolved(_)
-                    | SessionEvent::TurnEnded(_)
-            )
-        });
         if changed {
             // A steer with no CLI acknowledgement must remain recoverable when its
             // target turn ends; do not carry it into the next turn.
@@ -1165,7 +1165,21 @@ pub(crate) fn prompt(runtime: &Arc<Runtime>, payload: Value) -> Result<Value, Co
         state.interaction.queue.push_back(input.clone());
         crate::interaction::advance(runtime, &session, &mut state);
     } else {
-        crate::interaction::send_prompt(&session, &input, mode, (mode == "send").then_some(ack))?;
+        if mode == "steer" && !runtime.live.queue.reserve_input(&session.id, &input) {
+            return Err(refusal(
+                ErrorCode::InvalidRequest,
+                "agents.interactionBusy",
+                "Restore pending rejected inputs before sending another running-turn input.",
+            ));
+        }
+        if let Err(error) =
+            crate::interaction::send_prompt(&session, &input, mode, (mode == "send").then_some(ack))
+        {
+            if mode == "steer" {
+                runtime.live.queue.release_input(&session.id, &input.id);
+            }
+            return Err(error);
+        }
         if mode == "steer" {
             state.interaction.steering = Some(input.clone());
         } else {
@@ -1364,8 +1378,17 @@ pub(crate) fn wait_events(runtime: &Arc<Runtime>, payload: Value) -> Result<Valu
         timeout_milliseconds: u64,
         #[serde(default)]
         limit: Option<usize>,
+        #[serde(default)]
+        acknowledge: Vec<u64>,
     }
     let request: WaitRequest = crate::decode(payload)?;
+    if request.acknowledge.len() > 512 {
+        return Err(CoreError::new(
+            ErrorCode::InvalidRequest,
+            "At most 512 recovery sequences may be acknowledged.",
+        ));
+    }
+    runtime.live.queue.acknowledge(&request.acknowledge);
     Ok(runtime.live.queue.wait(
         request.after,
         Duration::from_millis(request.timeout_milliseconds),

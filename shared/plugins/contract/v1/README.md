@@ -3816,7 +3816,7 @@ and `mayConfigure`, whether its plugin is granted `agents.configuration`.
 | `agents.setConfigOption` | `{session, option, value}` | `{}` |
 | `agents.close` | `{session}` | `{}` |
 | `agents.sessions` | `{}` | `{sessions}`: the live sessions |
-| `agents.waitEvents` | `{after?, timeoutMilliseconds?, limit?}` | `{events: [{sequence, session, event}], next, missed}` |
+| `agents.waitEvents` | `{after?, timeoutMilliseconds?, limit?, acknowledge?: [sequence]}` | `{events: [{sequence, session, event}], next, missed, recoveries: [{sequence, session, event}]}` |
 
 - `agents.start`, `agents.prompt`, `agents.cancel`, `agents.updateQueue`,
   `agents.respondQuestion`, `agents.respondPermission` and
@@ -3908,8 +3908,28 @@ and `mayConfigure`, whether its plugin is granted `agents.configuration`.
   three seconds.
 - `agents.waitEvents` waits at most `timeoutMilliseconds` (default 0, at
   most 30000) for events after `after` and returns at most `limit` (default
-  256, at most 512). Core keeps the latest 8192 events; `missed` counts those
-  dropped before the host read them. The host calls it off its UI thread.
+  256, at most 512). Ordinary replay retains at most 8192 events and 16 MiB
+  of encoded payload plus envelope storage, evicting oldest first. `missed`
+  is a boolean indicating an evicted sequence after `after`; an oversized
+  event can be skipped entirely, and `next` still advances past the gap.
+  Per-session `interactionState` snapshots are compacted to the latest one,
+  separately from replay, until the session exits. Compaction does not set
+  `missed`: the latest snapshot replaces all preceding action state. The
+  host calls this off its UI thread.
+- `recoveries` repeats rejected/unacknowledged steering input events until
+  the owning host restores their drafts and explicitly includes their
+  sequences in `acknowledge` (default empty, at most 512). A replay cursor,
+  read by another window, or session exit never acknowledges a recovery.
+  Recoveries may precede `after`; merge them by sequence and restore each
+  once, independently of the output cursor. A future-cursor probe returns
+  only the latest `next`, without recovering or consuming other windows'
+  drafts. Recovery storage is reserved before steering is accepted: at most
+  64 inputs / 16 MiB globally, including unresolved inputs. Exhaustion is
+  `agents.interactionBusy` before delivery, leaving the new draft with the
+  host. Success releases its reservation; rejection retains original content
+  in memory until acknowledgement or runtime disposal. Recovery copies omit
+  optional backend `message` prose, preserve controlled codes, and are not
+  persisted. A host must flush acknowledgements after its last session exits.
 
 The `terminal` form needs no command: the host runs `toolPath` with
 `terminalArguments` in its own terminal, in the workspace directory, with
@@ -4100,6 +4120,13 @@ Besides the backend's events, `agents.waitEvents` carries Core's own:
 `exited {reason, exitCode?, stderrTail?}`, where `reason` is `exited`,
 `closed`, `failed` or `backendEnded` and `stderrTail` is the last 8 KiB the
 CLI wrote to standard error.
+
+Valid `questionRequested` events for the active stopping turn are checked for
+shape, bounds, capability and turn identity, then suppressed without becoming
+pending or reaching the host. A withdrawal for that turn may follow without
+finding a pending question. Neither event prevents a same-batch `turnEnded`
+from completing Stop. Malformed or foreign-turn events still reject the whole
+report; reserved answer delivery confirmations keep their normal validation.
 
 Core also emits `interactionState {activeTurn, canPrompt, canSteer, canQueue,
 canStop, stopping, paused, queue, questions, steering, answering}` when an

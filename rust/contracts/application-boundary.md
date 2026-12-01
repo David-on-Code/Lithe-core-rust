@@ -98,6 +98,12 @@ for retry. CLI support comes from explicit interaction capabilities, never a
 tool name. Hosts render `interactionState` and retain presentation drafts;
 plugins translate opaque turn, question and option IDs into their CLI's real
 protocol. No input content is logged or persisted by this interaction layer.
+Replay has both count and byte bounds; only the latest interaction snapshot of
+each live session is retained. Rejected drafts use separately reserved recovery
+storage and explicit sequence acknowledgements, so replay eviction cannot lose
+them. Hosts deduplicate recoveries independently of the replay cursor and flush
+acknowledgements even after session exit. A valid late question of the stopping
+turn is suppressed, allowing a same-batch terminal result to finish Stop.
 See [the native session contract](../../shared/plugins/contract/v1/README.md#native-sessions)
 and [the shared fixture](../fixtures/agents/turn-interaction-v1.json).
 

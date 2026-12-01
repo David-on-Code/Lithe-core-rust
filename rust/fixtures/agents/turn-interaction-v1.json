@@ -70,7 +70,12 @@
     {
       "actions": [
         {"command": "agents.cancel", "payload": {}},
-        {"report": [{"kind": "turnEnded", "turn": 2, "reason": "completed"}]}
+        {"report": [
+          {"kind": "questionRequested", "turn": 2, "request": "late", "questions": [
+            {"id": "scope", "title": "Scope", "text": "Which scope?", "allowText": true}
+          ]},
+          {"kind": "turnEnded", "turn": 2, "reason": "completed"}
+        ]}
       ],
       "events": [{"kind": "turnEnded", "turn": 2, "reason": "completed"}],
       "interaction": {

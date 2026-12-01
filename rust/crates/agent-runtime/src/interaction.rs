@@ -189,7 +189,7 @@ impl Interaction {
     }
 
     pub fn ask(&mut self, request: &QuestionRequest) -> Result<(), &'static str> {
-        if !self.capabilities.questions || self.stopping {
+        if !self.capabilities.questions {
             return Err(codes::HOST_PRECONDITION_FAILED);
         }
         if self.questions.contains_key(&request.request) {
@@ -203,7 +203,8 @@ impl Interaction {
         Ok(())
     }
 
-    /// Only interaction changes emit this small projection, never text deltas.
+    /// Only interaction changes emit this projection, never text deltas.
+    /// The event queue retains only the latest snapshot for each live session.
     pub fn projection(&self, active: Option<u64>) -> Value {
         json!({
             "kind": "interactionState", "activeTurn": active.unwrap_or(0),
@@ -242,6 +243,9 @@ pub(crate) fn send(session: &LiveSession, delivery: Delivery) -> Result<(), Core
 }
 
 pub(crate) fn publish(runtime: &Runtime, session: &LiveSession, state: &crate::events::TurnState) {
+    if state.interaction.closed {
+        return; // An exiting worker must not recreate the disposed snapshot.
+    }
     runtime
         .live
         .queue
