@@ -187,3 +187,7 @@ Every change comes only from a user action. Core reads and writes only the decla
 停止中的当前轮次仍可能报告问题。Core 校验问题的结构、限额、能力和轮次，随后抑制它；同一批的结束事件继续生效。插件可以撤回该问题，不能因为用户已停止就反复重报整个结束批次。畸形或其他轮次的事件仍使整批报告失败，四语 SDK 的报告类型和调用接口均不变。
 
 桌面宿主的事件重放同时受 8192 条和 16 MiB 限额约束，每个活动会话只保留最新交互快照。被拒绝的补充通过独立 `recoveries` 返回，宿主恢复后在下次 `agents.waitEvents` 用 `acknowledge` 确认序列；仅推进游标不代表恢复成功。预留恢复容量耗尽时，新的补充会在交付前返回 `agents.interactionBusy`。详情见[原生会话契约](../../contract/v1/README.md#native-sessions)。
+
+当前交互快照的 `permissions` 保存完整未决权限请求（最多 16 个，沿用上报字段的大小限制），包含不透明的请求、工具关联和选项 ID。原 `permissionRequested` 被无关输出淘汰后，宿主仍能重建按钮并回答；回答、轮次结束和会话退出释放对应请求。宿主用存在的列表替换权限卡片，空列表清理已结束请求；旧 Core 省略该字段时沿用事件处理。
+
+The current interaction snapshot's `permissions` retains complete pending permission requests (at most 16, with the report field bounds), including opaque request, tool-call and option IDs. Hosts can reconstruct and answer them after unrelated output evicts the original `permissionRequested`. Decisions, turn end and session exit release requests. A present list replaces permission cards, including an empty list; absence on older Core preserves event-based handling.

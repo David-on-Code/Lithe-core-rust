@@ -99,7 +99,11 @@ tool name. Hosts render `interactionState` and retain presentation drafts;
 plugins translate opaque turn, question and option IDs into their CLI's real
 protocol. No input content is logged or persisted by this interaction layer.
 Replay has both count and byte bounds; only the latest interaction snapshot of
-each live session is retained. Rejected drafts use separately reserved recovery
+each live session is retained. It includes complete bounded pending permission
+requests, so hosts can reconstruct option buttons after the original request is
+evicted; decisions, turn end and exit release them. An omitted permissions list
+on older Core preserves event-based handling; a present list replaces it.
+Rejected drafts use separately reserved recovery
 storage and explicit sequence acknowledgements, so replay eviction cannot lose
 them. Hosts deduplicate recoveries independently of the replay cursor and flush
 acknowledgements even after session exit. A valid late question of the stopping

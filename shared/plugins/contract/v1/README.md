@@ -3913,7 +3913,9 @@ and `mayConfigure`, whether its plugin is granted `agents.configuration`.
   is a boolean indicating an evicted sequence after `after`; an oversized
   event can be skipped entirely, and `next` still advances past the gap.
   Per-session `interactionState` snapshots are compacted to the latest one,
-  separately from replay, until the session exits. Compaction does not set
+  separately from replay, until the session exits. Complete pending permission
+  requests are part of that snapshot and survive unrelated output eviction.
+  Compaction does not set
   `missed`: the latest snapshot replaces all preceding action state. The
   host calls this off its UI thread.
 - `recoveries` repeats rejected/unacknowledged steering input events until
@@ -4137,11 +4139,21 @@ from completing Stop. Malformed or foreign-turn events still reject the whole
 report; reserved answer delivery confirmations keep their normal validation.
 
 Core also emits `interactionState {activeTurn, canPrompt, canSteer, canQueue,
-canStop, stopping, paused, queue, questions, steering, answering}` when an
+canStop, stopping, paused, queue, questions, permissions, steering, answering}` when an
 interaction changes, not for token deltas. `activeTurn` is 0 when idle;
 `queue` and `steering` carry `{id, text, attachments}` (`steering` is null
 when absent), `questions` carries pending request objects, and `answering`
-lists request IDs awaiting delivery confirmation. `agents.sessions` includes
+lists request IDs awaiting delivery confirmation. `permissions` is the complete
+current list of pending `{turn, permission, title, toolCallID?, options}` objects,
+using the same opaque IDs and bounds as `permissionRequested`: at most 16
+requests per session, each title at most 1 MiB, at most eight options, and
+IDs/option labels at most 1024 bytes. Atomic report checks share these immutable
+requests rather than cloning their bodies. Permission creation and decisions
+publish a fresh snapshot; decisions, turn end and session exit release the
+retained requests. The host replaces its permission cards from a present list,
+including an empty list after a decision whose replay event was missed. An
+older Core may omit `permissions`; absence preserves event-based handling.
+`agents.sessions` includes
 the same projection as `interaction` for each live session. The host renders
 these action flags instead of deriving its own queue or stop state.
 

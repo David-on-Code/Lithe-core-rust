@@ -1890,6 +1890,109 @@ fn event_replay_is_bounded_by_bytes_and_reports_an_oversized_gap() {
 }
 
 #[test]
+fn pending_permissions_survive_unrelated_replay_eviction_and_clear_with_their_lifecycle() {
+    let mut harness = Harness::new("permission-replay", ALL_GRANTS);
+    let session = harness.start();
+    let other = harness.start();
+    for id in [&session, &other] {
+        harness.run("agents.prompt", json!({"session":id,"text":"first"}));
+    }
+    let request = json!({
+        "turn":1,"permission":"opaque-request","title":"Allow the requested action?",
+        "toolCallID":"opaque-tool","options":[
+            {"id":"opaque-allow-42","label":"Proceed once","optionKind":"allowOnce"},
+            {"id":"opaque-deny-73","label":"Do not proceed","optionKind":"rejectOnce"}
+        ]
+    });
+    let mut event = request.clone();
+    event["kind"] = json!("permissionRequested");
+    harness.report(&session, json!([event])).unwrap();
+    for _ in 0..18 {
+        harness
+            .report(
+                &other,
+                json!([{
+                    "kind":"message","turn":1,"role":"assistant","messageID":"output",
+                    "text":"x".repeat(950 * 1024),"delta":true
+                }]),
+            )
+            .unwrap();
+    }
+    let batch = harness.run("agents.waitEvents", json!({"limit":512}));
+    assert_eq!(batch["missed"], true);
+    let events = batch["events"].as_array().unwrap();
+    assert!(!events
+        .iter()
+        .any(|entry| entry["event"]["kind"] == "permissionRequested"));
+    let snapshot = events
+        .iter()
+        .find(|entry| entry["session"] == session && entry["event"]["kind"] == "interactionState")
+        .expect("the waiting session retains its current action snapshot");
+    assert_eq!(snapshot["event"]["permissions"], json!([request]));
+    let current = || {
+        harness
+            .sessions()
+            .into_iter()
+            .find(|entry| entry["session"] == session)
+            .unwrap()
+    };
+    assert_eq!(current()["interaction"]["permissions"], json!([request]));
+    assert_eq!(
+        harness.refused(
+            "agents.respondPermission",
+            json!({
+                "session":session,"permission":"opaque-request","option":"guessed-option"
+            })
+        ),
+        "agents.unknownPermissionOption"
+    );
+    assert_eq!(current()["interaction"]["permissions"], json!([request]));
+    harness.run(
+        "agents.respondPermission",
+        json!({
+            "session":session,"permission":"opaque-request","option":"opaque-allow-42"
+        }),
+    );
+    assert_eq!(
+        harness
+            .link
+            .await_notice(AGENTS_DID_DECIDE_PERMISSION, |_| true),
+        json!({
+            "session":session,"turn":1,"permission":"opaque-request","option":"opaque-allow-42"
+        })
+    );
+    assert_eq!(current()["interaction"]["permissions"], json!([]));
+    let decided = harness.run(
+        "agents.waitEvents",
+        json!({"after":batch["next"],"limit":512}),
+    );
+    assert!(decided["events"].as_array().unwrap().iter().any(|entry| {
+        entry["session"] == session
+            && entry["event"]["kind"] == "interactionState"
+            && entry["event"]["permissions"] == json!([])
+    }));
+    harness.report(&session, json!([event])).unwrap();
+    harness
+        .report(
+            &session,
+            json!([{"kind":"turnEnded","turn":1,"reason":"completed"}]),
+        )
+        .unwrap();
+    assert_eq!(current()["interaction"]["permissions"], json!([]));
+    harness.run("agents.prompt", json!({"session":session,"text":"second"}));
+    event["turn"] = json!(2);
+    harness.report(&session, json!([event])).unwrap();
+    let retained = harness.runtime.live.session(&session).unwrap();
+    harness.link.server(0).exit(Some(0));
+    harness.next_event(&session, "exited");
+    assert!(retained.lock_turns().pending.is_empty());
+    let exited = harness.run("agents.waitEvents", json!({"limit":512}));
+    assert!(!exited["events"].as_array().unwrap().iter().any(|entry| {
+        entry["session"] == session && entry["event"]["kind"] == "interactionState"
+    }));
+}
+
+#[test]
 fn interaction_replay_keeps_one_current_snapshot_without_losing_queued_content() {
     let harness = Harness::new("snapshot-memory", ALL_GRANTS);
     let session = harness.start();
@@ -2193,6 +2296,8 @@ fn turn_interaction_follows_the_shared_application_fixture() {
                             | "inputResolved"
                             | "questionRequested"
                             | "questionAnswered"
+                            | "permissionRequested"
+                            | "permissionDecided"
                     )
                 )
             })

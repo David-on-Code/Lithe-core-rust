@@ -10,7 +10,7 @@ use lithe_agent_sessions::Tokens;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::{Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Most events one report carries.
@@ -392,8 +392,8 @@ pub(crate) struct TurnState {
     pub last_turn: u64,
     /// The turn in progress, if any.
     pub active_turn: Option<u64>,
-    /// Permission requests waiting for the user: ID to the turn and options.
-    pub pending: BTreeMap<String, (u64, Vec<PermissionOption>)>,
+    /// Complete pending requests, shared across atomic report checks.
+    pub pending: BTreeMap<String, Arc<PermissionRequest>>,
     /// The agent CLI's own session ID, once reported.
     pub agent_session_id: Option<String>,
     /// The settings the backend last reported: ID to the values it may take.
@@ -403,6 +403,13 @@ pub(crate) struct TurnState {
 }
 
 impl TurnState {
+    /// Current action state, including bounded permissions independent of replay.
+    pub fn projection(&self) -> Value {
+        let mut projection = self.interaction.projection(self.active_turn);
+        projection["permissions"] = json!(self.pending.values().map(|v| &**v).collect::<Vec<_>>());
+        projection
+    }
+
     /// Starts the next turn. `None` while a turn is still in progress.
     pub fn start_turn(&mut self) -> Option<u64> {
         if self.active_turn.is_some() {
@@ -507,6 +514,12 @@ impl TurnState {
             SessionEvent::Plan(plan) => self.require_active(plan.turn)?,
             SessionEvent::PermissionRequested(request) => {
                 self.require_active(request.turn)?;
+                if self.interaction.closed {
+                    return Err((
+                        PRECONDITION_FAILED,
+                        "belongs to a closing session".to_string(),
+                    ));
+                }
                 if self.pending.contains_key(&request.permission) {
                     return Err((
                         INVALID_PARAMS,
@@ -519,10 +532,8 @@ impl TurnState {
                         "exceeds the permission requests a session may wait on".to_string(),
                     ));
                 }
-                self.pending.insert(
-                    request.permission.clone(),
-                    (request.turn, request.options.clone()),
-                );
+                self.pending
+                    .insert(request.permission.clone(), Arc::new(request.clone()));
             }
             SessionEvent::Usage(usage) => {
                 if let Some(turn) = usage.turn {
@@ -554,7 +565,7 @@ impl TurnState {
                 if ended.reason != StopReason::Completed {
                     self.interaction.paused = true;
                 }
-                self.pending.retain(|_, (turn, _)| *turn != ended.turn);
+                self.pending.retain(|_, request| request.turn != ended.turn);
             }
         }
         Ok(())
@@ -574,13 +585,17 @@ impl TurnState {
     /// Takes the user's answer to a waiting permission request. The option
     /// must be one the request listed.
     pub fn decide(&mut self, permission: &str, option: &str) -> Result<u64, &'static str> {
-        let Some((turn, options)) = self.pending.get(permission) else {
+        let Some(request) = self.pending.get(permission) else {
             return Err("agents.permissionNotPending");
         };
-        if !options.iter().any(|candidate| candidate.id == option) {
+        if !request
+            .options
+            .iter()
+            .any(|candidate| candidate.id == option)
+        {
             return Err("agents.unknownPermissionOption");
         }
-        let turn = *turn;
+        let turn = request.turn;
         self.pending.remove(permission);
         Ok(turn)
     }

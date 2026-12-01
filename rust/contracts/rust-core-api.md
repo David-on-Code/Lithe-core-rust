@@ -482,7 +482,7 @@ or removing a command fails until the table changes in the same commit.
 | `ai.inlineEdit.decode` | Decode the replacement text of an inline edit response |
 | `agents.configure` | Load the agents enabled plugins declare, with the permissions the user granted |
 | `agents.catalog` | List the configured agents |
-| `agents.sessions` | List the live agent sessions |
+| `agents.sessions` | List live agent sessions with the current interaction and complete bounded pending permissions |
 | `agents.start` | Start a native agent session the user asked for |
 | `agents.prompt` | Send, queue or steer the user's prompt and attachments, retaining queued or unconfirmed input until its outcome |
 | `agents.cancel` | Mark the current turn stopping and pause the queue until a real turn-end event |

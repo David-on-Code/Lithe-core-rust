@@ -246,10 +246,7 @@ pub(crate) fn publish(runtime: &Runtime, session: &LiveSession, state: &crate::e
     if state.interaction.closed {
         return; // An exiting worker must not recreate the disposed snapshot.
     }
-    runtime
-        .live
-        .queue
-        .push(&session.id, state.interaction.projection(state.active_turn));
+    runtime.live.queue.push(&session.id, state.projection());
 }
 
 /// Reserves the next queued turn while locked, preserving FIFO against a

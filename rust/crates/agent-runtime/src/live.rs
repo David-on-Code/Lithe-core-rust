@@ -136,6 +136,7 @@ impl LiveSession {
         let mut state = self.lock_turns();
         state.interaction.closed = true;
         state.interaction.paused = true;
+        state.pending.clear();
         // Closing and recovering are one transition. A report or delivery
         // worker cannot claim the same input after it has been returned.
         if let Some(input) = state.interaction.steering.take() {
@@ -228,7 +229,7 @@ impl Live {
                 if let Some(id) = &turns.agent_session_id {
                     entry["agentSessionID"] = json!(id);
                 }
-                entry["interaction"] = turns.interaction.projection(turns.active_turn);
+                entry["interaction"] = turns.projection();
                 entry
             })
             .collect();
@@ -362,6 +363,7 @@ impl Live {
             matches!(
                 event,
                 SessionEvent::InteractionCapabilities(_)
+                    | SessionEvent::PermissionRequested(_)
                     | SessionEvent::QuestionRequested(_)
                     | SessionEvent::QuestionClosed(_)
                     | SessionEvent::QuestionAnswered(_)
@@ -1255,8 +1257,8 @@ pub(crate) fn respond_permission(
     let request: PermissionAnswer = crate::decode(payload)?;
     require_user("answer a permission request of")?;
     let session = runtime.live.session(&request.session)?;
-    let turn = session
-        .lock_turns()
+    let mut state = session.lock_turns();
+    let turn = state
         .decide(&request.permission, &request.option)
         .map_err(|code| {
             refusal(
@@ -1274,6 +1276,8 @@ pub(crate) fn respond_permission(
             "option": request.option,
         }),
     );
+    crate::interaction::publish(runtime, &session, &state);
+    drop(state);
     runtime
         .link
         .notify(
