@@ -110,6 +110,19 @@ class AgentsTest {
                     }
 
                     @Override
+                    public void steer(long turn, String input, String text, List<AgentAttachment> attachments) {
+                        record(id, "steer", turn, input, text, Collections.emptyList());
+                        if (text.equals("fail")) throw new IllegalStateException("steer_failed");
+                    }
+
+                    @Override
+                    public void answerQuestion(long turn, String request, List<AgentQuestionAnswer> answers, boolean cancelled) {
+                        List<Object> values = new ArrayList<>();
+                        for (AgentQuestionAnswer answer : answers) { values.add(map("question",answer.question(),"options",answer.options(),"text",answer.text())); }
+                        record(id, "answerQuestion", turn, request, values, cancelled);
+                    }
+
+                    @Override
                     public void cancel(long turn) {
                         record(id, "cancel", turn);
                     }
@@ -299,6 +312,26 @@ class AgentsTest {
             }
         }
         assertEquals(1, host.close());
+    }
+
+    @Test
+    void collaborationRoutesSteeringAndConfirmsQuestionDelivery() {
+        Recorder recorder = new Recorder();
+        TestHost host = session(recorder.backend);
+        Map<String, Object> collaboration = object(FIXTURE.get("collaboration"));
+        sendAll(host, collaboration.get("notifications"));
+        Set<Object> answered = new HashSet<>();
+        for (Object expected : list(collaboration.get("reports"))) {
+            Map<String, Object> report = host.waitFor(
+                    message -> "lithe/host/agents/report".equals(message.get("method"))
+                            && !answered.contains(message.get("id")), "interaction delivery");
+            answered.add(report.get("id"));
+            assertEquals(expected, report.get("params"));
+            host.send(map("id", report.get("id"), "result", map()));
+        }
+        assertEquals(collaboration.get("calls"), recorder.bySession(count(collaboration.get("calls"))));
+        assertEquals(1, host.close());
+        assertEquals(Collections.emptyList(), failureCodes(host));
     }
 
     @Test
