@@ -2171,12 +2171,16 @@ range comparisons.
 
 `git.comparison` accepts `root` plus the same `reference` or `gitReference` /
 `targetGitReference` forms and returns the deterministically ordered changed
-files. `includeUntracked: true` adds untracked worktree files with status `A`
-and `isUntracked: true`, deduplicated by path; omitted or false keeps the
-previous response. The flag is invalid for a two-reference range. If status
+files. Optional `pathspecs` limit both sides of the comparison as literal
+repository-relative paths; naming a directory covers the paths below it, and
+omitting the list keeps the whole-repository response. `includeUntracked: true`
+adds untracked worktree files with status `A` and `isUntracked: true`,
+deduplicated by path and limited by the same pathspecs; omitted or false keeps
+the previous response. The flag is invalid for a two-reference range. If status
 cannot be read, the request fails rather than returning an incomplete result.
-See `rust/fixtures/git/comparison-untracked-v1.json`. Platforms must not
-construct a two-ref range themselves.
+See `rust/fixtures/git/comparison-untracked-v1.json` and
+`rust/fixtures/git/comparison-pathspecs-v1.json`. Platforms must not construct
+a two-ref range themselves.
 `git.apply` accepts `root`, `patch`, and `mode`; supported modes are `stage`,
 `unstage`, `discard`, `restoreIndex`, `worktree`, `restoreIndexCheck`, and
 `worktreeCheck`. The two `*Check` modes only test whether the reverse patch

@@ -262,17 +262,26 @@ pub fn comparison(request: GitComparisonRequest) -> Result<GitComparisonResponse
     )?
     .ok_or_else(|| CoreError::new(ErrorCode::InvalidRequest, "Missing Git reference"))?;
     validate_revision(&reference)?;
+    let pathspecs = if request.pathspecs.is_empty() {
+        Vec::new()
+    } else {
+        validate_paths(&request.pathspecs)?
+    };
+    let mut arguments = vec!["-c".to_string(), "core.quotepath=false".to_string()];
+    if !pathspecs.is_empty() {
+        arguments.push("--literal-pathspecs".to_string());
+    }
+    arguments.extend([
+        "diff".to_string(),
+        "--name-status".to_string(),
+        "--find-renames".to_string(),
+        reference,
+        "--".to_string(),
+    ]);
+    arguments.extend(pathspecs.iter().cloned());
     let response = readonly_command(GitCommandRequest {
         root: root.clone(),
-        arguments: vec![
-            "-c".to_string(),
-            "core.quotepath=false".to_string(),
-            "diff".to_string(),
-            "--name-status".to_string(),
-            "--find-renames".to_string(),
-            reference,
-            "--".to_string(),
-        ],
+        arguments,
         input: None,
     })?;
     if response.exit_code != 0 {
@@ -295,11 +304,13 @@ pub fn comparison(request: GitComparisonRequest) -> Result<GitComparisonResponse
         .into_iter()
         .map(|file| (file.path.clone(), file))
         .collect();
-    for change in snapshot
-        .changes
-        .into_iter()
-        .filter(|change| change.untracked)
-    {
+    for change in snapshot.changes.into_iter().filter(|change| {
+        change.untracked
+            && (pathspecs.is_empty()
+                || pathspecs
+                    .iter()
+                    .any(|pathspec| literal_pathspec_matches(pathspec, &change.path)))
+    }) {
         by_path
             .entry(change.path.clone())
             .or_insert(GitFileResponse {
@@ -311,6 +322,16 @@ pub fn comparison(request: GitComparisonRequest) -> Result<GitComparisonResponse
     Ok(GitComparisonResponse {
         files: by_path.into_values().collect(),
     })
+}
+
+/// Matches a repository-relative status path against a literal pathspec. As in
+/// Git, naming a directory also covers everything below it.
+fn literal_pathspec_matches(pathspec: &str, path: &str) -> bool {
+    let pathspec = pathspec.trim_end_matches('/');
+    path == pathspec
+        || path
+            .strip_prefix(pathspec)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 pub(crate) fn commit_selected_paths(

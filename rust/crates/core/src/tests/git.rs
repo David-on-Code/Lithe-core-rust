@@ -230,6 +230,59 @@ fn git_comparison_can_include_untracked_worktree_files() {
 }
 
 #[test]
+fn git_comparison_pathspecs_limit_tracked_and_untracked_files() {
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let root = temporary_root("comparison-pathspecs");
+    let _cleanup = Cleanup(root.clone());
+    fs::create_dir_all(&root).unwrap();
+    let run = |arguments: &[&str]| {
+        let result = Command::new("git")
+            .args(arguments)
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{:?}: {}",
+            arguments,
+            String::from_utf8_lossy(&result.stderr)
+        );
+    };
+    run(&["init", "--template=", "-q"]);
+    run(&["config", "core.autocrlf", "false"]);
+    run(&["config", "user.name", "Lithe Test"]);
+    run(&["config", "user.email", "test@example.com"]);
+    fs::write(root.join("a-first.txt"), "before\n").unwrap();
+    fs::write(root.join("z-target.txt"), "before\n").unwrap();
+    run(&["add", "a-first.txt", "z-target.txt"]);
+    run(&["-c", "commit.gpgsign=false", "commit", "-qm", "initial"]);
+    fs::write(root.join("a-first.txt"), "after\n").unwrap();
+    fs::write(root.join("z-target.txt"), "after\n").unwrap();
+    fs::write(root.join("a-untracked.txt"), "new\n").unwrap();
+
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../../fixtures/git/comparison-pathspecs-v1.json"
+    ))
+    .unwrap();
+    let mut payload = fixture["request"].clone();
+    payload["root"] = serde_json::json!(root);
+    let response: Value = serde_json::from_str(&execute_json(
+        &serde_json::json!({
+            "id": "comparison-pathspecs", "command": "git.comparison", "payload": payload
+        })
+        .to_string(),
+    ))
+    .unwrap();
+    assert_eq!(response["ok"], true, "{response}");
+    assert_eq!(response["data"]["files"], fixture["expected"]);
+}
+
+#[test]
 fn git_status_returns_contract_shape() {
     let root = temporary_root("git");
     fs::create_dir_all(&root).expect("temporary repository should be creatable");

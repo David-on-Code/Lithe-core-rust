@@ -471,6 +471,9 @@ pub struct GitComparisonRequest {
     /// Include untracked worktree files; incompatible with reference-to-reference comparisons.
     #[serde(default)]
     pub include_untracked: bool,
+    /// Optional literal pathspecs limiting the comparison.
+    #[serde(default)]
+    pub pathspecs: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
