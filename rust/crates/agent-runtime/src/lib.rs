@@ -84,6 +84,7 @@ pub const AGENT_SESSION_COMMANDS: &[&str] = &[
     "agentSessions.list",
     "agentSessions.search",
     "agentSessions.read",
+    "agentSessions.page",
     "agentSessions.stats",
     "agentSessions.calls",
 ];
@@ -152,6 +153,7 @@ impl Runtime {
             "agentSessions.list" => self.records.list(self, payload),
             "agentSessions.search" => self.records.search(self, payload),
             "agentSessions.read" => self.records.read(self, payload),
+            "agentSessions.page" => self.records.page(self, payload),
             "agentSessions.stats" => self.records.stats(self, payload),
             "agentSessions.calls" => self.records.calls(self, payload),
             "agentLibrary.configure" => self.library.configure(payload),

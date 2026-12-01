@@ -4024,7 +4024,7 @@ host never sees them):
 | --- | --- | --- | --- |
 | `lithe/host/agents/write` | `agents.native` | `{session, lines}` | `{}` |
 | `lithe/host/agents/report` | `agents.native` | `{session, events}` | `{}` |
-| `lithe/host/agents/usage` | `agents.usage.read` | `{sinceMs?, untilMs?, groupBy, utcOffsetSeconds?}` | `{sinceMs, untilMs, summaries, speeds, rateLimits}` |
+| `lithe/host/agents/usage` | `agents.usage.read` | `{sinceMs?, untilMs?, groupBy, utcOffsetSeconds?, hourAnchorMs?}` | `{sinceMs, untilMs, summaries, speeds, rateLimits}` |
 
 - `write` takes 1–256 lines of at most 16 MiB together, none with a line
   break; Core adds the newline. More than 64 writes waiting for the CLI is
@@ -4034,9 +4034,17 @@ host never sees them):
   event of a turn that is not the active one is `-32019`; more than 16
   pending permission requests is `-32014`.
 - `usage` sums the [session records](#session-records) of the agents whose
-  records the user enabled, grouped by `day`, `agent` or `model`, between
+  records the user enabled, grouped by `hour`, `day`, `agent` or `model`, between
   `sinceMs` and `untilMs` (default the 30 days before tomorrow, at most 366
-  days; `utcOffsetSeconds` within ±14 hours sets the day boundary).
+  days; `utcOffsetSeconds` within ±14 hours sets the local calendar boundary).
+  With `groupBy: "hour"`, each summary uses `key: {kind: "hour", startMs}`.
+  The start is an absolute Unix millisecond timestamp. By default the buckets
+  start on the hour at the given fixed offset (UTC if omitted). Optional
+  `hourAnchorMs` aligns hour boundaries to the given Unix millisecond instant.
+  For a rolling window, set it to `sinceMs`. Each bucket spans 3,600,000 ms;
+  the filter includes starts at `sinceMs` and excludes starts at `untilMs`.
+  Only occupied buckets are returned, oldest first. An anchor on another
+  grouping is invalid. Older hosts reject the new grouping or field.
   `speeds` ranks the models of the same calls by median output speed.
   `rateLimits` holds the latest quota windows of the agents the user may run
   or read. While the records are being written the answer is `-32020`; before
@@ -4177,9 +4185,9 @@ Lithe list, search and sum them without the CLI running:
   order?, offset, limit, titles, counts?}` (at most 500), `agentSessions.search {text, agents?,
   sessionID?, limit}` (at most 200), `agentSessions.read {agent, path,
   range}` and `agentSessions.stats {agents?, sessionID?, sinceMs?, untilMs?,
-  groupBy, utcOffsetSeconds}` serve the host's own views; `agent` is
-  `<pluginID>/<agentID>`, and `stats` groups by `day`, `agent`, `model`,
-  `session` or `cwd`.
+  groupBy, utcOffsetSeconds, hourAnchorMs?}` serve the host's own views; `agent` is
+  `<pluginID>/<agentID>`, and `stats` groups by `hour`, `day`, `agent`, `model`,
+  `session` or `cwd`. Hour keys and alignment follow the `agents/usage` rules above.
 - `agentSessions.calls {agents?, sessionID?, sinceMs?, untilMs?, model?,
   failed?, offset?, limit}` serves the host's request table: the calls the
   filter keeps, most recent first, `limit` 1–500 at an `offset` of at most
@@ -4204,6 +4212,11 @@ Lithe list, search and sum them without the CLI running:
   changed since the cache read it; sync and list again. A backend's whole
   `messages` answer must fit the 1 MiB function result bound, so a host pages
   a long record with ranges well below it.
+- A listed session also gives `generation`, an opaque integer naming the
+  cache's reading of `path`. It stays the same while the file only grows and
+  changes when the file was replaced or truncated and read again from the
+  start; byte offsets taken under another generation do not apply. It was
+  added within `agents` 0; an older Core does not answer it.
 - `sessionID`, `readBytes` and `end` were added within `agents` 0. A Core
   that predates them refuses `sessionID` as an unknown field, answers neither
   `readBytes` nor `end`, and may hand `read` a range that ends inside a line;
@@ -4249,12 +4262,36 @@ state?}` and has 30 seconds. It answers:
   conversation text;
 - `rateLimits`: `{atMs, windows, plan?}`, the latest quota the file shows.
 
-`read` receives `{agentID, sourceID, mode, items: [{path, lines}]}` and has
+`read` receives `{agentID, sourceID, mode, messageIDs?, items: [{path, lines}]}` and has
 15 seconds. It answers exactly `{items}`, one per request item: in `titles`
 mode `{title}` (cut to 512 bytes), in `messages` mode `{messages}`, at most
-2048 `{role, text, atMs?, toolName?}` with `role` one of `user`,
+2048 `{role, text, id?, atMs?, toolName?}` with `role` one of `user`,
 `assistant`, `thought` and `tool`, `text` at most 1 MiB and `toolName` 1–256
-bytes.
+bytes. Optional `id` is 1–256 visible ASCII bytes, opaque to the host, stable
+within the source session, and equal for mirrored representations of the same
+message. Return it only when `messageIDs` is `true`; when absent or `false`,
+omit every `id` so older Core revisions keep accepting the original shape.
+Omit it when the format has no reliable identity. Hosts may use it to
+remove mirrors across adjacent record pages; it does not identify a live turn.
+This optional field remains within `agents` 0. Core's `agentSessions.page`
+requests IDs; title reads and the original `agentSessions.read` do not.
+
+`agentSessions.page` also sends `toolCalls: true`. Only then may a `tool`
+message carry the live [`toolCall`](#native-sessions) details: `toolCallID`
+(required with any other detail), `status` (`pending`, `inProgress`,
+`completed`, `failed`), `toolKind` (`read`, `edit`, `delete`, `move`,
+`search`, `execute`, `think`, `fetch`, `other`), `title` and `locations`
+(at most 64 `{path, line?}`), labels and paths 1 byte to 1 KiB. A call and
+its result are separate messages with the same `toolCallID`, in file order;
+`text` holds the result's output. A host folds them into one tool call the
+way it folds live `toolCall` updates, and starts a turn at each `user`
+message, so a recorded turn shows like a live one. Details on another role,
+or without `toolCallID`, are `agentSessions.invalidRead`. A backend
+translates its records with the same mapping its live session uses. This
+remains within `agents` 0; a backend that ignores `toolCalls` keeps working.
+Existing backends may ignore `messageIDs` and keep returning no IDs. This is
+a normal plugin function in all four official SDKs; no new handler or SDK
+version is required. Fixture: `fixtures/agents/record-read.json`.
 
 A summary is `{key, calls, failedCalls, compactionCalls, tokens: {input,
 output, cacheRead, cacheWrite5m, cacheWrite1h, reasoning}, cacheHitRate?,

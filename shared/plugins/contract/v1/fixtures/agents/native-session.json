@@ -530,6 +530,12 @@
     },
     {
       "call": "usage",
+      "result": {
+        "sinceMs": 1764460800000,
+        "untilMs": 1764547200000,
+        "summaries": [],
+        "rateLimits": []
+      },
       "params": {
         "groupBy": "day",
         "sinceMs": 1764460800000,
@@ -541,6 +547,51 @@
           "groupBy": "day",
           "sinceMs": 1764460800000,
           "utcOffsetSeconds": 28800
+        }
+      }
+    },
+    {
+      "call": "usage",
+      "result": {
+        "sinceMs": 1795948200123,
+        "untilMs": 1796034600123,
+        "summaries": [
+          {
+            "key": {
+              "kind": "hour",
+              "startMs": 1795948200123
+            },
+            "calls": 1,
+            "failedCalls": 0,
+            "compactionCalls": 0,
+            "tokens": {
+              "input": 42,
+              "output": 3,
+              "cacheRead": 0,
+              "cacheWrite5m": 0,
+              "cacheWrite1h": 0,
+              "reasoning": 0
+            },
+            "firstStartedAtMs": 1795948200200,
+            "lastStartedAtMs": 1795948200200
+          }
+        ],
+        "speeds": [],
+        "rateLimits": []
+      },
+      "params": {
+        "groupBy": "hour",
+        "sinceMs": 1795948200123,
+        "untilMs": 1796034600123,
+        "hourAnchorMs": 1795948200123
+      },
+      "request": {
+        "method": "lithe/host/agents/usage",
+        "params": {
+          "groupBy": "hour",
+          "sinceMs": 1795948200123,
+          "untilMs": 1796034600123,
+          "hourAnchorMs": 1795948200123
         }
       }
     }
@@ -568,8 +619,11 @@
       {
         "method": "lithe/host/agents/didPrompt",
         "params": {
-          "session": "agent-6", "turn": 1, "mode": "steer",
-          "input": "input-2", "text": "fail"
+          "session": "agent-6",
+          "turn": 1,
+          "mode": "steer",
+          "input": "input-2",
+          "text": "fail"
         }
       },
       {
@@ -616,7 +670,13 @@
           "also check refunds",
           []
         ],
-        ["steer", 1, "input-2", "fail", []],
+        [
+          "steer",
+          1,
+          "input-2",
+          "fail",
+          []
+        ],
         [
           "answerQuestion",
           1,
@@ -641,7 +701,15 @@
     "reports": [
       {
         "session": "agent-6",
-        "events": [{"kind": "inputResolved", "turn": 1, "input": "input-2", "accepted": false, "code": "internal_error"}]
+        "events": [
+          {
+            "kind": "inputResolved",
+            "turn": 1,
+            "input": "input-2",
+            "accepted": false,
+            "code": "internal_error"
+          }
+        ]
       },
       {
         "session": "agent-6",

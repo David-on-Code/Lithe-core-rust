@@ -193,15 +193,14 @@ pub fn configure(
     let root = existing_root(&request.root)?;
     validate_paths(&mut request.policy.manual_excluded_directories)?;
     validate_paths(&mut request.policy.included_directories)?;
-    // Override keys are presentation identities, never filesystem paths. Keep
-    // their spelling (including a harmless "./" from a shared rules file).
-    for key in &request.policy.glob_overrides {
+    for key in &mut request.policy.glob_overrides {
         if invalid_relative_path(key, Platform::HOST) {
             return Err(CoreError::new(
                 ErrorCode::InvalidRequest,
                 "Invalid glob override",
             ));
         }
+        *key = super::directory_actions::directory_key(key);
     }
     request.policy.glob_overrides.sort();
     request.policy.glob_overrides.dedup();
@@ -694,18 +693,12 @@ pub fn prepare_provider_exclusions(root: &Path) -> Result<Option<Arc<IndexingCon
     };
     context.check()?;
     if context.provider_scan_pending() {
-        // The same built-in rules as the snapshot below, which then reuses this prefetch.
-        context.prefetch_git_answers(&VisibilityRules::new(Vec::new(), Vec::new()))?;
+        let rules = VisibilityRules::new(Vec::new(), Vec::new());
+        context.prefetch_git_answers(&rules)?;
         if context.policy.git_ignore_enabled {
             context.prepare_parent(root, "")?;
         }
-        super::files::snapshot(super::files::WorkspaceSnapshotRequest {
-            root: root.to_string_lossy().into_owned(),
-            workspace_roots: Vec::new(),
-            hidden_directory_names: Vec::new(),
-            hidden_file_patterns: Vec::new(),
-            include_tree: false,
-        })?;
+        super::files::scan_snapshot(root.to_path_buf(), rules, false)?;
         context.check()?;
         context.git_resolved.store(true, Ordering::Release);
     }
@@ -1502,6 +1495,78 @@ mod tests {
             files::DIRECTORY_VISITS.with_borrow_mut(|trace| *trace = None);
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn review_hidden_glob_preserves_ordinary_files() {
+        let w = Workspace::new();
+        fs::write(w.0.join("README.md"), "needle").unwrap();
+        fs::create_dir(w.0.join(".cache")).unwrap();
+        fs::write(w.0.join(".cache/probe"), "needle").unwrap();
+        let resolved = review_policy(&w, ".*", json!({}));
+        assert_eq!(resolved["entries"]["."]["excluded"], false);
+        let files = w.files();
+        assert!(files.contains(&"README.md".into()) && files.contains(&"src/Included.txt".into()));
+        assert!(!files.contains(&".cache/probe".into()));
+        let policy = context(&w.0).unwrap();
+        assert_eq!(
+            policy
+                .search_reason("src/Included.txt", false, true)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            policy.search_reason(".cache/probe", false, true).unwrap(),
+            Some("manual")
+        );
+    }
+
+    fn review_policy(w: &Workspace, pattern: &str, shared: serde_json::Value) -> serde_json::Value {
+        let resolved = crate::directory_actions::resolve_presentation_command(json!({
+            "rules":{}, "sharedRules":shared, "paths":[".", "src"],
+            "pluginTypes":[{"pluginId":"dev.lithe.test.policy","id":"plugin.cache","icon":"folder",
+            "name":"Cache","color":"#008844","matchGlob":pattern,"excludeIndexing":true}],
+            "indexingPolicy":true
+        }))
+        .unwrap();
+        let mut policy = resolved["indexingPolicy"].clone();
+        policy["root"] = json!(w.0);
+        policy["gitIgnoreEnabled"] = json!(false);
+        configure(serde_json::from_value(policy).unwrap(), |_| Ok(())).unwrap();
+        resolved
+    }
+
+    #[test]
+    fn review_shared_alias_beats_directory_glob() {
+        let w = Workspace::new();
+        for alias in ["./src", "src/", "./src/./"] {
+            let resolved = review_policy(&w, "src", json!({"marks":{alias:"sources"}}));
+            assert_eq!(resolved["entries"]["src"]["role"], "sources");
+            assert!(w.files().contains(&"src/Included.txt".into()));
+        }
+    }
+
+    #[test]
+    fn review_ancestor_color_does_not_cancel_git() {
+        let result = crate::directory_actions::resolve_presentation_command(json!({
+            "rules":{"colors":{"ignored":"#abcdef"}}, "paths":["ignored", "ignored/deep"],
+            "gitExcluded":["ignored"]
+        }))
+        .unwrap();
+        for path in ["ignored/deep", "ignored"] {
+            assert_eq!(result["entries"][path]["excluded"], true);
+        }
+    }
+
+    #[test]
+    fn review_provider_scan_preserves_warm_search_index() {
+        let w = Workspace::new();
+        review_policy(&w, "ignored", json!({}));
+        let rules = VisibilityRules::new(vec![], vec![]);
+        let before = search_index::get_or_build(&w.0, &rules).unwrap();
+        prepare_provider_exclusions(&w.0).unwrap();
+        let after = search_index::get_or_build(&w.0, &rules).unwrap();
+        assert!(Arc::ptr_eq(&before, &after));
     }
 
     #[test]

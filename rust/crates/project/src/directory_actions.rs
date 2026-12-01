@@ -668,7 +668,7 @@ pub fn resolve_presentation_command(payload: Value) -> Result<Value, CoreError> 
         .rules
         .included_directories
         .iter()
-        .map(|p| ident.key(p))
+        .map(|p| ident.presentation_key(p))
         .collect();
 
     let shared_marks = request
@@ -701,7 +701,7 @@ pub fn resolve_presentation_command(payload: Value) -> Result<Value, CoreError> 
                 "Plugin directory mark role must be a built-in role or plugin.* type ID",
             ));
         }
-        let key = ident.key(&pm.path);
+        let key = ident.presentation_key(&pm.path);
         plugin_marks_map
             .entry(key.clone())
             .or_insert_with(|| (pm.role.clone(), pm.plugin_id.clone()));
@@ -713,8 +713,11 @@ pub fn resolve_presentation_command(payload: Value) -> Result<Value, CoreError> 
         }
     }
 
-    let git_excluded: BTreeSet<String> =
-        request.git_excluded.iter().map(|p| ident.key(p)).collect();
+    let git_excluded: BTreeSet<String> = request
+        .git_excluded
+        .iter()
+        .map(|p| ident.presentation_key(p))
+        .collect();
 
     // Compute manual exclusions from user + shared + plugin marks (including custom/plugin
     // types with `excludeIndexing: true`) so indexing stays aligned with presentation.
@@ -730,7 +733,7 @@ pub fn resolve_presentation_command(payload: Value) -> Result<Value, CoreError> 
         )
         .chain(request.rules.marks.keys().map(String::as_str))
     {
-        let key = ident.key(raw_path);
+        let key = ident.presentation_key(raw_path);
         let effective_role = user_marks
             .get(&key)
             .map(String::as_str)
@@ -740,7 +743,7 @@ pub fn resolve_presentation_command(payload: Value) -> Result<Value, CoreError> 
             .or_else(|| plugin_marks_map.get(&key).map(|(r, _)| r.as_str()));
         if let Some(effective) = effective_role {
             if role_excludes_indexing(effective, &custom_types) && !user_included.contains(&key) {
-                manual_excluded.insert(raw_path.to_owned());
+                manual_excluded.insert(directory_key(raw_path));
             }
         }
     }
@@ -748,8 +751,9 @@ pub fn resolve_presentation_command(payload: Value) -> Result<Value, CoreError> 
     let explicit_exclusions = request.indexing_policy.then(|| json!(manual_excluded));
     let mut entries = BTreeMap::new();
     for raw_path in &request.paths {
+        let canonical = directory_key(raw_path);
         let resolved = resolve_one(
-            raw_path,
+            &canonical,
             &ident,
             &custom_types,
             &plugin_type_owners,
@@ -767,9 +771,9 @@ pub fn resolve_presentation_command(payload: Value) -> Result<Value, CoreError> 
                 resolved.source.as_str(),
                 "user" | "shared" | "plugin" | "glob"
             )
-            && !user_included.contains(&ident.key(raw_path))
+            && !user_included.contains(&ident.key(&canonical))
         {
-            manual_excluded.insert(raw_path.clone());
+            manual_excluded.insert(canonical);
         }
         entries.insert(raw_path.clone(), resolved);
     }
@@ -797,7 +801,7 @@ pub fn resolve_presentation_command(payload: Value) -> Result<Value, CoreError> 
             .collect();
         result["indexingPolicy"] = json!({
             "manualExcludedDirectories": explicit_exclusions,
-            "includedDirectories": request.rules.included_directories,
+            "includedDirectories": request.rules.included_directories.iter().map(|p| directory_key(p)).collect::<Vec<_>>(),
             "directoryGlobs": globs,
             "globOverrides": overrides,
             "globCaseInsensitive": ident.0,
@@ -829,7 +833,12 @@ fn resolve_one(
     let plugin_mark = plugin_marks.get(&key);
     let plugin_color = plugin_colors.get(&key);
     let glob_type = find_glob_match(raw_path, custom_types, ident.0);
-    let is_vcs_excluded = git_excluded.contains(&key) && !user_included.contains(&key);
+    let parents = ancestors(raw_path);
+    let included_by_git_exception = user_included.contains(&key)
+        || parents
+            .iter()
+            .any(|p| user_included.contains(&ident.key(p)));
+    let is_vcs_excluded = git_excluded.contains(&key) && !included_by_git_exception;
 
     // Determine fallback role (what would apply if the user clears their local override).
     let auto_fallback_role = if let Some(role) = shared_role {
@@ -882,6 +891,7 @@ fn resolve_one(
     // Opting in suppresses exclusion at this directory, not its styling or
     // exclusion inherited from a different ancestor.
     excluded &= !user_included.contains(&key);
+    let mut git_exclusion = is_vcs_excluded;
 
     let effective_color = user_color
         .cloned()
@@ -899,8 +909,9 @@ fn resolve_one(
 
     // Walk ancestors (nearest first) for inherited background tint and exclusion state.
     let mut bg_color = direct_bg;
-    for ancestor in ancestors(raw_path) {
+    for ancestor in parents {
         let anc_key = ident.key(&ancestor);
+        git_exclusion |= !included_by_git_exception && git_excluded.contains(&anc_key);
         let anc_role = user_marks
             .get(&anc_key)
             .cloned()
@@ -908,14 +919,7 @@ fn resolve_one(
             .or_else(|| shared_marks.get(&anc_key).cloned())
             .or_else(|| shared_colors.contains_key(&anc_key).then(|| "plain".into()))
             .or_else(|| plugin_marks.get(&anc_key).map(|(r, _)| r.clone()))
-            .or_else(|| find_glob_match(&ancestor, custom_types, ident.0).map(|ct| ct.id.clone()))
-            .or_else(|| {
-                if git_excluded.contains(&anc_key) && !user_included.contains(&anc_key) {
-                    Some("excluded".to_owned())
-                } else {
-                    None
-                }
-            });
+            .or_else(|| find_glob_match(&ancestor, custom_types, ident.0).map(|ct| ct.id.clone()));
         let anc_color_override = user_colors
             .get(&anc_key)
             .or_else(|| shared_colors.get(&anc_key))
@@ -941,7 +945,7 @@ fn resolve_one(
         }
     }
 
-    if source == "plain" && (bg_color.is_some() || excluded) {
+    if source == "plain" && (bg_color.is_some() || excluded || git_exclusion) {
         source = "inherited".to_owned();
     }
 
@@ -954,7 +958,7 @@ fn resolve_one(
         bg_color,
         tint_text,
         tag,
-        excluded,
+        excluded: excluded || git_exclusion,
         read_only_hint,
         auto_fallback_role: if user_role.is_some() || user_color.is_some() {
             auto_fallback_role
@@ -1090,7 +1094,9 @@ fn ancestors(path: &str) -> Vec<String> {
 }
 
 fn index_map(map: &BTreeMap<String, String>, ident: &Identity) -> BTreeMap<String, String> {
-    map.iter().map(|(k, v)| (ident.key(k), v.clone())).collect()
+    map.iter()
+        .map(|(k, v)| (ident.presentation_key(k), v.clone()))
+        .collect()
 }
 
 fn find_glob_match<'a>(
@@ -1110,6 +1116,9 @@ pub(crate) fn matches_directory_glob(patterns: &str, path: &str, insensitive: bo
         .map(str::trim)
         .filter(|p| !p.is_empty())
         .any(|p| {
+            if path == "." {
+                return p == ".";
+            }
             let target = if p.contains('/') {
                 path
             } else {
@@ -1157,7 +1166,30 @@ fn simple_glob_match(pattern: &str, text: &str) -> bool {
 
 struct Identity(bool);
 
+/// Comparison spelling of a validated workspace-relative directory, never a persisted rename.
+pub(crate) fn directory_key(path: &str) -> String {
+    let mut key = String::with_capacity(path.len());
+    for part in path.split('/').filter(|p| !p.is_empty() && *p != ".") {
+        if !key.is_empty() {
+            key.push('/');
+        }
+        key.push_str(part);
+    }
+    if key.is_empty() {
+        key.push('.');
+    }
+    key
+}
+
 impl Identity {
+    fn presentation_key(&self, path: &str) -> String {
+        let key = directory_key(path);
+        if self.0 {
+            key.to_lowercase()
+        } else {
+            key
+        }
+    }
     fn key(&self, path: &str) -> String {
         if self.0 {
             path.to_lowercase()
