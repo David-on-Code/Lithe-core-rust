@@ -7680,7 +7680,10 @@ Hosts with directory types request `indexingPolicy: true` from
 and the normal root/lease fields. It includes explicit marks and include exceptions,
 ordered `directoryGlobs` (`[matchGlob, excludeIndexing]` pairs), exact
 `globOverrides` and `globCaseInsensitive`. The first matching type wins, even
-when it does not exclude. Walks and individual file updates check directory
+when it does not exclude. Only a literal `.` pattern matches the synthetic root;
+basename wildcards such as `.*` match actual directory names. Overrides compare
+workspace-relative components (`./src`, `src/`, and `src` identify the same
+directory); persisted rule keys are not rewritten. Walks and individual file updates check directory
 components against this policy: new and renamed folders do not require a tree
 refresh or a new lease. Older callers can still send only concrete directories.
 
