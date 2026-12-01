@@ -4065,6 +4065,11 @@ Lithe list, search and sum them without the CLI running:
   changed since the cache read it; sync and list again. A backend's whole
   `messages` answer must fit the 1 MiB function result bound, so a host pages
   a long record with ranges well below it.
+- A listed session also gives `generation`, an opaque integer naming the
+  cache's reading of `path`. It stays the same while the file only grows and
+  changes when the file was replaced or truncated and read again from the
+  start; byte offsets taken under another generation do not apply. It was
+  added within `agents` 0; an older Core does not answer it.
 - `sessionID`, `readBytes` and `end` were added within `agents` 0. A Core
   that predates them refuses `sessionID` as an unknown field, answers neither
   `readBytes` nor `end`, and may hand `read` a range that ends inside a line;

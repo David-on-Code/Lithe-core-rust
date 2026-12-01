@@ -9184,9 +9184,9 @@ may contain secrets. Public backend methods and lifecycle are specified in the
 
 ### Recorded conversation windows
 
-`agentSessions.page` takes `{agent, path, size, cursor, direction}` for a readable
-agent. `size` is a listed session's nonzero `readBytes` snapshot; empty sessions
-need no page request. `direction` is `before`
+`agentSessions.page` takes `{agent, path, size, generation, cursor, direction}` for a
+readable agent. `size` is a listed session's nonzero `readBytes` snapshot and
+`generation` the same listing's `generation`; empty sessions need no page request. `direction` is `before`
 or `after`, and `cursor` is zero, `size`, or a whole-line boundary previously
 returned by Core. The answer is `{changed, tooLong, start, end, messages}`.
 A nonempty source window advances in the requested direction even when no
@@ -9197,13 +9197,16 @@ source ownership and cached-file revision checks apply.
 
 Core starts with 256 KiB of source, grows up to 16 MiB only when one line needs
 it, and passes whole lines to the existing backend `read` function in batches
-of at most 128 lines or about 64 KiB (a single long line is kept whole). The
+of at most 128 lines or about 64 KiB. A line that would take a nonempty batch past
+64 KiB starts the next batch, so a long line is read alone and kept whole. The
 encoded messages of a page are bounded to 768 KiB and 2048 messages, except
 that the first complete batch is retained when it exceeds the page budget
 while still fitting the backend result bound. A rejected next batch is read
 again on the next page. `tooLong` stops a window that cannot advance within
 the source bound. File replacement or truncation answers `changed` with no
-messages; append-only growth beyond `size` stays outside the snapshot. Hosts
+messages: the cache reads such a file again under a new `generation`, and a page
+whose `generation` is not the file's current one answers `changed` before reading,
+even when the replacement has the same length; append-only growth beyond `size` stays outside the snapshot. Hosts
 keep a bounded set of pages and reread evicted windows rather than truncating
 long conversations. The backend `read` request includes `messageIDs: true`;
 only then may a backend return the optional message `id`, an opaque source
@@ -9212,5 +9215,7 @@ snapshot. The original read and title requests omit this flag, preserving the
 strict message shape understood by older Core versions. The page request also sends
 `toolCalls: true`, which lets a `tool` message carry the live `toolCall`
 details (`toolCallID`, `status`, `toolKind`, `title`, `locations`); Core checks
-them against the live event's bounds. See the executable
+them against the live event's bounds. `agentSessions.read` does not ask for them
+and refuses a reading that carries any of these fields, even as `null`, with
+`agentSessions.invalidRead`. See the executable
 examples in [`record-page-v1.json`](../fixtures/agents/record-page-v1.json).

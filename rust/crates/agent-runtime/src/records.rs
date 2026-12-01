@@ -52,7 +52,7 @@ const MAX_MESSAGES_PER_ITEM: usize = 2048;
 /// Initial source window of a recorded page, grown only for a long line.
 const RECORD_PAGE_BYTES: u64 = 256 * 1024;
 /// Source bytes and lines of a single plugin read batch.
-const RECORD_BATCH_BYTES: usize = 64 * 1024;
+pub(crate) const RECORD_BATCH_BYTES: usize = 64 * 1024;
 const RECORD_BATCH_LINES: usize = 128;
 /// Encoded message budget of a recorded page.
 const RECORD_RESULT_BYTES: usize = 768 * 1024;
@@ -642,7 +642,7 @@ impl Records {
         let messages = answers
             .into_iter()
             .next()
-            .map(decode_messages)
+            .map(|item| decode_messages(item, false))
             .transpose()?
             .unwrap_or_default();
         Ok(json!({ "changed": false, "messages": messages, "end": end }))
@@ -658,6 +658,8 @@ impl Records {
             agent: String,
             path: String,
             size: u64,
+            /// The `generation` the listed record carried with `size`.
+            generation: i64,
             cursor: u64,
             direction: String,
         }
@@ -690,6 +692,17 @@ impl Records {
         let empty = |changed: bool, too_long: bool| json!({ "changed": changed, "tooLong": too_long, "start": request.cursor, "end": request.cursor, "messages": [] });
         // Validate the snapshot even for an exhausted edge. A cursor inside a line cannot
         // silently discard that line; callers must use the boundaries returned by Core.
+        // Offsets of an earlier reading of a replaced or truncated file are void.
+        let current = |store: &SessionStore| -> Result<bool, CoreError> {
+            Ok(store.generation(&request.agent, &request.path)? == Some(request.generation))
+        };
+        {
+            let reader = self.lock_reader();
+            let store = reader.as_ref().ok_or_else(not_configured)?;
+            if !current(store)? {
+                return Ok(empty(true, false));
+            }
+        }
         if request.size > 0 {
             let reader = self.lock_reader();
             let store = reader.as_ref().ok_or_else(not_configured)?;
@@ -740,6 +753,9 @@ impl Records {
             let (bytes, preceding) = {
                 let reader = self.lock_reader();
                 let store = reader.as_ref().ok_or_else(not_configured)?;
+                if !current(store)? {
+                    return Ok(empty(true, false));
+                }
                 let bytes =
                     store.read_range(&request.agent, &request.path, ByteRange { start, end })?;
                 let preceding = if before && start > 0 {
@@ -781,18 +797,31 @@ impl Records {
         };
         // Small batches keep a backend's encoded answer below its function limit.
         // Accept batches atomically, so no message can be skipped at a page boundary.
+        // A line that would push a nonempty batch past the threshold starts its own batch,
+        // so a long line is never combined with the short lines around it.
         let mut groups = Vec::new();
         let mut group_start = 0;
+        let mut line_start = 0;
         let mut lines = 0;
-        for (index, byte) in bytes.iter().enumerate() {
-            if *byte == b'\n' {
-                lines += 1;
-                if index + 1 - group_start >= RECORD_BATCH_BYTES || lines >= RECORD_BATCH_LINES {
-                    groups.push((group_start, index + 1));
-                    group_start = index + 1;
-                    lines = 0;
-                }
+        let ends = bytes
+            .iter()
+            .enumerate()
+            .filter(|(_, byte)| **byte == b'\n')
+            .map(|(index, _)| index + 1)
+            .chain((whole_lines(&bytes) < bytes.len()).then_some(bytes.len()));
+        for end in ends {
+            if group_start < line_start && end - group_start > RECORD_BATCH_BYTES {
+                groups.push((group_start, line_start));
+                group_start = line_start;
+                lines = 0;
             }
+            lines += 1;
+            if end - group_start >= RECORD_BATCH_BYTES || lines >= RECORD_BATCH_LINES {
+                groups.push((group_start, end));
+                group_start = end;
+                lines = 0;
+            }
+            line_start = end;
         }
         if group_start < bytes.len() {
             groups.push((group_start, bytes.len()));
@@ -817,7 +846,8 @@ impl Records {
                 vec![json!({ "path": request.path, "lines": text_lines(&bytes[low..high]) })],
                 true,
             )?;
-            let messages = decode_messages(answer.into_iter().next().unwrap_or_else(|| json!({})))?;
+            let messages =
+                decode_messages(answer.into_iter().next().unwrap_or_else(|| json!({})), true)?;
             let size =
                 serde_json::to_vec(&messages).map_or(RECORD_RESULT_BYTES + 1, |data| data.len());
             if count > 0
@@ -1511,7 +1541,12 @@ struct ReadItem {
     messages: Vec<ReadMessage>,
 }
 
-fn decode_messages(item: Value) -> Result<Vec<ReadMessage>, CoreError> {
+/// The fields a reader may return only when the request asked for `toolCalls`.
+const TOOL_DETAIL_FIELDS: [&str; 5] = ["toolCallID", "status", "toolKind", "title", "locations"];
+
+/// Decodes one answer item. Without `tool_details` the original strict shape applies:
+/// a detail field, even an explicit null, makes the reading invalid.
+fn decode_messages(item: Value, tool_details: bool) -> Result<Vec<ReadMessage>, CoreError> {
     let invalid = || {
         refusal(
             ErrorCode::ParseFailed,
@@ -1519,6 +1554,17 @@ fn decode_messages(item: Value) -> Result<Vec<ReadMessage>, CoreError> {
             "The agent plugin returned an invalid reading of the session.",
         )
     };
+    let unrequested = !tool_details
+        && item["messages"].as_array().is_some_and(|messages| {
+            messages.iter().any(|message| {
+                TOOL_DETAIL_FIELDS
+                    .iter()
+                    .any(|field| message.get(field).is_some())
+            })
+        });
+    if unrequested {
+        return Err(invalid());
+    }
     let item: ReadItem = serde_json::from_value(item).map_err(|_| invalid())?;
     let valid = item.messages.len() <= MAX_MESSAGES_PER_ITEM
         && item.messages.iter().all(|message| {
