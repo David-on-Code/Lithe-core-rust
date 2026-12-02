@@ -663,3 +663,68 @@ pub(crate) fn resolve_operation(
 fn is_conflicted_status(code: &str) -> bool {
     matches!(code, "UU" | "AA" | "DD" | "DU" | "UD" | "AU" | "UA")
 }
+
+/// Absolute paths of the working-tree files a Git operation may overwrite or remove, so
+/// local history can snapshot them first.
+///
+/// With `target`, the files that differ between `HEAD` and the target: from their merge base
+/// (`HEAD...target`) when `merge_base` is set, as an update brings in only the upstream's
+/// changes, otherwise directly, as checkout and reset do. Renames are split into their old and
+/// new paths so the file that disappears is listed. `working_changes` adds the files with
+/// uncommitted changes against `HEAD`. Paths are not checked for existence.
+pub fn affected_paths(
+    root: &str,
+    target: Option<&str>,
+    merge_base: bool,
+    working_changes: bool,
+) -> Result<Vec<std::path::PathBuf>, CoreError> {
+    let root = validate_root(root)?;
+    let mut ranges = Vec::new();
+    if let Some(target) = target {
+        if target.is_empty() || target.starts_with('-') {
+            return Err(CoreError::new(
+                ErrorCode::InvalidRequest,
+                "Invalid Git revision",
+            ));
+        }
+        ranges.push(if merge_base {
+            vec![format!("HEAD...{target}")]
+        } else {
+            vec!["HEAD".to_string(), target.to_string()]
+        });
+    }
+    if working_changes {
+        ranges.push(vec!["HEAD".to_string()]);
+    }
+    // `diff --name-only` names paths from the repository's top level, whichever folder of it
+    // the request names.
+    let Some(top) = discover_containing_repository(std::path::Path::new(&root))? else {
+        return Ok(Vec::new());
+    };
+    let base = top.canonicalize().unwrap_or(top);
+    let mut paths = std::collections::BTreeSet::new();
+    for range in ranges {
+        let mut arguments = vec![
+            "diff".to_string(),
+            "--no-ext-diff".to_string(),
+            "--no-renames".to_string(),
+            "--name-only".to_string(),
+            "-z".to_string(),
+        ];
+        arguments.extend(range);
+        arguments.push("--".to_string());
+        let output = execute_git_readonly(&root, &arguments, None)?;
+        if output.exit_code != 0 {
+            return Err(CoreError::new(ErrorCode::ProcessFailed, "Git diff failed")
+                .with_details(output.output));
+        }
+        paths.extend(
+            output
+                .output
+                .split('\0')
+                .filter(|path| !path.is_empty())
+                .map(|path| base.join(path)),
+        );
+    }
+    Ok(paths.into_iter().collect())
+}

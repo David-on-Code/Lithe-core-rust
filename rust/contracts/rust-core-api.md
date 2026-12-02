@@ -693,6 +693,8 @@ or removing a command fails until the table changes in the same commit.
 | `history.ignorePreview` | Validate local history ignore rules and report which rule skips a sample path |
 | `history.usage` | Report one project's allocated history size and the storage cap |
 | `history.clear` | Delete every snapshot of one project's history |
+| `history.snapshotBatch` | Snapshot, as one batch, the files a Git update, checkout, reset, rollback or a deletion may overwrite or remove |
+| `history.directoryEvents` | List a directory's history as change events, grouping each batch, and report which files no longer exist |
 | `diff.compareTexts` | Compare two host-supplied texts line by line into paired side-by-side rows and unified lines |
 | `execution.resolveEnvironment` | Merge native `inherited` string values and `overrides` into `{ environment }`; string overrides win. Core names no tool: a tool's runtime-home variable reaches a launch through the selected toolchain installation (`toolchains.*`), which the host applies before this merge, or as a literal override from the plugin that owns the toolchain. A structured `{ toolchain, property }` value the host could not resolve to text has no defined value and contributes nothing. `caseInsensitive: true` canonicalizes Windows keys to uppercase |
 | `execution.resolveSearchPath` | Preserve existing path precedence, sort platform candidates by priority and identity, and deduplicate using the requested case policy |
@@ -3907,6 +3909,37 @@ It is informational; local history does not follow Git ignore rules. `history.us
 reports back as `limitBytes`; usage rescans the disk and returns `{ usedBytes, limitBytes }` in
 allocated bytes, and clear removes every snapshot directory while keeping the
 storage root, returning `{ "cleared": true }`.
+
+`history.snapshotBatch` snapshots files before an operation that may overwrite or remove
+them. It accepts `workspaceRoot`, `storageRoot`, a `reason` (`beforeDelete`,
+`beforeVcsUpdate`, `beforeVcsCheckout`, `beforeVcsReset` or `beforeVcsRollback`), relative
+`paths` (files, or directories that contribute their visible regular files without following
+links), an optional `vcs: { repositoryRoot, target?, mergeBase?, workingChanges? }`, and the
+`history.record` visibility, `ignoreRules` and `storageLimitBytes` fields. `vcs` adds the
+files `git diff --no-renames --name-only` reports: with `target`, between `HEAD...target`
+when `mergeBase` is true (an update brings in only the upstream's changes) or between `HEAD`
+and `target` otherwise (checkout, reset); with `workingChanges`, those with uncommitted
+changes against `HEAD`. A `target` that is empty or starts with `-` is `invalid_request`.
+Paths outside the workspace and files that do not exist are skipped, and the batch stops at
+1,000 files in path order. Each file is read from disk and recorded like `history.record`,
+including de-duplication, so a file whose text matches its latest snapshot is not stored
+again; one unreadable file does not fail the batch. Expiry and the storage cap run once
+afterwards. The answer is `{ operationId, entries, truncated }`; every entry it records
+carries the same `operationId`, which `history.entries` and `history.record` answers also
+include when set.
+
+`history.directoryEvents` accepts `workspaceRoot`, `storageRoot`, an optional relative
+`directory` (absent means the whole workspace), `deletedOnly` and the visibility fields. It
+returns `{ events, deletedPaths, truncated }`: `events`, newest first, are
+`{ id, timestamp, reason, batch, entries }`, where a batch's snapshots form one event whose
+`id` is its `operationId` and every other snapshot is its own event whose `id` is the
+snapshot ID; each entry is a `history.entries` entry plus `exists`, whether the file is
+still in the workspace, and entries are in path order. `projectBaseline` snapshots of files
+that still exist are left out. `deletedOnly` keeps only entries whose file no longer exists.
+`deletedPaths` lists, sorted, the files under the directory that have snapshots but no longer
+exist. At most 500 events are returned; `truncated` reports that older ones were left out.
+Restoring a deleted file is the host's write: it creates the parent folders and writes the
+snapshot text.
 
 `diff.compareTexts` accepts `{ oldText, newText }` (each at most 16 MiB of
 UTF-8; larger input is `invalid_request`) and never reads files: hosts pass the
@@ -7900,7 +7933,9 @@ documents under an entry, the system trash and refreshing the project tree stay 
 `history.planEvent` takes `{ event }` and returns `{ snapshots: [{ source, reason }] }`. `source` says
 whose text the host records: `beforeChange` (the text an event replaces), `afterChange` (the text it
 produced) or `editorBuffer` (unsaved editor text that is discarded). A save or auto-save records
-`beforeChange` and `afterChange`, so a snapshot of the saved state exists immediately.
+`beforeChange` and `afterChange`, so a snapshot of the saved state exists immediately. An
+external change records the text before it as `beforeExternalChange` and the text after it as
+`externalChange`; de-duplication drops the first when a save already recorded that text.
 Cases are in `rust/fixtures/history/event-plan-v1.json`.
 
 The directory-action sequence contract is `rust/fixtures/workspace/directory-actions-v1.json`.

@@ -204,6 +204,10 @@ pub struct HistoryEntryResponse {
     /// User label assigned through `history.rename`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// Batch the snapshot was taken in, shared by every file `history.snapshotBatch` recorded
+    /// for one operation such as a Git update.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -212,4 +216,56 @@ pub struct HistoryEntryResponse {
 pub struct HistoryEntriesResponse {
     /// Snapshot metadata, newest first.
     pub entries: Vec<HistoryEntryResponse>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+/// Result of `history.snapshotBatch`: the snapshots one operation recorded before it ran.
+pub struct HistorySnapshotBatchResponse {
+    /// Identity shared by every snapshot of the batch.
+    pub operation_id: String,
+    /// Snapshots recorded, in path order. Files whose text already matches their latest
+    /// snapshot, binary or oversized files, and ignored or hidden files are not recorded.
+    pub entries: Vec<HistoryEntryResponse>,
+    /// Whether more files were affected than one batch records.
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+/// One snapshot listed under a directory, with whether its file still exists.
+pub struct HistoryDirectoryEntry {
+    /// The snapshot.
+    #[serde(flatten)]
+    pub entry: HistoryEntryResponse,
+    /// Whether the file is still present in the workspace.
+    pub exists: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+/// One change in a directory's history: a batch's snapshots together, or a single snapshot.
+pub struct HistoryDirectoryEvent {
+    /// Stable identity: the batch's operation ID, or the snapshot ID for a single snapshot.
+    pub id: String,
+    /// Capture time of the newest snapshot in the event, in seconds since the Unix epoch.
+    pub timestamp: i64,
+    /// Reason shared by the event's snapshots.
+    pub reason: String,
+    /// Whether the event is a `history.snapshotBatch` batch.
+    pub batch: bool,
+    /// Snapshots in path order.
+    pub entries: Vec<HistoryDirectoryEntry>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+/// Result of `history.directoryEvents`, newest first.
+pub struct HistoryDirectoryEventsResponse {
+    /// Changes under the directory, newest first.
+    pub events: Vec<HistoryDirectoryEvent>,
+    /// Files under the directory that have snapshots but no longer exist, sorted.
+    pub deleted_paths: Vec<String>,
+    /// Whether older events were left out to keep the answer bounded.
+    pub truncated: bool,
 }

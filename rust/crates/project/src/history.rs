@@ -1,6 +1,9 @@
 //! Versioned local-history snapshots with bounded retention and storage validation.
 
-use crate::contracts::{HistoryEntriesResponse, HistoryEntryResponse};
+use crate::contracts::{
+    HistoryDirectoryEntry, HistoryDirectoryEvent, HistoryDirectoryEventsResponse,
+    HistoryEntriesResponse, HistoryEntryResponse, HistorySnapshotBatchResponse,
+};
 use crate::files::VisibilityRules;
 use lithe_platform::paths::{invalid_relative_path, slash_separated, slash_separated_path};
 use lithe_platform::Platform;
@@ -25,6 +28,12 @@ const MAX_CONFIGURED_STORAGE_BYTES: u64 = 100 * 1024 * 1024 * 1024;
 /// Small files still occupy whole filesystem blocks; counting blocks keeps the
 /// budget close to what Finder and disk cleaners report.
 const STORAGE_BLOCK_BYTES: u64 = 4096;
+/// Most files one `history.snapshotBatch` records. A pull or checkout that touches more
+/// still runs; the batch keeps the first files in path order and reports the cut.
+const MAX_BATCH_FILES: usize = 1000;
+/// Most events `history.directoryEvents` returns, so a large project's folder view stays
+/// bounded; older events are left out and the answer says so.
+const MAX_DIRECTORY_EVENTS: usize = 500;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -56,6 +65,9 @@ pub struct HistoryRecordRequest {
     /// Storage cap in bytes; `None` keeps the 100 MB default.
     #[serde(default)]
     pub storage_limit_bytes: Option<u64>,
+    /// Batch the snapshot belongs to; only [`snapshot_batch`] sets it, never the wire request.
+    #[serde(skip)]
+    pub operation_id: Option<String>,
 }
 
 /// Rules for files whose changes local history should not record.
@@ -66,7 +78,7 @@ pub struct HistoryRecordRequest {
 /// workspace-relative path unless anchored. An invalid regex never matches.
 /// The default ignored folders apply as `**/name/` globs unless a `!**/name/` (or
 /// `!name`) glob turns one off.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HistoryIgnoreRules {
     /// Globs in hidden-path syntax; `!` lines turn default folders back on.
@@ -261,6 +273,76 @@ pub struct HistoryDeleteRequest {
     pub id: String,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+/// Files to snapshot together before an operation that may overwrite or remove them.
+pub struct HistorySnapshotBatchRequest {
+    /// Absolute workspace root that bounds every path in the request.
+    pub workspace_root: String,
+    /// Directory holding this project's local-history snapshots and metadata.
+    pub storage_root: String,
+    /// Why the batch is taken; must pass [`is_batch_reason`].
+    pub reason: String,
+    /// Workspace-relative files or directories; a directory contributes its visible files.
+    #[serde(default)]
+    pub paths: Vec<String>,
+    /// Adds the files a Git operation would change.
+    #[serde(default)]
+    pub vcs: Option<HistorySnapshotVcs>,
+    /// Extra directory names hidden from the tree, on top of the default ones.
+    #[serde(default)]
+    pub hidden_directory_names: Vec<String>,
+    /// Hidden-path globs; `!` lines turn default hidden folders back on.
+    #[serde(default)]
+    pub hidden_file_patterns: Vec<String>,
+    /// Rules for files whose changes are not recorded.
+    #[serde(default)]
+    pub ignore_rules: HistoryIgnoreRules,
+    /// Storage cap in bytes; `None` keeps the 100 MB default.
+    #[serde(default)]
+    pub storage_limit_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+/// The Git operation whose changed files a batch snapshots.
+pub struct HistorySnapshotVcs {
+    /// Absolute root of the repository the operation runs in.
+    pub repository_root: String,
+    /// Revision the operation moves the working tree to; absent adds no committed changes.
+    #[serde(default)]
+    pub target: Option<String>,
+    /// Compares from the merge base of `HEAD` and `target` (`HEAD...target`), as an update
+    /// does; otherwise compares `HEAD` with `target` directly, as checkout and reset do.
+    #[serde(default)]
+    pub merge_base: bool,
+    /// Also adds the files with uncommitted changes against `HEAD`.
+    #[serde(default)]
+    pub working_changes: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+/// Directory whose snapshot history is listed as change events.
+pub struct HistoryDirectoryEventsRequest {
+    /// Absolute workspace root that bounds every path in the request.
+    pub workspace_root: String,
+    /// Directory holding this project's local-history snapshots and metadata.
+    pub storage_root: String,
+    /// Workspace-relative directory; absent lists the whole workspace.
+    #[serde(default)]
+    pub directory: Option<String>,
+    /// Lists only snapshots of files that no longer exist.
+    #[serde(default)]
+    pub deleted_only: bool,
+    /// Extra directory names hidden from the tree, on top of the default ones.
+    #[serde(default)]
+    pub hidden_directory_names: Vec<String>,
+    /// Hidden-path globs; `!` lines turn default hidden folders back on.
+    #[serde(default)]
+    pub hidden_file_patterns: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct StoredEntry {
@@ -273,6 +355,8 @@ struct StoredEntry {
     byte_count: usize,
     #[serde(default)]
     label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    operation_id: Option<String>,
 }
 
 /// Records a snapshot unless the path is hidden, unchanged, or too large.
@@ -345,15 +429,7 @@ pub fn record(request: HistoryRecordRequest) -> Result<Option<HistoryEntryRespon
         }
     }
     let timestamp = unix_seconds();
-    let raw_id = format!("{:032x}", timestamp as u128 * 1_000_000 + monotonic_nonce());
-    let id = format!(
-        "{}-{}-{}-{}-{}",
-        &raw_id[0..8],
-        &raw_id[8..12],
-        &raw_id[12..16],
-        &raw_id[16..20],
-        &raw_id[20..32]
-    );
+    let id = new_identifier(timestamp);
     let content_path = format!("{}/{}.snapshot", stable_identifier(&relative_path), id);
     let metadata_path = directory.join(format!("{}.json", id));
     let stored = StoredEntry {
@@ -365,6 +441,7 @@ pub fn record(request: HistoryRecordRequest) -> Result<Option<HistoryEntryRespon
         content_path,
         byte_count: content.len(),
         label: None,
+        operation_id: request.operation_id,
     };
     let metadata = serde_json::to_vec(&stored).expect("history metadata should encode");
     let added = allocated_bytes(content.len() as u64) + allocated_bytes(metadata.len() as u64);
@@ -470,7 +547,13 @@ pub fn plan_event_command(payload: serde_json::Value) -> Result<serde_json::Valu
         "restore" => &[("beforeChange", "restored")],
         "manual" => &[("afterChange", "saved")],
         "unsavedDiscard" => &[("editorBuffer", "unsavedDiscard")],
-        "externalChange" => &[("afterChange", "externalChange")],
+        // The text before a change made outside Lithe is recorded too: a save already
+        // recorded it unless the file was edited on disk again since, and then only this
+        // snapshot keeps it.
+        "externalChange" => &[
+            ("beforeChange", "beforeExternalChange"),
+            ("afterChange", "externalChange"),
+        ],
         "beforeRename" => &[("beforeChange", "beforeRename")],
         "beforeBatchReplace" => &[("beforeChange", "beforeBatchReplace")],
         _ => {
@@ -486,6 +569,237 @@ pub fn plan_event_command(payload: serde_json::Value) -> Result<serde_json::Valu
             .map(|(source, reason)| serde_json::json!({ "source": source, "reason": reason }))
             .collect::<Vec<_>>()
     }))
+}
+
+/// Snapshots many files under one operation ID before an operation that may overwrite or
+/// remove them (`history.snapshotBatch`).
+///
+/// The files are the request's paths, with directories expanded to their visible files, plus
+/// the files `resolve_vcs` reports for a Git operation, given as absolute paths. Paths outside
+/// the workspace and files that do not exist are left out. Each file is read from disk and
+/// recorded like `history.record`, so a file whose text already matches its latest snapshot
+/// is not stored twice. Expiry and the storage cap run once, after the batch.
+pub fn snapshot_batch(
+    request: HistorySnapshotBatchRequest,
+    resolve_vcs: impl FnOnce(&HistorySnapshotVcs) -> Result<Vec<PathBuf>, CoreError>,
+) -> Result<HistorySnapshotBatchResponse, CoreError> {
+    if !is_batch_reason(&request.reason) {
+        return Err(CoreError::new(
+            ErrorCode::InvalidRequest,
+            "Unsupported local history batch reason",
+        ));
+    }
+    let workspace = existing_root(&request.workspace_root)?;
+    let rules = VisibilityRules::new(
+        request.hidden_directory_names.clone(),
+        request.hidden_file_patterns.clone(),
+    );
+    let mut files = BTreeSet::new();
+    let mut truncated = false;
+    for path in &request.paths {
+        let relative = safe_relative_path(path)?;
+        let Ok(metadata) = fs::symlink_metadata(workspace.join(&relative)) else {
+            continue;
+        };
+        if metadata.is_dir() {
+            collect_directory_files(&workspace, &relative, &rules, &mut files, &mut truncated);
+        } else if metadata.is_file() {
+            insert_bounded(&mut files, relative, &mut truncated);
+        }
+    }
+    if let Some(vcs) = &request.vcs {
+        for absolute in resolve_vcs(vcs)? {
+            let Ok(relative) = absolute.strip_prefix(&workspace) else {
+                continue;
+            };
+            if absolute.is_file() {
+                insert_bounded(
+                    &mut files,
+                    slash_separated_path(relative, Platform::HOST),
+                    &mut truncated,
+                );
+            }
+        }
+    }
+    let operation_id = new_identifier(unix_seconds());
+    let mut entries = Vec::new();
+    for path in files {
+        // One unreadable file must not cost the snapshots of the rest of the batch.
+        if let Ok(Some(entry)) = record(HistoryRecordRequest {
+            workspace_root: request.workspace_root.clone(),
+            storage_root: request.storage_root.clone(),
+            path,
+            reason: request.reason.clone(),
+            content: None,
+            prune_expired: false,
+            hidden_directory_names: request.hidden_directory_names.clone(),
+            hidden_file_patterns: request.hidden_file_patterns.clone(),
+            ignore_rules: request.ignore_rules.clone(),
+            storage_limit_bytes: request.storage_limit_bytes,
+            operation_id: Some(operation_id.clone()),
+        }) {
+            entries.push(entry);
+        }
+    }
+    if !entries.is_empty() {
+        let storage = storage_root(&request.storage_root)?;
+        let lock = storage_lock(&storage);
+        let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        prune_expired(&storage, &request.ignore_rules);
+        enforce_storage_limit(&storage, storage_limit(request.storage_limit_bytes))?;
+    }
+    Ok(HistorySnapshotBatchResponse {
+        operation_id,
+        entries,
+        truncated,
+    })
+}
+
+/// Lists a directory's history as change events, newest first (`history.directoryEvents`).
+///
+/// A batch's snapshots form one event; every other snapshot is an event of its own. Project
+/// baselines are left out unless their file no longer exists, because every file has one and
+/// they would bury the real changes, while for a deleted file one may be its only copy.
+pub fn directory_events(
+    request: HistoryDirectoryEventsRequest,
+) -> Result<HistoryDirectoryEventsResponse, CoreError> {
+    let workspace = existing_root(&request.workspace_root)?;
+    let prefix = request
+        .directory
+        .as_deref()
+        .map(safe_relative_path)
+        .transpose()?;
+    let listed = entries(HistoryEntriesRequest {
+        workspace_root: request.workspace_root,
+        storage_root: request.storage_root,
+        path: None,
+        hidden_directory_names: request.hidden_directory_names,
+        hidden_file_patterns: request.hidden_file_patterns,
+    })?;
+    let mut exists = HashMap::<String, bool>::new();
+    let mut deleted = BTreeSet::new();
+    let mut events: Vec<HistoryDirectoryEvent> = Vec::new();
+    let mut batches = HashMap::<String, usize>::new();
+    let mut truncated = false;
+    for entry in listed.entries {
+        if let Some(prefix) = &prefix {
+            let inside = entry
+                .relative_path
+                .strip_prefix(prefix.as_str())
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
+            if !inside {
+                continue;
+            }
+        }
+        let present = *exists
+            .entry(entry.relative_path.clone())
+            .or_insert_with(|| fs::symlink_metadata(workspace.join(&entry.relative_path)).is_ok());
+        if !present {
+            deleted.insert(entry.relative_path.clone());
+        }
+        if (request.deleted_only && present) || (present && entry.reason == "projectBaseline") {
+            continue;
+        }
+        let item = HistoryDirectoryEntry {
+            entry,
+            exists: present,
+        };
+        if let Some(operation) = item.entry.operation_id.clone() {
+            if let Some(&index) = batches.get(&operation) {
+                events[index].entries.push(item);
+                continue;
+            }
+            if events.len() == MAX_DIRECTORY_EVENTS {
+                truncated = true;
+                continue;
+            }
+            batches.insert(operation.clone(), events.len());
+            events.push(HistoryDirectoryEvent {
+                id: operation,
+                timestamp: item.entry.timestamp,
+                reason: item.entry.reason.clone(),
+                batch: true,
+                entries: vec![item],
+            });
+        } else if events.len() == MAX_DIRECTORY_EVENTS {
+            truncated = true;
+        } else {
+            events.push(HistoryDirectoryEvent {
+                id: item.entry.id.clone(),
+                timestamp: item.entry.timestamp,
+                reason: item.entry.reason.clone(),
+                batch: false,
+                entries: vec![item],
+            });
+        }
+    }
+    for event in &mut events {
+        event
+            .entries
+            .sort_by(|left, right| left.entry.relative_path.cmp(&right.entry.relative_path));
+    }
+    Ok(HistoryDirectoryEventsResponse {
+        events,
+        deleted_paths: deleted.into_iter().collect(),
+        truncated,
+    })
+}
+
+/// Adds the visible regular files below `relative`, in path order, without following links.
+fn collect_directory_files(
+    workspace: &Path,
+    relative: &str,
+    rules: &VisibilityRules,
+    files: &mut BTreeSet<String>,
+    truncated: &mut bool,
+) {
+    let Ok(read) = fs::read_dir(workspace.join(relative)) else {
+        return;
+    };
+    let mut children = read
+        .filter_map(Result::ok)
+        .filter_map(|child| {
+            Some((
+                child.file_name().into_string().ok()?,
+                child.file_type().ok()?,
+            ))
+        })
+        .collect::<Vec<_>>();
+    children.sort_by(|left, right| left.0.cmp(&right.0));
+    for (name, kind) in children {
+        if *truncated {
+            return;
+        }
+        let child = format!("{relative}/{name}");
+        if kind.is_dir() {
+            if !rules.is_hidden(&child, true) {
+                collect_directory_files(workspace, &child, rules, files, truncated);
+            }
+        } else if kind.is_file() && !rules.is_hidden(&child, false) {
+            insert_bounded(files, child, truncated);
+        }
+    }
+}
+
+fn insert_bounded(files: &mut BTreeSet<String>, path: String, truncated: &mut bool) {
+    if files.len() < MAX_BATCH_FILES {
+        files.insert(path);
+    } else if !files.contains(&path) {
+        *truncated = true;
+    }
+}
+
+/// A snapshot or batch identity: the capture time and a nanosecond nonce, in UUID layout.
+fn new_identifier(timestamp: i64) -> String {
+    let raw = format!("{:032x}", timestamp as u128 * 1_000_000 + monotonic_nonce());
+    format!(
+        "{}-{}-{}-{}-{}",
+        &raw[0..8],
+        &raw[8..12],
+        &raw[12..16],
+        &raw[16..20],
+        &raw[20..32]
+    )
 }
 
 /// Reads one validated snapshot content file as UTF-8.
@@ -818,6 +1132,7 @@ impl StoredEntry {
             content_path: self.content_path,
             byte_count: self.byte_count,
             label: self.label,
+            operation_id: self.operation_id,
         }
     }
 }
@@ -861,6 +1176,7 @@ fn read_entries(directory: &Path, storage: &Path) -> Vec<StoredEntry> {
                 content_path: content,
                 byte_count: legacy.byte_count,
                 label: None,
+                operation_id: None,
             })
         })
         .filter(|entry| storage.join(&entry.content_path).is_file())
@@ -1182,11 +1498,24 @@ pub fn is_valid_reason(value: &str) -> bool {
         "projectBaseline"
             | "saved"
             | "externalChange"
+            | "beforeExternalChange"
             | "beforeRename"
-            | "beforeDelete"
             | "beforeBatchReplace"
             | "unsavedDiscard"
             | "restored"
+    ) || is_batch_reason(value)
+}
+
+/// Whether `value` is a reason `history.snapshotBatch` records under: the moment before an
+/// operation that may overwrite or remove many files at once.
+pub fn is_batch_reason(value: &str) -> bool {
+    matches!(
+        value,
+        "beforeDelete"
+            | "beforeVcsUpdate"
+            | "beforeVcsCheckout"
+            | "beforeVcsReset"
+            | "beforeVcsRollback"
     )
 }
 
@@ -1243,6 +1572,7 @@ mod tests {
             hidden_file_patterns: Vec::new(),
             ignore_rules: HistoryIgnoreRules::default(),
             storage_limit_bytes: None,
+            operation_id: None,
         }
     }
 
@@ -1282,6 +1612,7 @@ mod tests {
             content_path: format!("{}/{}.snapshot", stable_identifier(path), id),
             byte_count: size,
             label: None,
+            operation_id: None,
         };
         fs::write(storage.join(&entry.content_path), "x".repeat(size)).unwrap();
         fs::write(
