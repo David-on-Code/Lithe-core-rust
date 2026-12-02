@@ -230,6 +230,125 @@ fn git_comparison_can_include_untracked_worktree_files() {
 }
 
 #[test]
+fn git_comparison_pathspecs_limit_tracked_and_untracked_files() {
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let root = temporary_root("comparison-pathspecs");
+    let _cleanup = Cleanup(root.clone());
+    fs::create_dir_all(&root).unwrap();
+    let run = |arguments: &[&str]| {
+        let result = Command::new("git")
+            .args(arguments)
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{:?}: {}",
+            arguments,
+            String::from_utf8_lossy(&result.stderr)
+        );
+    };
+    run(&["init", "--template=", "-q"]);
+    run(&["config", "core.autocrlf", "false"]);
+    run(&["config", "user.name", "Lithe Test"]);
+    run(&["config", "user.email", "test@example.com"]);
+    fs::write(root.join("a-first.txt"), "before\n").unwrap();
+    fs::write(root.join("z-target.txt"), "before\n").unwrap();
+    run(&["add", "a-first.txt", "z-target.txt"]);
+    run(&["-c", "commit.gpgsign=false", "commit", "-qm", "initial"]);
+    fs::write(root.join("a-first.txt"), "committed\n").unwrap();
+    fs::write(root.join("z-target.txt"), "committed\n").unwrap();
+    run(&["add", "a-first.txt", "z-target.txt"]);
+    run(&["-c", "commit.gpgsign=false", "commit", "-qm", "committed"]);
+    fs::write(root.join("a-first.txt"), "after\n").unwrap();
+    fs::write(root.join("z-target.txt"), "after\n").unwrap();
+    fs::write(root.join("a-untracked.txt"), "new\n").unwrap();
+    fs::create_dir(root.join("subdirectory")).unwrap();
+
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../../fixtures/git/comparison-pathspecs-v1.json"
+    ))
+    .unwrap();
+    let mut payload = fixture["request"].clone();
+    payload["root"] = serde_json::json!(root);
+    let response: Value = serde_json::from_str(&execute_json(
+        &serde_json::json!({
+            "id": "comparison-pathspecs", "command": "git.comparison", "payload": payload
+        })
+        .to_string(),
+    ))
+    .unwrap();
+    assert_eq!(response["ok"], true, "{response}");
+    assert_eq!(response["data"]["files"], fixture["expected"]);
+
+    let compare_paths = |command_root: std::path::PathBuf, pathspecs: &[&str]| {
+        let response: Value = serde_json::from_str(&execute_json(
+            &serde_json::json!({
+                "id": "comparison-pathspecs-normalized",
+                "command": "git.comparison",
+                "payload": {
+                    "root": command_root,
+                    "reference": "HEAD",
+                    "includeUntracked": true,
+                    "pathspecs": pathspecs,
+                }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(response["ok"], true, "{response}");
+        response["data"]["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|file| file["path"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        compare_paths(root.clone(), &["."]),
+        vec!["a-first.txt", "a-untracked.txt", "z-target.txt"]
+    );
+    assert_eq!(
+        compare_paths(root.clone(), &["./z-target.txt"]),
+        vec!["z-target.txt"]
+    );
+    assert_eq!(
+        compare_paths(root.join("subdirectory"), &["."]),
+        vec!["a-first.txt", "a-untracked.txt", "z-target.txt"]
+    );
+
+    run(&["clone", "--bare", ".", "bare"]);
+    let bare_response: Value = serde_json::from_str(&execute_json(
+        &serde_json::json!({
+            "id": "comparison-pathspecs-bare",
+            "command": "git.comparison",
+            "payload": {
+                "root": root.join("bare"),
+                "reference": "HEAD~1..HEAD",
+                "pathspecs": ["z-target.txt"],
+            }
+        })
+        .to_string(),
+    ))
+    .unwrap();
+    assert_eq!(bare_response["ok"], true, "{bare_response}");
+    assert_eq!(
+        bare_response["data"]["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|file| file["path"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>(),
+        vec!["z-target.txt"]
+    );
+}
+
+#[test]
 fn git_status_returns_contract_shape() {
     let root = temporary_root("git");
     fs::create_dir_all(&root).expect("temporary repository should be creatable");
