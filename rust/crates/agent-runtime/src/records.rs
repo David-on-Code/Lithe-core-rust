@@ -19,7 +19,9 @@ use crate::catalog::{record_key, split_record_key, CatalogAgent};
 use crate::events::{check_rate_limits, RateLimits, RateWindow, MAX_RATE_WINDOWS};
 use crate::{log, now_ms, Runtime};
 use lithe_agent_sessions::pricing::{call_cost, PriceTable};
-use lithe_agent_sessions::stats::{call_speed, model_name, GroupBy, SpeedRanker, Summarizer};
+use lithe_agent_sessions::stats::{
+    call_speed, model_name, CallSelector, GroupBy, SpeedRanker, Summarizer,
+};
 use lithe_agent_sessions::{
     discover, ByteRange, CallEntry, CallFilter, ScanChunk, ScanOutput, SearchQuery, SessionFilter,
     SessionOrder, SessionParser, SessionSource, SessionStore, MAX_FILTER_DIRECTORIES,
@@ -252,7 +254,7 @@ impl Records {
                     ("files_read", report["filesRead"].clone()),
                     ("files_failed", report["filesFailed"].clone()),
                     (
-                        "duration",
+                        "duration_ms",
                         json!(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)),
                     ),
                 ],
@@ -887,17 +889,55 @@ impl Records {
             until_ms: Option<i64>,
             group_by: String,
             #[serde(default)]
+            split_by: Option<String>,
+            #[serde(default)]
             utc_offset_seconds: i32,
+            #[serde(default)]
+            hour_anchor_ms: Option<i64>,
+            #[serde(default)]
+            models: Vec<String>,
+            #[serde(default)]
+            providers: Vec<String>,
+            #[serde(default)]
+            failed: Option<bool>,
+            #[serde(default)]
+            search: Option<String>,
+            #[serde(default)]
+            detail: bool,
         }
         let request: StatsRequest = crate::decode(payload)?;
-        let group_by = parse_group_by(&request.group_by, request.utc_offset_seconds, true)
-            .ok_or_else(|| {
-                refusal(
-                    ErrorCode::InvalidRequest,
-                    "agentSessions.invalidGroup",
-                    "Group by day, agent, model, session or cwd.",
-                )
-            })?;
+        let group_by = parse_group_by(
+            &request.group_by,
+            request.utc_offset_seconds,
+            request.hour_anchor_ms,
+            true,
+        )
+        .ok_or_else(|| {
+            refusal(
+                ErrorCode::InvalidRequest,
+                "agentSessions.invalidGroup",
+                "Group by hour, day, agent, model, provider, modelProvider, session, cwd or all. Only hour accepts hourAnchorMs.",
+            )
+        })?;
+        let split_by = request
+            .split_by
+            .as_deref()
+            .map(|name| {
+                parse_split_by(name).ok_or_else(|| {
+                    refusal(
+                        ErrorCode::InvalidRequest,
+                        "agentSessions.invalidSplit",
+                        "Split by agent, model, provider or modelProvider.",
+                    )
+                })
+            })
+            .transpose()?;
+        let selector = call_selector(
+            request.models,
+            request.providers,
+            request.failed,
+            request.search.as_deref(),
+        )?;
         let (summaries, speeds) = match allowed_agents(runtime, request.agents) {
             None => (json!([]), json!([])),
             Some(agents) => {
@@ -909,7 +949,14 @@ impl Records {
                 };
                 let reader = self.lock_reader();
                 let store = reader.as_ref().ok_or_else(not_configured)?;
-                self.summarize(store, &filter, group_by)?
+                self.summarize(
+                    store,
+                    &filter,
+                    group_by,
+                    split_by,
+                    &selector,
+                    request.detail,
+                )?
             }
         };
         Ok(json!({
@@ -938,7 +985,13 @@ impl Records {
             #[serde(default)]
             model: Option<String>,
             #[serde(default)]
+            models: Vec<String>,
+            #[serde(default)]
+            providers: Vec<String>,
+            #[serde(default)]
             failed: Option<bool>,
+            #[serde(default)]
+            search: Option<String>,
             #[serde(default)]
             offset: usize,
             limit: usize,
@@ -952,6 +1005,13 @@ impl Records {
                 "Ask for 1 to 500 calls at an offset of at most 50000.",
             ));
         }
+        // `model` is the one-model form of `models`; both must hold.
+        let selector = call_selector(
+            request.models,
+            request.providers,
+            request.failed,
+            request.search.as_deref(),
+        )?;
         let Some(agents) = allowed_agents(runtime, request.agents) else {
             return Ok(json!({ "calls": [], "total": 0 }));
         };
@@ -975,12 +1035,7 @@ impl Records {
                     .model
                     .as_deref()
                     .is_some_and(|model| model_name(call) != Some(model))
-                {
-                    return Ok(());
-                }
-                if request
-                    .failed
-                    .is_some_and(|failed| call.error_category.is_some() != failed)
+                    || !selector.keeps(&entry)
                 {
                     return Ok(());
                 }
@@ -1002,18 +1057,32 @@ impl Records {
         Ok(json!({ "calls": calls, "total": total }))
     }
 
-    /// The summaries of the calls `filter` selects, grouped by `group_by`,
-    /// and the models ranked by median output speed over the same calls.
+    /// The summaries of the calls `filter` and `selector` keep, grouped by
+    /// `group_by` and split by `split_by`, with each group's median speed and
+    /// first-token average when `detailed`, and the models ranked by median
+    /// output speed over the same calls.
     fn summarize(
         &self,
         store: &SessionStore,
         filter: &CallFilter,
         group_by: GroupBy,
+        split_by: Option<GroupBy>,
+        selector: &CallSelector,
+        detailed: bool,
     ) -> Result<(Value, Value), CoreError> {
         let prices = self.prices.read().unwrap_or_else(PoisonError::into_inner);
         let mut summarizer = Summarizer::new(group_by, prices.as_ref());
+        if let Some(split_by) = split_by {
+            summarizer = summarizer.split_by(split_by);
+        }
+        if detailed {
+            summarizer = summarizer.detailed();
+        }
         let mut speeds = SpeedRanker::default();
         store.for_each_call(filter, |entry| {
+            if !selector.keeps(&entry) {
+                return Ok(());
+            }
             summarizer.add(&entry);
             speeds.add(&entry.call);
             Ok(())
@@ -1025,7 +1094,7 @@ impl Records {
     }
 
     /// Answers `lithe/host/agents/usage` for a plugin granted
-    /// `agents.usage.read`: totals of the readable agents, grouped by day,
+    /// `agents.usage.read`: totals of the readable agents, grouped by hour, day,
     /// agent or model, the models' median output speeds, and the agents'
     /// rate limits. It carries no conversation text,
     /// titles, session IDs or directories. Runs with the asking backend's
@@ -1041,19 +1110,30 @@ impl Records {
             group_by: String,
             #[serde(default)]
             utc_offset_seconds: i32,
+            #[serde(default)]
+            hour_anchor_ms: Option<i64>,
         }
         let invalid = |message: &str| AgentHostFailure::new(codes::HOST_INVALID_PARAMS, message);
         let request: UsageRequest = serde_json::from_value(params.clone())
             .map_err(|error| invalid(&format!("Invalid usage request: {error}")))?;
-        let group_by = parse_group_by(&request.group_by, request.utc_offset_seconds, false)
-            .ok_or_else(|| invalid("Group usage by day, agent or model."))?;
+        let group_by = parse_group_by(
+            &request.group_by,
+            request.utc_offset_seconds,
+            request.hour_anchor_ms,
+            false,
+        )
+        .ok_or_else(|| {
+            invalid("Group usage by hour, day, agent or model. Only hour accepts hourAnchorMs.")
+        })?;
         let until_ms = request
             .until_ms
             .unwrap_or_else(|| now_ms() + MILLISECONDS_PER_DAY);
         let since_ms = request
             .since_ms
-            .unwrap_or(until_ms - 30 * MILLISECONDS_PER_DAY);
-        if since_ms >= until_ms || until_ms - since_ms > MAX_USAGE_DAYS * MILLISECONDS_PER_DAY {
+            .unwrap_or_else(|| until_ms.saturating_sub(30 * MILLISECONDS_PER_DAY));
+        if since_ms >= until_ms
+            || until_ms.saturating_sub(since_ms) > MAX_USAGE_DAYS * MILLISECONDS_PER_DAY
+        {
             return Err(invalid("The usage range is empty or longer than 366 days."));
         }
         let agents: Vec<String> = runtime
@@ -1087,7 +1167,15 @@ impl Records {
                 since_ms: Some(since_ms),
                 until_ms: Some(until_ms),
             };
-            self.summarize(store, &filter, group_by).map_err(|_| {
+            self.summarize(
+                store,
+                &filter,
+                group_by,
+                None,
+                &CallSelector::default(),
+                false,
+            )
+            .map_err(|_| {
                 AgentHostFailure::new(codes::HOST_FAILED, "Could not sum the session records.")
             })?
         };
@@ -1300,18 +1388,81 @@ fn add_agent_ids(value: &mut Value, key: &str) {
     }
 }
 
-fn parse_group_by(name: &str, utc_offset_seconds: i32, host: bool) -> Option<GroupBy> {
-    if !(-14 * 3600..=14 * 3600).contains(&utc_offset_seconds) {
+fn parse_group_by(
+    name: &str,
+    utc_offset_seconds: i32,
+    hour_anchor_ms: Option<i64>,
+    host: bool,
+) -> Option<GroupBy> {
+    if !(-14 * 3600..=14 * 3600).contains(&utc_offset_seconds)
+        || (hour_anchor_ms.is_some() && name != "hour")
+    {
         return None;
     }
     match name {
+        "hour" => Some(GroupBy::Hour {
+            anchor_ms: hour_anchor_ms.unwrap_or(-i64::from(utc_offset_seconds) * 1000),
+        }),
         "day" => Some(GroupBy::Day { utc_offset_seconds }),
         "agent" => Some(GroupBy::Agent),
         "model" => Some(GroupBy::Model),
         "session" if host => Some(GroupBy::Session),
         "cwd" if host => Some(GroupBy::Cwd),
+        "provider" if host => Some(GroupBy::Provider),
+        "modelProvider" if host => Some(GroupBy::ModelProvider),
+        "all" if host => Some(GroupBy::All),
         _ => None,
     }
+}
+
+/// What a statistics request can split each group by.
+fn parse_split_by(name: &str) -> Option<GroupBy> {
+    match name {
+        "agent" => Some(GroupBy::Agent),
+        "model" => Some(GroupBy::Model),
+        "provider" => Some(GroupBy::Provider),
+        "modelProvider" => Some(GroupBy::ModelProvider),
+        _ => None,
+    }
+}
+
+/// Most models or providers a request may filter by, and the longest name or
+/// search text.
+const MAX_FILTER_NAMES: usize = 64;
+const MAX_FILTER_TEXT_BYTES: usize = 256;
+
+/// The selector of a statistics or calls request, or a refusal when a filter
+/// is too long.
+fn call_selector(
+    models: Vec<String>,
+    providers: Vec<String>,
+    failed: Option<bool>,
+    search: Option<&str>,
+) -> Result<CallSelector, CoreError> {
+    let too_long = |names: &[String]| {
+        names.len() > MAX_FILTER_NAMES
+            || names.iter().any(|name| name.len() > MAX_FILTER_TEXT_BYTES)
+    };
+    if too_long(&models)
+        || too_long(&providers)
+        || search.is_some_and(|text| text.len() > MAX_FILTER_TEXT_BYTES)
+    {
+        return Err(refusal(
+            ErrorCode::InvalidRequest,
+            "agentSessions.invalidFilter",
+            "Filter by at most 64 models and 64 providers, each name and the search text at most 256 bytes.",
+        ));
+    }
+    let selector = CallSelector {
+        models,
+        providers,
+        failed,
+        words: Vec::new(),
+    };
+    Ok(match search {
+        Some(text) => selector.with_search(text),
+        None => selector,
+    })
 }
 
 /// A session source with its root resolved.
@@ -1407,10 +1558,12 @@ fn call_read(
     });
     // Older hosts reject unknown message fields. Backends emit IDs only when the
     // caller explicitly asks for them; ordinary reads keep the original wire shape.
-    // A page also asks for tool-call details, so recorded turns can show as live ones.
+    // A page also asks for tool-call details, so recorded turns can show as live ones,
+    // and for the commands of `execute` calls, which older hosts reject.
     if message_ids {
         params["messageIDs"] = true.into();
         params["toolCalls"] = true.into();
+        params["toolCommands"] = true.into();
     }
     let answer = link
         .call(
@@ -1482,6 +1635,9 @@ struct ReadMessage {
     tool_kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     title: Option<String>,
+    /// The command line of an `execute` call, as in the live `toolCall` event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    command: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     locations: Option<Vec<ReadLocation>>,
 }
@@ -1504,6 +1660,7 @@ fn valid_tool_details(message: &ReadMessage) -> bool {
         || message.status.is_some()
         || message.tool_kind.is_some()
         || message.title.is_some()
+        || message.command.is_some()
         || message.locations.is_some();
     if !details {
         return true;
@@ -1528,6 +1685,10 @@ fn valid_tool_details(message: &ReadMessage) -> bool {
             )
         })
         && message.title.as_deref().is_none_or(label)
+        && message
+            .command
+            .as_deref()
+            .is_none_or(|command| !command.is_empty() && command.len() <= MAX_MESSAGE_TEXT_BYTES)
         && message.locations.as_ref().is_none_or(|locations| {
             locations.len() <= MAX_TOOL_LOCATIONS
                 && locations.iter().all(|location| label(&location.path))
@@ -1541,8 +1702,16 @@ struct ReadItem {
     messages: Vec<ReadMessage>,
 }
 
-/// The fields a reader may return only when the request asked for `toolCalls`.
-const TOOL_DETAIL_FIELDS: [&str; 5] = ["toolCallID", "status", "toolKind", "title", "locations"];
+/// The fields a reader may return only when the request asked for `toolCalls`
+/// (and, for `command`, `toolCommands`, which Core always asks for with it).
+const TOOL_DETAIL_FIELDS: [&str; 6] = [
+    "toolCallID",
+    "status",
+    "toolKind",
+    "title",
+    "command",
+    "locations",
+];
 
 /// Decodes one answer item. Without `tool_details` the original strict shape applies:
 /// a detail field, even an explicit null, makes the reading invalid.

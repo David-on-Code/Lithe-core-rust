@@ -39,6 +39,20 @@ pub(crate) fn check_host_params(
         HostParams::HostPaths => &["context", "rootIDs"],
         HostParams::BuildConfiguration { watch: false } => &["context", "buildSystemID", "root"],
         HostParams::BuildConfiguration { watch: true } => &["context", "files"],
+        HostParams::Tests { results: false } => &[
+            "context",
+            "buildSystemID",
+            "root",
+            "project",
+            "target",
+            "suite",
+            "case",
+            "onFinish",
+            "runner",
+            "data",
+            "filters",
+        ],
+        HostParams::Tests { results: true } => &["context", "runID", "offset"],
         HostParams::FunctionProviders => &["functionID"],
         HostParams::FunctionInvoke => &[
             "pluginID",
@@ -161,6 +175,73 @@ pub(crate) fn check_host_params(
                 }) {
                     return Err(invalid(
                         "`rootIDs` is 1-256 distinct root IDs of 1-128 ASCII letters, digits, '.', '_', ':' or '-'.",
+                    ));
+                }
+            }
+        }
+        HostParams::Tests { results } => {
+            if !params.get("context").is_some_and(is_context_reference) {
+                return Err(invalid(CONTEXT_REFERENCE_MESSAGE));
+            }
+            if results {
+                if !params
+                    .get("runID")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_credential_key)
+                    || params
+                        .get("offset")
+                        .is_some_and(|v| v.as_u64().is_none_or(|n| n > 10000))
+                {
+                    return Err(invalid("Expected a run ID and an optional result offset."));
+                }
+            } else {
+                let text = |key: &str| {
+                    params.get(key).and_then(Value::as_str).is_some_and(|s| {
+                        !s.is_empty() && s.len() <= 4096 && !s.chars().any(char::is_control)
+                    })
+                };
+                if !params
+                    .get("onFinish")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_function_id)
+                    || ["project", "target", "suite", "case"]
+                        .iter()
+                        .any(|key| params.contains_key(*key) && !text(key))
+                    || (params.contains_key("target") && !params.contains_key("project"))
+                {
+                    return Err(invalid(
+                        "Expected a build instance, exact selectors and a completion function.",
+                    ));
+                }
+                if let Some(runner) = params.get("runner") {
+                    let valid_filters = params.get("filters").is_none_or(|value| {
+                        value.as_array().is_some_and(|filters| {
+                            let mut seen = BTreeSet::new();
+                            filters.len() <= 2
+                                && filters.iter().all(|filter| {
+                                    matches!(filter.as_str(), Some("suite" | "case"))
+                                        && seen.insert(filter.as_str())
+                                })
+                        })
+                    });
+                    if !runner.as_str().is_some_and(is_function_id)
+                        || ["root", "buildSystemID", "target"]
+                            .iter()
+                            .any(|key| params.contains_key(*key))
+                        || !valid_filters
+                        || params
+                            .get("data")
+                            .is_some_and(|v| v.to_string().len() > 65536)
+                    {
+                        return Err(invalid("Invalid test runner, filters or rerun data."));
+                    }
+                } else if !text("buildSystemID")
+                    || !text("root")
+                    || params.contains_key("data")
+                    || params.contains_key("filters")
+                {
+                    return Err(invalid(
+                        "Expected a declared build instance or a registered runner.",
                     ));
                 }
             }

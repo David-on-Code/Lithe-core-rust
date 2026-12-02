@@ -3808,18 +3808,22 @@ and `mayConfigure`, whether its plugin is granted `agents.configuration`.
 | Command | Payload | Result |
 | --- | --- | --- |
 | `agents.start` | `{pluginID, agentID, cwd, toolPath, rootURI?, resume?, workspaceTrusted, environment}` | `{session, mode: "native"}` |
-| `agents.prompt` | `{session, text, attachments?}` | `{turn}` |
+| `agents.prompt` | `{session, text, attachments?, mode?, expectedTurn?}` | `{turn}` for `send`; `{turn, input}` for `steer` or `queue` (a queued `turn` is provisional until dispatch) |
 | `agents.cancel` | `{session}` | `{turn}` |
+| `agents.updateQueue` | `{session, remove?, resume?}` | `{}` |
+| `agents.respondQuestion` | `{session, request, answers?, cancelled?}` | `{turn}` |
 | `agents.respondPermission` | `{session, permission, option}` | `{turn}` |
 | `agents.setConfigOption` | `{session, option, value}` | `{}` |
 | `agents.close` | `{session}` | `{}` |
 | `agents.sessions` | `{}` | `{sessions}`: the live sessions |
-| `agents.waitEvents` | `{after?, timeoutMilliseconds?, limit?}` | `{events: [{sequence, session, event}], next, missed}` |
+| `agents.waitEvents` | `{after?, timeoutMilliseconds?, limit?, acknowledge?: [sequence]}` | `{events: [{sequence, session, event}], next, missed, recoveries: [{sequence, session, event}]}` |
 
-- `agents.start`, `agents.prompt`, `agents.respondPermission` and
+- `agents.start`, `agents.prompt`, `agents.cancel`, `agents.updateQueue`,
+  `agents.respondQuestion`, `agents.respondPermission` and
   `agents.setConfigOption` run only for a request whose origin is the user
   (`agents.userActionRequired`): a plugin cannot start a session, send a
-  prompt, answer a permission request or change a session setting.
+  prompt, stop a turn, alter the queue, answer a question or permission
+  request, or change a session setting.
 - `agents.start` refuses, in this order: a request not from the user; a
   remote workspace (`agents.remoteWorkspace`); an untrusted one
   (`agents.untrustedWorkspace`); an agent no configured plugin declares
@@ -3838,7 +3842,8 @@ and `mayConfigure`, whether its plugin is granted `agents.configuration`.
   or NUL, a value at most 32 KiB without NUL). The backend cannot add to it.
 - `agents.prompt` takes at most 1 MiB of text, which may be empty only
   when the prompt carries attachments (`agents.invalidPrompt`), and refuses
-  a second turn while one runs (`agents.turnInProgress`). `attachments` is
+  a second `send` while one runs (`agents.turnInProgress`). `mode` defaults
+  to `send`; other modes are defined below. `attachments` is
   the files, folders and images the user picked, pasted or dropped, in the
   user's order: at most 64 `{path}` (`agents.tooManyAttachments`), each an
   absolute path to an existing file or directory
@@ -3860,12 +3865,71 @@ and `mayConfigure`, whether its plugin is granted `agents.configuration`.
   does not list (`agents.unknownConfigOption`, `agents.unknownConfigValue`).
   A prompt, cancel, answer or setting the backend does not take is
   `agents.backendUnavailable`. An unknown session is `agents.unknownSession`.
+- `mode: "send"` starts a turn only when no turn runs and no input is queued;
+  otherwise it is `agents.turnInProgress`. `mode: "steer"` targets the
+  active turn and requires the exact `expectedTurn` plus the backend's
+  `interactionCapabilities.steering`. A missing or stale turn is
+  `agents.turnChanged`; an unsupported, stopping or already-reserved input
+  is `agents.steeringUnavailable`. Core retains the content until the CLI
+  confirms `inputResolved`; returning from the prompt command does not
+  confirm the CLI accepted it. Unknown modes are `agents.invalidInputMode`.
+- `mode: "queue"` appends to a FIFO of at most eight inputs and 4 MiB of
+  retained text plus attachment metadata, including an input being
+  dispatched (`agents.queueFull`). Queued content is in memory only.
+  An idle, unpaused queue dispatches immediately; each completed turn
+  dispatches its next entry. Failed, refused, limited or cancelled turns
+  pause it and retain the remaining entries. `agents.updateQueue` removes
+  one queued `input` by `remove` (`agents.inputNotQueued` if it already
+  left the queue) and/or clears the pause with `resume: true`. The actual
+  turn number is assigned at dispatch, never by the provisional queue result.
+- `agents.cancel` is idempotent for the current turn: it marks `stopping`
+  and pauses the queue before delivery. The turn ends only on a real
+  `turnEnded` or session exit. Even a racing `completed` result cannot
+  restart a stopped queue. A resume while stopping is `agents.turnStopping`.
+  New queued input may be retained while stopping; it does not resume the queue.
+- Ordinary prompt and cancel commands wait at most five seconds for
+  backend transport delivery. A wait timeout means the reservation is
+  accepted and its outcome remains with Core's worker; it is not permission
+  to retry. Delivery failure is `agents.backendUnavailable`; Core retracts
+  a queued dispatch to the queue head and pauses it. A full delivery worker
+  is `agents.interactionBusy`. No runtime state lock is held across backend I/O.
+- `agents.respondQuestion` reserves an answer to a pending request of the
+  active, non-stopping turn. An absent, expired or already-reserved request
+  is `agents.questionNotPending`. With `cancelled: false` (default),
+  `answers` has exactly one `{question, options?, text?}` per question,
+  unique offered option IDs, at most one choice unless `multiple`, and at
+  most 16 KiB of UTF-8 text only when `allowText`. Every question needs a
+  selection or nonblank text; malformed answers are
+  `agents.invalidQuestionAnswer`. `cancelled: true` requires no answers and
+  asks the backend to cancel this question, not the turn. The request stays
+  visible in `answering` until `questionAnswered`: success removes it;
+  failure releases the reservation and permits retry with the same draft.
 - `agents.close` closes the CLI's standard input and ends the process after
   three seconds.
 - `agents.waitEvents` waits at most `timeoutMilliseconds` (default 0, at
   most 30000) for events after `after` and returns at most `limit` (default
-  256, at most 512). Core keeps the latest 8192 events; `missed` counts those
-  dropped before the host read them. The host calls it off its UI thread.
+  256, at most 512). Ordinary replay retains at most 8192 events and 16 MiB
+  of encoded payload plus envelope storage, evicting oldest first. `missed`
+  is a boolean indicating an evicted sequence after `after`; an oversized
+  event can be skipped entirely, and `next` still advances past the gap.
+  Per-session `interactionState` snapshots are compacted to the latest one,
+  separately from replay, until the session exits. Compaction does not set
+  `missed`: the latest snapshot replaces all preceding action state. The
+  host calls this off its UI thread.
+- `recoveries` repeats rejected/unacknowledged steering input events until
+  the owning host restores their drafts and explicitly includes their
+  sequences in `acknowledge` (default empty, at most 512). A replay cursor,
+  read by another window, or session exit never acknowledges a recovery.
+  Recoveries may precede `after`; merge them by sequence and restore each
+  once, independently of the output cursor. A future-cursor probe returns
+  only the latest `next`, without recovering or consuming other windows'
+  drafts. Recovery storage is reserved before steering is accepted: at most
+  64 inputs / 16 MiB globally, including unresolved inputs. Exhaustion is
+  `agents.interactionBusy` before delivery, leaving the new draft with the
+  host. Success releases its reservation; rejection retains original content
+  in memory until acknowledgement or runtime disposal. Recovery copies omit
+  optional backend `message` prose, preserve controlled codes, and are not
+  persisted. A host must flush acknowledgements after its last session exits.
 
 The `terminal` form needs no command: the host runs `toolPath` with
 `terminalArguments` in its own terminal, in the workspace directory, with
@@ -3896,8 +3960,9 @@ plugin backend only translates between the CLI's lines and Lithe's events:
    `didOutput`; the backend translates them and reports events with
    `lithe/host/agents/report`. It writes to the CLI's standard input with
    `lithe/host/agents/write`.
-4. A prompt, cancel, permission decision or setting change of the user
-   reaches the backend as `didPrompt`, `didCancel`, `didDecidePermission` or
+4. A prompt, running-turn input, question answer, cancel, permission decision
+   or setting change reaches the backend as `didPrompt`,
+   `didAnswerQuestion`, `didCancel`, `didDecidePermission` or
    `didSetConfigOption`; the backend writes what the CLI expects. `didExit`
    follows the end of the process.
 
@@ -3905,14 +3970,19 @@ Notifications Core sends (the host may not send them):
 
 | Notification | Params |
 | --- | --- |
-| `lithe/host/agents/didStart` | `{session, agentID, cwd, resume?}` |
+| `lithe/host/agents/didStart` | `{session, agentID, cwd, resume?, toolCommands?}` |
 | `lithe/host/agents/didOutput` | `{session, lines}` |
-| `lithe/host/agents/didPrompt` | `{session, turn, text, attachments?}` |
+| `lithe/host/agents/didPrompt` | `{session, turn, text, attachments?, mode?: "steer", input?}`; `mode` and `input` occur together only for running-turn input |
 | `lithe/host/agents/didCancel` | `{session, turn}` |
+| `lithe/host/agents/didAnswerQuestion` | `{session, turn, request, answers: [{question, options, text}], cancelled}` |
 | `lithe/host/agents/didDecidePermission` | `{session, turn, permission, option}` |
 | `lithe/host/agents/didSetConfigOption` | `{session, option, value}` |
 | `lithe/host/agents/didExit` | `{session, exitCode?}` |
 
+- `didStart` carries `toolCommands: true` when Core takes a `command` on
+  `toolCall` events (see below). A backend sends `command` only to a session
+  whose `didStart` said so; Core revisions without it reject the field and
+  refuse the whole report.
 - `didOutput` carries at most 64 lines or 4 MiB per notification, in order.
   A line longer than 16 MiB is dropped and the host receives the event
   `outputLineDropped`; a notification the backend does not take ends the
@@ -3935,6 +4005,16 @@ Notifications Core sends (the host may not send them):
   the next turn, and reports `configOptions` again with the new current
   value; when the CLI refuses it, the backend reports the unchanged settings
   and a `notice`.
+- `didPrompt` without `mode` starts a new turn, including a queued prompt.
+  With `mode: "steer"`, it must target the CLI's still-active turn and
+  preserve that turn's identity. The backend reports `inputResolved` only
+  after the CLI accepts or rejects it. Never emulate steering by starting
+  a new turn or by acknowledging a write before the CLI responds.
+- `didAnswerQuestion` contains opaque IDs from `questionRequested`. The
+  plugin maps them back to the CLI's original request and option values.
+  Its handler succeeds only once the response is delivered to the CLI;
+  official SDKs then report `questionAnswered` automatically (false on
+  handler failure). Do not also report this acknowledgement in the handler.
 - `didExit` is not sent when the session ended because the backend did.
 - The official SDKs route these notifications to one handler per session,
   in order, and report `turnEnded` with reason `failed` when the handler
@@ -3948,7 +4028,7 @@ host never sees them):
 | --- | --- | --- | --- |
 | `lithe/host/agents/write` | `agents.native` | `{session, lines}` | `{}` |
 | `lithe/host/agents/report` | `agents.native` | `{session, events}` | `{}` |
-| `lithe/host/agents/usage` | `agents.usage.read` | `{sinceMs?, untilMs?, groupBy, utcOffsetSeconds?}` | `{sinceMs, untilMs, summaries, speeds, rateLimits}` |
+| `lithe/host/agents/usage` | `agents.usage.read` | `{sinceMs?, untilMs?, groupBy, utcOffsetSeconds?, hourAnchorMs?}` | `{sinceMs, untilMs, summaries, speeds, rateLimits}` |
 
 - `write` takes 1–256 lines of at most 16 MiB together, none with a line
   break; Core adds the newline. More than 64 writes waiting for the CLI is
@@ -3958,9 +4038,17 @@ host never sees them):
   event of a turn that is not the active one is `-32019`; more than 16
   pending permission requests is `-32014`.
 - `usage` sums the [session records](#session-records) of the agents whose
-  records the user enabled, grouped by `day`, `agent` or `model`, between
+  records the user enabled, grouped by `hour`, `day`, `agent` or `model`, between
   `sinceMs` and `untilMs` (default the 30 days before tomorrow, at most 366
-  days; `utcOffsetSeconds` within ±14 hours sets the day boundary).
+  days; `utcOffsetSeconds` within ±14 hours sets the local calendar boundary).
+  With `groupBy: "hour"`, each summary uses `key: {kind: "hour", startMs}`.
+  The start is an absolute Unix millisecond timestamp. By default the buckets
+  start on the hour at the given fixed offset (UTC if omitted). Optional
+  `hourAnchorMs` aligns hour boundaries to the given Unix millisecond instant.
+  For a rolling window, set it to `sinceMs`. Each bucket spans 3,600,000 ms;
+  the filter includes starts at `sinceMs` and excludes starts at `untilMs`.
+  Only occupied buckets are returned, oldest first. An anchor on another
+  grouping is invalid. Older hosts reject the new grouping or field.
   `speeds` ranks the models of the same calls by median output speed.
   `rateLimits` holds the latest quota windows of the agents the user may run
   or read. While the records are being written the answer is `-32020`; before
@@ -3975,7 +4063,7 @@ Session events (`report`'s `events[]`, each tagged by `kind`):
 | --- | --- |
 | `session` | `agentSessionID, model?, effort?, agentVersion?`: the CLI's own session, for resume and the records |
 | `message` | `turn, role` (`assistant` or `thought`), `messageID, text, delta`: `delta: true` appends `text` to the message |
-| `toolCall` | `turn, toolCallID, status` (`pending`, `inProgress`, `completed`, `failed`), `toolKind?` (`read`, `edit`, `delete`, `move`, `search`, `execute`, `think`, `fetch`, `other`), `title?, locations?` (at most 64 `{path, line?}`), `diff?` (`{path, oldText?, newText}`), `output?` |
+| `toolCall` | `turn, toolCallID, status` (`pending`, `inProgress`, `completed`, `failed`), `toolKind?` (`read`, `edit`, `delete`, `move`, `search`, `execute`, `think`, `fetch`, `other`), `title?, command?, locations?` (at most 64 `{path, line?}`), `diff?` (`{path, oldText?, newText}`), `output?` |
 | `plan` | `turn, entries`: at most 256 `{content, status}` |
 | `permissionRequested` | `turn, permission, title, toolCallID?, options`: 1–8 `{id, label, optionKind}` with unique IDs, `optionKind` one of `allowOnce`, `allowAlways`, `rejectOnce`, `rejectAlways` |
 | `usage` | `turn?, model?, tokens, contextUsed?, contextWindow?, costUsd?` (finite, not negative) |
@@ -3983,6 +4071,44 @@ Session events (`report`'s `events[]`, each tagged by `kind`):
 | `turnEnded` | `turn, reason` (`completed`, `cancelled`, `maxTokens`, `maxTurns`, `refused`, `failed`), `message?` |
 | `notice` | `level` (`info`, `warning`, `error`), `text, code?` |
 | `configOptions` | `configOptions`: at most 16 `{id, name, description?, category?, currentValue, options}`, `category` one of `model`, `thoughtLevel`, `mode`, `options` 1–128 `{value, name, description?}` |
+| `interactionCapabilities` | `steering?, questions?`, both default false; replaces the session's supported interactions |
+| `questionRequested` | `turn, request, questions`: 1–8 `{id, title, text, options?, multiple?, allowText?}`, `options` at most 16 `{id, label, description?}` |
+| `questionClosed` | `turn, request`: withdraws a pending question batch |
+| `questionAnswered` | `turn, request, accepted`: confirms delivery of a reserved answer; emitted by the official SDKs |
+| `inputResolved` | `turn, input, accepted, code?, message?`: confirms or rejects the reserved running-turn input; `code` is one of `plugin_error`, `internal_error`, `panic`, `cancelled` |
+
+Running-turn input is identified only by notification method
+`lithe/host/agents/didPrompt` together with `mode: "steer"` (the Rust SDK
+decodes precisely that pair into its `Notice::Steer` variant). On a steering
+handler failure all four SDKs report `inputResolved` with the controlled
+failure `code`, delegating the single terminal diagnostic to Core instead
+of also logging a handler failure. A CLI refusal may omit `code`, in which
+case Core records `agents.inputRejected`. `cancelled` restores the input
+without an error diagnostic. `message` is for display only and never logged.
+Question-answer handler failures remain diagnosed by the SDK.
+
+Only advertise interaction capabilities the CLI really supports. Questions
+are plain text forms, never a way to collect passwords or credentials;
+secret questions must be rejected by the plugin rather than converted to
+text input. At most eight question batches may be pending. Request IDs,
+question IDs and option IDs are opaque; request IDs are unique while
+pending, question IDs within their batch, option IDs within their question.
+Titles and option labels are 1–1024 bytes, question bodies and answers at
+most 16 KiB, descriptions at most 4 KiB. A question with no options must
+allow text. `multiple` and `allowText` default false; missing options and
+descriptions default to empty. Requests belong to the active turn and are
+cleared on turn end, withdrawal or exit. Expired or duplicate delivery
+acknowledgements are `-32019`; they cannot consume another pending input.
+All report objects remain strictly decoded, including the controlled
+`inputResolved.code` values. A refused report applies nothing.
+
+These are additions within API-45, `agents` 0 and `litheFunctions` 0;
+`pluginAPIVersion` and `schemaVersion` remain 0. The first Core revision
+and desktop release containing these interactions have not been published;
+use matching Core/SDK sources for local development. Older Core revisions
+strictly reject the new events and command fields, so capability version 0
+alone does not prove support. A plugin targeting them must retain its
+original interactions and handle rejection before advertising the extension.
 
 - Labels and IDs are 1 byte to 1 KiB; texts at most 1 MiB.
 - `configOptions` lists the settings of the session the user may change,
@@ -3993,6 +4119,14 @@ Session events (`report`'s `events[]`, each tagged by `kind`):
   replaces the last; an empty list withdraws them. The event names no turn
   and may come at any time. The host shows `model` and `thoughtLevel`
   settings by the model picker and the others as menus.
+- `command` is the command line an `execute` call runs, as its shell sees
+  it, 1 byte to 1 MiB; `title` then says in plain words what the command is
+  for, such as the description the CLI gave it. A CLI that has no such
+  description leaves `title` out or sets it to the command. Send `command`
+  only when `didStart` carried `toolCommands: true`. The host shows the title
+  as the step's heading and the command in its command card, and falls back
+  to the title alone without `command`. This is an addition within API-45
+  and `agents` 0.
 - `message`, `toolCall`, `plan`, `permissionRequested` and `turnEnded` name
   the active turn; a `usage` turn is at most the latest one. `turnEnded`
   ends the turn and drops its pending permission requests.
@@ -4006,6 +4140,31 @@ Besides the backend's events, `agents.waitEvents` carries Core's own:
 `exited {reason, exitCode?, stderrTail?}`, where `reason` is `exited`,
 `closed`, `failed` or `backendEnded` and `stderrTail` is the last 8 KiB the
 CLI wrote to standard error.
+
+Valid `questionRequested` events for the active stopping turn are checked for
+shape, bounds, capability and turn identity, then suppressed without becoming
+pending or reaching the host. A withdrawal for that turn may follow without
+finding a pending question. Neither event prevents a same-batch `turnEnded`
+from completing Stop. Malformed or foreign-turn events still reject the whole
+report; reserved answer delivery confirmations keep their normal validation.
+
+Core also emits `interactionState {activeTurn, canPrompt, canSteer, canQueue,
+canStop, stopping, paused, queue, questions, steering, answering}` when an
+interaction changes, not for token deltas. `activeTurn` is 0 when idle;
+`queue` and `steering` carry `{id, text, attachments}` (`steering` is null
+when absent), `questions` carries pending request objects, and `answering`
+lists request IDs awaiting delivery confirmation. `agents.sessions` includes
+the same projection as `interaction` for each live session. The host renders
+these action flags instead of deriving its own queue or stop state.
+
+A queued prompt adds `promptDispatched {turn, input, content}` before
+`turnStarted`; `promptRetracted {turn, input}` removes it if delivery fails.
+`inputResolved` exposed to the host includes the original `content`, so an
+accepted steer appears in the current turn and a rejected or unacknowledged
+one returns to the draft, once. A turn ending or session exiting before
+acknowledgement restores this input. `interactionFailed {method, code}`
+reports asynchronous transport failures. Content never enters diagnostics.
+Shared application fixture: [`turn-interaction-v1.json`](../../../../rust/fixtures/agents/turn-interaction-v1.json).
 
 ### Session records
 
@@ -4038,14 +4197,46 @@ Lithe list, search and sum them without the CLI running:
   order?, offset, limit, titles, counts?}` (at most 500), `agentSessions.search {text, agents?,
   sessionID?, limit}` (at most 200), `agentSessions.read {agent, path,
   range}` and `agentSessions.stats {agents?, sessionID?, sinceMs?, untilMs?,
-  groupBy, utcOffsetSeconds}` serve the host's own views; `agent` is
-  `<pluginID>/<agentID>`, and `stats` groups by `day`, `agent`, `model`,
-  `session` or `cwd`.
+  groupBy, splitBy?, utcOffsetSeconds, hourAnchorMs?, models?, providers?,
+  failed?, search?, detail?}` serve the host's own views; `agent` is
+  `<pluginID>/<agentID>`, and `stats` groups by `hour`, `day`, `agent`, `model`,
+  `provider`, `modelProvider`, `session`, `cwd` or `all` (every call as one
+  group, for totals that cannot be summed from other groups). Hour keys and
+  alignment follow the `agents/usage` rules above. The new group names are
+  the host's only: `agents/usage` still accepts the names listed above.
+  - `splitBy` (`agent`, `model`, `provider` or `modelProvider`) splits every
+    group once more, so `groupBy: "day"` with `splitBy: "model"` answers one
+    summary per day and model; a summary then carries the second key in
+    `split`, shaped like `key`. Without `splitBy` the summaries are as before.
+    Another name refuses with `agentSessions.invalidSplit`.
+  - `models` and `providers` keep only calls whose model that answered (or
+    asked for) or provider is listed; the empty string stands for calls that
+    name none. `failed` keeps only failed (`true`) or successful (`false`)
+    calls. `search` keeps calls whose model, requested model, provider,
+    agent, session ID or directory contains every whitespace-separated word,
+    ignoring case. All filters must hold, and they apply to the summaries and
+    to `speeds`. At most 64 models and 64 providers, each name and the search
+    text at most 256 bytes; more refuses with `agentSessions.invalidFilter`.
+  - A `provider` key is `{kind: "provider", provider?}` and a `modelProvider`
+    key `{kind: "modelProvider", model?, provider?}`, each field absent for
+    calls that do not name it; the `all` key is `{kind: "all"}`.
+  - `detail: true` adds to each summary `speed {calls, medianTokensPerSecond,
+    lowerBound}`, the median output speed over the group's calls with a
+    speed and at least 100 output tokens (the rule of `speeds`), and
+    `firstToken {calls, averageMs}`, the mean wait for the first token over
+    its successful calls that report one. Each is absent when no call of the
+    group qualifies. Without `detail` neither is present.
+  - All of this was added within `agents` 0. An older Core refuses `splitBy`,
+    the filters and `detail` as unknown fields and the new group names as
+    `agentSessions.invalidGroup`.
 - `agentSessions.calls {agents?, sessionID?, sinceMs?, untilMs?, model?,
-  failed?, offset?, limit}` serves the host's request table: the calls the
+  models?, providers?, failed?, search?, offset?, limit}` serves the host's
+  request table: the calls the
   filter keeps, most recent first, `limit` 1–500 at an `offset` of at most
   50000, with `total`, how many the filter keeps. `model` matches the model
   that answered, or the one asked for when the answer did not name it;
+  `models`, `providers`, `search` follow the rules of `agentSessions.stats`
+  above (and refuse alike), and every filter given must hold;
   `failed` keeps only failed (`true`) or only successful (`false`) calls. Each
   row gives `agent`, `pluginID`, `agentID`, `path`, `cwd?` and `call`, the
   call as `scan` reported it, plus what Core derives: `cost {usd,
@@ -4068,8 +4259,10 @@ Lithe list, search and sum them without the CLI running:
 - A listed session also gives `generation`, an opaque integer naming the
   cache's reading of `path`. It stays the same while the file only grows and
   changes when the file was replaced or truncated and read again from the
-  start; byte offsets taken under another generation do not apply. It was
-  added within `agents` 0; an older Core does not answer it.
+  start; byte offsets taken under another generation do not apply. A search
+  hit gives the `generation` and `readBytes` of its own file, which may be a
+  subagent file. Both were added within `agents` 0; an older Core does not
+  answer them.
 - `sessionID`, `readBytes` and `end` were added within `agents` 0. A Core
   that predates them refuses `sessionID` as an unknown field, answers neither
   `readBytes` nor `end`, and may hand `read` a range that ends inside a line;
@@ -4115,7 +4308,7 @@ state?}` and has 30 seconds. It answers:
   conversation text;
 - `rateLimits`: `{atMs, windows, plan?}`, the latest quota the file shows.
 
-`read` receives `{agentID, sourceID, mode, messageIDs?, items: [{path, lines}]}` and has
+`read` receives `{agentID, sourceID, mode, messageIDs?, toolCalls?, toolCommands?, items: [{path, lines}]}` and has
 15 seconds. It answers exactly `{items}`, one per request item: in `titles`
 mode `{title}` (cut to 512 bytes), in `messages` mode `{messages}`, at most
 2048 `{role, text, id?, atMs?, toolName?}` with `role` one of `user`,
@@ -4134,7 +4327,10 @@ message carry the live [`toolCall`](#native-sessions) details: `toolCallID`
 (required with any other detail), `status` (`pending`, `inProgress`,
 `completed`, `failed`), `toolKind` (`read`, `edit`, `delete`, `move`,
 `search`, `execute`, `think`, `fetch`, `other`), `title` and `locations`
-(at most 64 `{path, line?}`), labels and paths 1 byte to 1 KiB. A call and
+(at most 64 `{path, line?}`), labels and paths 1 byte to 1 KiB. With
+`toolCommands: true`, which `agentSessions.page` sends with `toolCalls`, a
+call may also carry the live `command` (1 byte to 1 MiB); without it a
+`command` is `agentSessions.invalidRead`. A call and
 its result are separate messages with the same `toolCallID`, in file order;
 `text` holds the result's output. A host folds them into one tool call the
 way it folds live `toolCall` updates, and starts a turn at each `user`
@@ -4186,7 +4382,12 @@ and keeps no name or icon of its own for any agent.
   "skills": {"roots": ["${userHome}/.sample/skills"]},
   "files": [{"id": "main", "roots": ["${userHome}/.sample/config.json"]}],
   "read": "configuration.read",
-  "edit": "configuration.edit"
+  "edit": "configuration.edit",
+  "providers": {
+    "read": "providers.read",
+    "edit": "providers.edit",
+    "operations": ["addProvider", "updateProvider", "removeProvider", "setModel", "setProvider"]
+  }
 }
 ```
 
@@ -4194,9 +4395,10 @@ and keeps no name or icon of its own for any agent.
 | --- | --- |
 | `instructions` | `{roots}`: the Markdown file the CLI reads as the user's own instructions. Core reads and writes it. |
 | `skills` | `{roots}`: the directory of the CLI's user skills, one directory with a `SKILL.md` per skill. Core reads it and links library skills into it. |
-| `files` | At most 8 `{id, roots}`: the files in the CLI's own format that hold its MCP servers and hooks. `id` is 1–64 bytes of lowercase ASCII letters, digits and `-`, not starting or ending with `-`, unique in the agent. Only the backend reads their format. |
-| `read` | Backend function that reports what `files` hold. Required with `files` and refused without them. |
+| `files` | At most 8 `{id, roots}`: the files in the CLI's own format that hold its MCP servers, hooks, model and model providers. `id` is 1–64 bytes of lowercase ASCII letters, digits and `-`, not starting or ending with `-`, unique in the agent. Only the backend reads their format. |
+| `read` | Backend function that reports the MCP servers and hooks `files` hold. Required with `files`, unless `providers` is declared, and refused without them. |
 | `edit` | Backend function that applies one change to a staged copy of one of `files`. Needs `read`. Without it the agent's MCP servers and hooks are shown, never changed. |
+| `providers` | `{read, edit?, operations?}`: backend functions that report and change the CLI's model, model providers and profiles kept in `files` (see [Models and providers](#models-and-providers)). Needs `files`. `edit` and `operations` come together; `operations` lists each change `edit` makes at most once, from `addProvider`, `updateProvider`, `removeProvider`, `setProviderEnabled`, `setModel`, `setProvider` and `setProfile`. |
 
 - A configuration declares at least one of `instructions`, `skills` and
   `files`. A function ID is dot-separated lowerCamelCase segments.
@@ -4211,6 +4413,12 @@ and keeps no name or icon of its own for any agent.
   refuses a manifest that declares it as invalid (`configuration` is an
   unknown field of the agent), and answers none of the `agentLibrary.*`
   commands.
+- `providers` and the filters of `agentLibrary.read` were added later within
+  `agents` 0. A Core that predates them refuses a manifest that declares
+  `providers` as invalid, refuses a `read` payload with filters as
+  `agents.invalidPayload`, and answers no `agentProviders.*` command. A
+  host that sees no `configuration.providers` in the catalog shows no
+  models or providers for the agent.
 
 #### The library
 
@@ -4256,7 +4464,7 @@ neither has text.
 | Command | Payload | Result |
 | --- | --- | --- |
 | `agentLibrary.configure` | `{directory, userHome, environment?}` | `{}` |
-| `agentLibrary.read` | `{}` | `{revision, library, skills, states, agents}` |
+| `agentLibrary.read` | `{query?, agent?, presence?, sort?}` | `{revision, library, skills, states, agents, matches?}` |
 | `agentLibrary.save` | `{revision, library}` | `{revision}` |
 | `agentLibrary.apply` | `{agent, change}` | `{changed}` |
 | `agentLibrary.importSkill` | `{agent, name}` or `{directory}` | `{name, files, skipped}` |
@@ -4313,6 +4521,25 @@ neither has text.
   - `readError` is the code of a failed `read` (`agentLibrary.backendUnavailable`,
     `agentLibrary.readFailed` or `agentLibrary.invalidSnapshot`); the rest
     of the entry still answers.
+
+The filters of `read` are optional. Without any, the answer is exactly as
+above and has no `matches`. With any, `library`, `skills`, `states` and
+`agents` are still whole, because `save` replaces the whole library, and
+`matches` is `{mcpServers, hooks, skills}`: the keys (server name, hook
+`id`, skill name) of the library items the filters keep, in the order
+`sort` gives, or in library order without `sort`.
+
+| Filter | Keeps |
+| --- | --- |
+| `query` | Items whose text contains it, ignoring case: a server's name; a hook's `id`, `event`, `matcher` and `command`; a skill's name and description. At most 256 characters without NUL. |
+| `agent` with `presence` | Items whose state for the agent key `agent` is `on` (`presence: "present"`) or anything else (`"missing"`: `off`, `conflict` or `unsupported`). An agent with no state for the item, such as one whose `read` failed, keeps nothing. The two come together. |
+| `sort` | `name` orders by name ignoring case; `agentCount` orders by how many agents have the item `on`, most first, then by name. |
+
+A query that is too long or holds NUL, or an `agent` without `presence` or
+the other way round, is `agentLibrary.invalidFilter`. An `agent` that is not
+a configurable agent is `agentLibrary.unknownAgent`, and one whose plugin is
+not granted `agentLibrary.notGranted`. Any other field or value is
+`agents.invalidPayload`.
 
 `apply` makes one `change`, and answers `changed: false` when the agent
 already had what it asks for:
@@ -4427,6 +4654,166 @@ seconds. Any other answer is `agentLibrary.invalidEdit`; a failed call is
 `agentLibrary.editFailed`. The backend never learns the file's own path from
 `edit`.
 
+#### Models and providers
+
+An agent whose plugin declares `configuration.providers` shows the model
+the CLI uses, the model providers it can reach, its profiles and who is
+signed in, and lets the user change the operations the plugin declares.
+Core knows no CLI, variable or file layout: every name comes from the
+plugin, and the host draws the views.
+
+| Command | Payload | Result |
+| --- | --- | --- |
+| `agentProviders.read` | `{agent?}` | `{agents}` |
+| `agentProviders.apply` | `{agent, change}` | `{changed}` |
+
+`read` answers one entry per agent that declares `providers`, in catalog
+order, or only the agent `agent` names (`agentLibrary.unknownAgent`,
+`agentLibrary.notGranted`, and `agentProviders.notDeclared` for an agent
+without `providers`):
+
+```json
+{
+  "agents": [{
+    "agent": "dev.example.agents/alpha",
+    "pluginID": "dev.example.agents",
+    "agentID": "alpha",
+    "displayName": "Alpha",
+    "mayConfigure": true,
+    "operations": ["addProvider", "updateProvider", "removeProvider", "setModel", "setProvider"],
+    "files": [{"id": "main", "path": "/home/user/.alpha/config.json", "exists": true}],
+    "cliVersion": "1.4.0",
+    "model": {"id": "model-a", "source": {"layer": "user", "file": "main", "path": "/home/user/.alpha/config.json"}},
+    "provider": {"id": "gateway", "name": "Gateway", "source": {"layer": "environment", "variable": "ALPHA_PROVIDER"}},
+    "providers": [
+      {"id": "builtin", "name": "Built-in", "builtIn": true},
+      {"id": "gateway", "name": "Gateway", "baseUrl": "https://gateway.example.com/v1", "protocol": "responses",
+       "keyVariable": "GATEWAY_KEY", "headerNames": ["X-Team"], "enabled": true, "builtIn": false,
+       "source": {"layer": "user", "file": "main", "path": "/home/user/.alpha/config.json"}}
+    ],
+    "profiles": [{"name": "fast", "model": "model-b", "provider": "gateway"}],
+    "profile": {"name": "fast", "source": {"layer": "user", "file": "main", "path": "/home/user/.alpha/config.json"}},
+    "account": {"label": "Team plan"},
+    "environmentNames": ["ALPHA_TIMEOUT"],
+    "targets": {"providers": "main", "model": "main", "provider": "main", "profile": "main"}
+  }]
+}
+```
+
+- An agent whose plugin is not granted `agents.configuration` gives only
+  the fields up to `operations`, and is not read.
+- The rest is what the plugin's `read` reported, after Core's checks: Core
+  adds the resolved `path` to each `source` that names a declared `file`,
+  and the current provider's `name` from `providers` when the plugin left
+  it out. `files` lists the declared files Core resolved.
+- A failed read gives `readError` (`agentLibrary.backendUnavailable`,
+  `agentProviders.readFailed` or `agentProviders.invalidSnapshot`) in place
+  of the snapshot; the other agents still answer.
+
+`apply` runs only for a request whose origin is the user
+(`agentLibrary.userActionRequired`) and makes one `change`:
+
+| `change` | Effect | Target |
+| --- | --- | --- |
+| `{op: "addProvider", provider}` | adds a provider of a new `id` (`agentProviders.providerExists`) | `providers` |
+| `{op: "updateProvider", provider}` | replaces the provider's `name`, `baseUrl`, `protocol`, `keyVariable` and, when given, `enabled` | `providers` |
+| `{op: "removeProvider", id}` | removes the provider | `providers` |
+| `{op: "setProviderEnabled", id, enabled}` | turns the provider on or off (`agentProviders.noEnabledState` when its `enabled` was not reported) | `providers` |
+| `{op: "setModel", model}` | sets the model the CLI uses | `model` |
+| `{op: "setProvider", id}` | sets the provider the CLI uses | `provider` |
+| `{op: "setProfile", name}` | sets the profile the CLI uses (`agentProviders.unknownProfile`) | `profile` |
+
+`provider` in a change is `{id, name, baseUrl?, protocol?, keyVariable?,
+enabled?}`; the provider's header and query parameter names stay as the
+plugin keeps them. Core checks, in this order:
+
+1. The agent declares `providers` (`agentProviders.notDeclared`); `op` is
+   one of the operations above (`agentProviders.invalidChange`) and one the
+   manifest lists (`agentProviders.unsupportedOperation`).
+2. The change has exactly the fields its `op` takes, each following the
+   rules of the snapshot below (`agentProviders.invalidChange`); a
+   `baseUrl` that is not an allowed endpoint is
+   `agentProviders.invalidEndpoint`.
+3. Core calls `read`. `updateProvider`, `removeProvider`,
+   `setProviderEnabled` and `setProvider` name a provider the agent has
+   (`agentProviders.unknownProvider`); the first three refuse a `builtIn`
+   one (`agentProviders.builtInProvider`). `setModel`, `setProvider` and
+   `setProfile` refuse a current value whose `source.layer` is
+   `environment` (`agentProviders.overridden`): the file would change and
+   the CLI would still use the variable.
+4. The snapshot's `targets` names the file for the change
+   (`agentProviders.noTarget`). The file changes through a staged copy
+   exactly like a server or hook: Core calls `edit` on the copy, reads the
+   copy back with `read`, and the change must show there
+   (`agentProviders.editNotApplied`); the file is replaced only if it still
+   holds the bytes Core copied (`agentLibrary.fileChanged`), with the same
+   `agentLibrary.brokenLink`, `agentLibrary.fileTooLarge`,
+   `agentLibrary.unreadable` and `agentLibrary.writeFailed` refusals.
+
+`apply` answers `changed: false` when the file already held the change.
+
+`providers.read` receives `{agentID, files: [{id, path, exists}]}`, like the
+configuration `read`, and answers within 10 seconds exactly:
+
+- `format: "litheAgentProviders"` and `version: 0`;
+- `cliVersion?`, the CLI's version as it names it;
+- `model?`: `{id, source?}`, the model in use;
+- `provider?`: `{id, name?, source?}`, the provider in use;
+- `providers`: at most 64 `{id, name, baseUrl?, protocol?, keyVariable?,
+  headerNames?, queryParameterNames?, enabled?, builtIn?, source?}`, IDs
+  unique. `keyVariable` is the environment variable the key is read from;
+  `headerNames` and `queryParameterNames` are at most 64 names each.
+  `enabled` is left out when the CLI has no on/off switch; `builtIn` marks a
+  provider built into the CLI, which is shown and never changed;
+- `profiles`: at most 64 `{name, model?, provider?, source?}`, names unique;
+- `profile?`: `{name, source?}`, the profile in use;
+- `account?`: `{label}`, who is signed in as the plugin labels it;
+- `environmentNames`: at most 64 names of other environment variables the
+  CLI reads;
+- `targets`: `{providers?, model?, provider?, profile?}`, the declared file
+  `id` each kind of change goes to.
+
+A `source` is `{layer, file?, path?, variable?, profile?}`: `layer` is
+`user`, `profile`, `default` or `environment`; `file` is a declared file's
+`id` and `path` an absolute path of at most 4096 bytes the plugin found
+itself, never both; `variable` names the variable of the `environment`
+layer and `profile` the profile of the `profile` layer, each required there
+and refused elsewhere.
+
+Every answer follows these rules, and any other answer, including one with
+an unknown field, is `agentProviders.invalidSnapshot`; a failed call is
+`agentProviders.readFailed`:
+
+- **No secret value passes.** A key, header or query parameter is reported
+  by name only, and no field can hold a value. When the CLI keeps a
+  provider's endpoint in an environment block of its settings, the plugin
+  reports it as that provider's `baseUrl`; every other variable of the
+  block is reported by name only, in `environmentNames`.
+- **Endpoints carry no credentials.** A `baseUrl` is `http://` or
+  `https://` with a host, and has no user or password, no query, no
+  fragment, no space or control character, and at most 2048 bytes.
+- **Names have limits.** A provider ID, header or query parameter name is
+  1–128 bytes of ASCII letters, digits, `-`, `_` and `.`; an environment
+  variable name is an ASCII letter or `_` followed by ASCII letters, digits
+  and `_`, at most 128 bytes; `protocol` and `cliVersion` are 1–64 bytes of
+  ASCII letters, digits, `-`, `_`, `.` and `+`; a display name, model,
+  profile name or account label is 1–128 characters without leading or
+  trailing spaces or control characters.
+- **Plugins do not read credentials.** `read` and `edit` never open a CLI's
+  credential files (such as `auth.json` or `.credentials.json`) or the
+  system keychain, and never put a token, key or password in any field.
+  `account.label` comes from what the CLI's settings or a CLI command
+  report without credentials, and is left out otherwise.
+
+`providers.edit` receives `{agentID, file: {id, staging, exists}, change}`
+with `change` as the host gave it, changes only the file at `staging` in the
+CLI's own format, keeping everything else it holds, and answers
+`{format: "litheAgentProvidersEdit", version: 0, changed}` within 10
+seconds. Any other answer is `agentProviders.invalidEdit`; a failed call is
+`agentProviders.editFailed`. A provider `edit` adds is enabled unless
+`enabled` is `false`; `keyVariable` names where the key is read from, and
+the user puts the key itself there outside Lithe.
+
 #### Limits, refusals and logging
 
 - Core reads at most 8 MiB of `library.json`, 16 MiB of a configuration
@@ -4441,7 +4828,11 @@ seconds. Any other answer is `agentLibrary.invalidEdit`; a failed call is
 - Changes never interleave: Core checks and replaces one file at a time,
   never while waiting for a backend.
 - Core logs plugin and agent IDs, categories, operations, counts, durations
-  and refusal codes, never names, commands, paths or text.
+  and refusal codes, never names, commands, paths or text. Models and
+  providers log `agent.providers.read_finished`,
+  `agent.providers.read_failed`, `agent.providers.change_applied` and
+  `agent.providers.change_failed` with the `op` only, never a model,
+  provider, URL, variable name or label.
 
 ### Privacy and logging
 
@@ -5648,6 +6039,67 @@ The executable and argv remain plugin-owned semantics. A container plugin can
 launch the user's Docker CLI with an explicit engine and container ID; another
 tool can launch its interactive client through exactly the same service.
 Neither requires a fake Build/Run provider.
+
+### Native test sessions
+
+API-29 adds two plugin-owned host methods under `tests.start`. Discover them through
+`lithe/host/getCapabilities`. Older Core revisions that do not recognize `tests.start`
+reject a manifest declaring it at installation with `plugin.permission.unknown`.
+A host that recognizes the permission but does not provide the service omits its methods.
+The permission is independent of reading build options and registering editor actions.
+The host requires a live context, its current generation and a trusted local workspace.
+
+| Method | Parameters | Result |
+| --- | --- | --- |
+| `lithe/host/tests/start` | `{context,buildSystemID,root,project?,target?,suite?,case?,onFinish}` | `{runID}` when admitted. Execution continues after this reply. |
+| `lithe/host/tests/results` | `{context,runID,offset?}` | `{tests:[{project?,suite,case,status}],nextOffset?}`. Start at zero and follow `nextOffset` until absent. |
+
+The build instance must belong to the caller. `root` is its workspace-relative root
+(`.` for the workspace). Project and target are model IDs. Supplying `target` requires
+`project`; a target alone returns `plugin.host.invalidParams`. The target must belong
+to the selected project. Suite and case selectors are opaque strings, limited to 4096 UTF-8
+bytes each. The declared test scopes and filters govern planning and row reruns.
+A project running a test or still delivering its preceding plugin callback returns `plugin.host.busy`. This bounds retained reports and preserves completion order. Missing instances and projects
+return `plugin.host.notFound`; an incompatible target returns `plugin.host.preconditionFailed`.
+An untrusted project returns `plugin.host.permissionDenied`; unsupported authority returns
+`plugin.host.authorityUnsupported`. Expired contexts use `plugin.host.contextExpired`.
+Unknown fields use `plugin.host.unsupportedOption`, malformed values `plugin.host.invalidParams`.
+
+`onFinish` names a function already registered in the calling backend session. Each run,
+including a Tests-panel rerun, gets a fresh ID. Within the same live session the host calls
+the function once with `{runID,outcome,total}`. Outcome is a Core test verdict, or `error`
+for a planning, launch or decoding failure. The callback may read its case results in
+pages of up to 16 rows while it runs. It returns `{documents:[documentID,...]}` (up to
+128 open document IDs) after updating its marker state, or `{}` if none changed.
+Return the document service's opaque ID unchanged. For a numeric document handle supplied
+when collecting editor actions, return its decimal representation as a JSON string.
+The host then recollects those documents' editor actions. A page belonging to a different
+session or context, or read after the callback returns, yields `plugin.host.notFound`.
+Closing the workspace or ending the backend cancels its run and releases pending work.
+Ordinary runs started from Build or Tests do not call unrelated backends.
+After the originating session ends, a build-backed selection can run again as an ordinary
+build test if its instance is available. A standalone selection requires the original
+live runner. Start a new run from the plugin after restarting its backend.
+
+#### Standalone test runner
+
+A backend without a build system uses the same `tests/start` method. Supply
+`runner` instead of `buildSystemID`, `root` and `target`. It names a function registered
+by the calling session. Optional `data` (up to 64 KiB serialized) identifies the original
+selection. Optional `filters` lists the distinct row reruns it accepts (`suite`, `case`).
+Omitting the list offers whole-run rerun only. The host invokes the runner with
+`{runID,data?,project?,suite?,case?}` and its workspace context. Row reruns carry the
+reported project and exact suite/case names; the backend resolves these within its
+original data. The original selection remains available for whole-run reruns.
+
+The runner reports bounded progress messages through function progress. Stop and the
+30-minute deadline cancel that invocation using the existing function protocol. On normal
+completion it returns `{exitCode,testResults}` with one inline `litheTestResults` version
+0 report. The serialized reply must fit the function-result limit (1 MiB). The host
+validates and aggregates the report in Core and publishes the final tree once.
+A thrown error, timeout or cancellation has its own terminal outcome without invented
+per-case statuses. Permission, ownership, result paging and editor refresh follow the
+same rules as build-backed sessions.
 
 ### Run and debug sessions
 

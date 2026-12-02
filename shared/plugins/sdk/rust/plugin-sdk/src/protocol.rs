@@ -75,6 +75,8 @@ pub(crate) mod methods {
     pub const EDITOR_INSERT_TEXT: &str = "lithe/host/editor/insertText";
     pub const EDITOR_OPEN: &str = "lithe/host/editor/open";
     pub const EDITOR_REVEAL: &str = "lithe/host/editor/reveal";
+    pub const TESTS_START: &str = "lithe/host/tests/start";
+    pub const TESTS_RESULTS: &str = "lithe/host/tests/results";
     pub const WINDOW_SHOW_QUICK_PICK: &str = "lithe/host/window/showQuickPick";
     pub const WINDOW_SHOW_INPUT_BOX: &str = "lithe/host/window/showInputBox";
     pub const PREVIEW_OPEN_MARKDOWN: &str = "lithe/host/preview/openMarkdown";
@@ -111,6 +113,7 @@ pub(crate) mod methods {
     pub const AGENTS_DID_START: &str = "lithe/host/agents/didStart";
     pub const AGENTS_DID_OUTPUT: &str = "lithe/host/agents/didOutput";
     pub const AGENTS_DID_PROMPT: &str = "lithe/host/agents/didPrompt";
+    pub const AGENTS_DID_ANSWER_QUESTION: &str = "lithe/host/agents/didAnswerQuestion";
     pub const AGENTS_DID_CANCEL: &str = "lithe/host/agents/didCancel";
     pub const AGENTS_DID_DECIDE_PERMISSION: &str = "lithe/host/agents/didDecidePermission";
     pub const AGENTS_DID_SET_CONFIG_OPTION: &str = "lithe/host/agents/didSetConfigOption";

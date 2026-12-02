@@ -484,8 +484,10 @@ or removing a command fails until the table changes in the same commit.
 | `agents.catalog` | List the configured agents |
 | `agents.sessions` | List the live agent sessions |
 | `agents.start` | Start a native agent session the user asked for |
-| `agents.prompt` | Send the user's prompt, with the files, folders and images the user attached, to a live agent session |
-| `agents.cancel` | Ask the agent backend to cancel the turn in progress |
+| `agents.prompt` | Send, queue or steer the user's prompt and attachments, retaining queued or unconfirmed input until its outcome |
+| `agents.cancel` | Mark the current turn stopping and pause the queue until a real turn-end event |
+| `agents.updateQueue` | Remove a queued input or resume the user's paused FIFO |
+| `agents.respondQuestion` | Validate and reserve an answer or cancellation to a pending structured question |
 | `agents.respondPermission` | Answer a pending agent permission request |
 | `agents.setConfigOption` | Pick a value of a session setting the agent backend reported |
 | `agents.close` | End a live agent session |
@@ -497,14 +499,16 @@ or removing a command fails until the table changes in the same commit.
 | `agentSessions.search` | Search recorded agent session text |
 | `agentSessions.read` | Read one recorded range as messages and where the next page starts |
 | `agentSessions.page` | Read a bounded whole-line window before or after a recorded byte cursor, growing only for a long source line |
-| `agentSessions.stats` | Sum recorded agent usage with the latest rate limits |
+| `agentSessions.stats` | Sum recorded agent usage with the latest rate limits; `groupBy: "hour"` returns sparse `{kind: "hour", startMs}` keys aligned to the fixed UTC offset or optional `hourAnchorMs` |
 | `agentSessions.calls` | List a page of recorded agent calls, most recent first, with their cost, cache hit rate and speed |
 | `agentLibrary.configure` | Open the agent library in the platform's application data |
-| `agentLibrary.read` | Read the library and what each configurable agent's instructions, skills, MCP servers and hooks hold |
+| `agentLibrary.read` | Read the library and what each configurable agent's instructions, skills, MCP servers and hooks hold; optional `query`, `agent` with `presence`, and `sort` add the keys of the matching items as `matches` |
 | `agentLibrary.save` | Replace the library the user edited if it is still at the revision read |
 | `agentLibrary.apply` | Apply one library change the user chose to one agent's configuration |
 | `agentLibrary.importSkill` | Copy a skill from an agent or a directory the user chose into the library |
 | `agentLibrary.removeSkill` | Remove a library skill and its links from agents |
+| `agentProviders.read` | Read each agent's model, model providers, profiles and account label through its plugin, with secrets reported as variable names only |
+| `agentProviders.apply` | Apply one model, provider or profile change the plugin declares, through a checked staged copy of the agent's file |
 | `plugins.declarative.validate` | Validate and normalize a declarative plugin manifest |
 | `plugins.ui.applyResult` | Check a backend result for a plugin view and return the whole view to draw |
 | `plugins.web.open` | Register a plugin page for a web tool window |
@@ -609,6 +613,7 @@ or removing a command fails until the table changes in the same commit.
 | `build.decodeRunEntrypoints` | Validate and deduplicate the run entrypoints a Provider named |
 | `build.dependencyPlan` | Expand the command that prints a project's dependency tree, or the request a build provider answers |
 | `build.decodeModel` | Decode model output or a provider result into projects, targets, tasks, content roots, option values, and run entries |
+| `build.decodeInlineTestResults` | Decode an inline `litheTestResults` version 0 report from an independent test runner. Returns the same results envelope and workspace-relative locations as provider reports. |
 | `build.decodeTestResults` | Decode a test run's reports and output into per-case results and a summary |
 | `build.decodeDiagnostics` | Decode build output into workspace file diagnostics |
 | `build.decodeDependencies` | Decode dependency output or a provider result into one project's bounded tree |
@@ -4823,7 +4828,7 @@ invalid terms or a composed expression over 1024 bytes return -32060.
     "event":"app.failed", "op":"one", "msg":"failed", "fields":{},
     "foldKey":"c4d60ef213ff7102", "epochMs":1793664000000, "opOffsetMs":0}],
   "foldMinimumRun":3,
-  "channels":{"app":{"total":1,"warn":1,"error":0}},
+  "channels":{"app":{"total":1,"matched":1,"warn":1,"error":0}},
   "channelCounts":{"app":{"warn":1,"error":0}},
   "histogram":{"startEpochMs":1793664000000,"endEpochMs":1793664000001,
     "bucketMs":1,"buckets":[{"debug":0,"info":0,"warn":1,"error":0}]},
@@ -4852,7 +4857,11 @@ as a little-endian u64. This encoding is stable across versions/architectures.
 Hosts group adjacent equal keys and collapse only runs of at least 3.
 `epochMs` parses the record timestamp; submillisecond ordering still uses the full
 instant. `channels` counts all decoded records before filters, within supplied input
-and its byte budget. Existing `channelCounts` retains filtered-before-limit semantics.
+and its byte budget: `total`, `warn` and `error` see every decoded record. Its
+`matched` counts the records past `afterSequences` that pass every predicate
+**except `channelPrefixes`** (levels, op, fields, search, expression, time bounds),
+before output limiting, so a channel list can show what each channel, selected or not,
+would contribute. Existing `channelCounts` retains filtered-before-limit semantics.
 
 `histogramBuckets` must be 1..240 (else -32061). Histogram uses every predicate
 **except since/until**, before output limiting. `histogram` is null when absent or

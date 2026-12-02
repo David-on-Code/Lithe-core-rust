@@ -88,6 +88,8 @@ public final class Protocol {
     public static final String HOST_EDITOR_INSERT_TEXT = "lithe/host/editor/insertText";
     public static final String HOST_EDITOR_OPEN = "lithe/host/editor/open";
     public static final String HOST_EDITOR_REVEAL = "lithe/host/editor/reveal";
+    public static final String HOST_TESTS_START = "lithe/host/tests/start";
+    public static final String HOST_TESTS_RESULTS = "lithe/host/tests/results";
     public static final String HOST_WINDOW_SHOW_QUICK_PICK = "lithe/host/window/showQuickPick";
     public static final String HOST_WINDOW_SHOW_INPUT_BOX = "lithe/host/window/showInputBox";
     public static final String HOST_PREVIEW_OPEN_MARKDOWN = "lithe/host/preview/openMarkdown";
@@ -131,6 +133,7 @@ public final class Protocol {
     public static final String HOST_AGENTS_DID_START = "lithe/host/agents/didStart";
     public static final String HOST_AGENTS_DID_OUTPUT = "lithe/host/agents/didOutput";
     public static final String HOST_AGENTS_DID_PROMPT = "lithe/host/agents/didPrompt";
+    public static final String HOST_AGENTS_DID_ANSWER_QUESTION = "lithe/host/agents/didAnswerQuestion";
     public static final String HOST_AGENTS_DID_CANCEL = "lithe/host/agents/didCancel";
     public static final String HOST_AGENTS_DID_DECIDE_PERMISSION = "lithe/host/agents/didDecidePermission";
     public static final String HOST_AGENTS_DID_SET_CONFIG_OPTION = "lithe/host/agents/didSetConfigOption";

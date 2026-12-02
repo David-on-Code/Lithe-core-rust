@@ -309,7 +309,7 @@ class Backend {
   /**
    * Translates the native sessions of the plugin's agents (plan API-45). For
    * each `lithe/host/agents/didStart`, `start({ session, agentID, cwd,
-   * resume }, handle)` makes the session's handler, which then gets the
+   * resume, toolCommands }, handle)` makes the session's handler, which then gets the
    * session's `didOutput`, `didPrompt`, `didCancel`, `didDecidePermission`,
    * `didSetConfigOption` and `didExit` one at a time, in the order Core sent
    * them: each call waits for the promise of the one before. The handler has
@@ -640,6 +640,7 @@ class Backend {
           agentID: typeof params.agentID === 'string' ? params.agentID : '',
           cwd: typeof params.cwd === 'string' ? params.cwd : '',
           resume: typeof params.resume === 'string' ? params.resume : null,
+          toolCommands: params.toolCommands === true,
         }, handle))
         .then((handler) => {
           if (!isObject(handler)) throw new TypeError('An agent session start returned no handler.');
@@ -655,18 +656,31 @@ class Backend {
       if (this.#agentStarter) failed('agent_session_unknown');
       return;
     }
-    const prompt = method === AGENT_NOTIFICATIONS.didPrompt;
+    const prompt = method === AGENT_NOTIFICATIONS.didPrompt && params.mode !== 'steer';
+    const steering = method === AGENT_NOTIFICATIONS.didPrompt && params.mode === 'steer';
     const turn = Number.isSafeInteger(params.turn) ? params.turn : 0;
     entry.tail = entry.tail.then(async () => {
       const { handler } = entry;
       let ok = handler !== null;
+      let code = 'cancelled';
       if (ok) {
         try {
           await deliverAgentNotification(handler, method, params, turn);
         } catch (error) {
           ok = false;
-          failed(failureKind(error));
+          code = failureKind(error);
+          if (!steering) failed(code);
         }
+      }
+      if (method === AGENT_NOTIFICATIONS.didAnswerQuestion) {
+        await this.host.agents.report(session, [{kind: 'questionAnswered', turn, request: params.request, accepted: ok}]).catch(error => {
+          if (!['plugin.host.notFound', 'plugin.host.preconditionFailed', 'sdk.session.closed'].includes(error?.code)) failed('agent_interaction_report_failed');
+        });
+      }
+      if (!ok && steering) {
+        await this.host.agents.report(session, [{kind: 'inputResolved', turn, input: params.input, accepted: false, code}]).catch(error => {
+          if (!['plugin.host.notFound', 'plugin.host.preconditionFailed', 'sdk.session.closed'].includes(error?.code)) failed('agent_interaction_report_failed');
+        });
       }
       if (!ok && prompt) {
         // No handler runs the turn, so it ends here. The handler may have
@@ -1165,6 +1179,10 @@ async function deliverAgentNotification(handler, method, params, turn) {
       const attachments = Array.isArray(params.attachments)
         ? params.attachments.map((fields) => promptAttachment(fields, text))
         : [];
+      if (params.mode === 'steer') {
+        if (typeof handler.steer !== 'function') throw new Error('agent_steering_unsupported');
+        return handler.steer(turn, text(params.input), text(params.text), attachments);
+      }
       if (attachments.length === 0) return handler.prompt(turn, text(params.text));
       if (typeof handler.promptAttachments === 'function') {
         return handler.promptAttachments(turn, text(params.text), attachments);
@@ -1174,6 +1192,9 @@ async function deliverAgentNotification(handler, method, params, turn) {
       }
       return handler.prompt(turn, textWithLinks(text(params.text), attachments));
     }
+    case AGENT_NOTIFICATIONS.didAnswerQuestion:
+      if (typeof handler.answerQuestion !== 'function') throw new Error('agent_questions_unsupported');
+      return handler.answerQuestion(turn, text(params.request), params.answers ?? [], params.cancelled === true);
     case AGENT_NOTIFICATIONS.didCancel:
       return handler.cancel?.(turn);
     case AGENT_NOTIFICATIONS.didDecidePermission:

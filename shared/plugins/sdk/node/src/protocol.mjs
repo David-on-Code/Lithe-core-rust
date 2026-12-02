@@ -40,6 +40,8 @@ export const METHODS = Object.freeze({
  * method, and `getCapabilities` says which ones this session may call.
  */
 export const HOST_METHODS = Object.freeze({
+  testsStart: 'lithe/host/tests/start',
+  testsResults: 'lithe/host/tests/results',
   windowShowQuickPick: 'lithe/host/window/showQuickPick',
   windowShowInputBox: 'lithe/host/window/showInputBox',
   previewOpenMarkdown: 'lithe/host/preview/openMarkdown',
@@ -124,6 +126,7 @@ export const AGENT_NOTIFICATIONS = Object.freeze({
   didStart: 'lithe/host/agents/didStart',
   didOutput: 'lithe/host/agents/didOutput',
   didPrompt: 'lithe/host/agents/didPrompt',
+  didAnswerQuestion: 'lithe/host/agents/didAnswerQuestion',
   didCancel: 'lithe/host/agents/didCancel',
   didDecidePermission: 'lithe/host/agents/didDecidePermission',
   didSetConfigOption: 'lithe/host/agents/didSetConfigOption',

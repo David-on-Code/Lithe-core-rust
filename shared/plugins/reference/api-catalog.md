@@ -61,7 +61,7 @@ Lithe 的插件公共 API 按 [API 实施计划](https://github.com/1lck/Lithe-I
 | API-38 | 受管网络 | 部分完成 | `network/request`：可取消、有界 HTTP(S) | 下载文件、身份验证会话 | [工作流](../guides/plugin-workflows.md) |
 | API-40 | 工作区 authority | 部分完成 | [工作区上下文](../contract/v1/README.md#workspace-contexts-and-capability-discovery)带 `local` 或 `remote`，远程的另带远端主机的 `platform`（`os`、`arch`）；`workspace/getHostPaths` 单独给出根目录在远端主机上的路径；文件和编辑器方法对远程上下文明确返回 `plugin.host.authorityUnsupported`；远程专用的失败码 `remoteDisconnected`、`platformUnavailable` | 远程执行（进程、语言服务器、调试器在远端主机上运行）、贡献的运行位置 `placement` | [插件后端](domains/backend.md)、[远程工作区](../guides/plugin-backend-remote-workspaces.md) |
 | API-41 | 激活事件与启动预算 | 部分完成 | [`onWorkspaceOpen`](../contract/v1/README.md#permissions-and-activation)、`onCommand`、后台两路并发启动、`initialize` 超时、有界通知队列 | 按工作区内容匹配激活、全局冷启动预算 | [插件后端](domains/backend.md) |
-| API-45 | Agent | 部分完成 | [`agents`](../contract/v1/README.md#agents) 声明用户自己安装的 Agent CLI：[原生会话](../contract/v1/README.md#native-sessions)（Core 启动和回收 CLI，后端用 `agents/write`、`agents/report` 翻译 CLI 自己的协议）、终端形式、更新命令；用户逐个 Agent 同意后，Core 读取声明目录里的[会话记录](../contract/v1/README.md#session-records)，后端解析，Core 缓存、搜索和统计；`agents/usage` 汇总用量与额度，不含对话正文、标题、会话 ID 和目录；声明了 [`configuration`](../contract/v1/README.md#agent-configuration) 的 Agent 由宿主的资源库统一管理指令、技能、MCP 服务器和 Hooks，Core 只在用户操作时写进 CLI 自己的配置 | ACP 客户端（`acp` 只校验、列入审查）、MCP 会话搜索、远程工作区；Lithe 桌面端尚未声明 `agents` | [Agent](domains/agents.md) |
+| API-45 | Agent | 部分完成 | [`agents`](../contract/v1/README.md#agents) 声明用户自己安装的 Agent CLI：[原生会话](../contract/v1/README.md#native-sessions)（Core 启动和回收 CLI，后端用 `agents/write`、`agents/report` 翻译 CLI 自己的协议）、终端形式、更新命令；用户逐个 Agent 同意后，Core 读取声明目录里的[会话记录](../contract/v1/README.md#session-records)，后端解析，Core 缓存、搜索和统计；`agents/usage` 汇总用量与额度，不含对话正文、标题、会话 ID 和目录；声明了 [`configuration`](../contract/v1/README.md#agent-configuration) 的 Agent 由宿主的资源库统一管理指令、技能、MCP 服务器和 Hooks，Core 只在用户操作时写进 CLI 自己的配置；`agentLibrary.read` 可选按文字、某个 Agent 是否已有、名称或已启用 Agent 数筛选排序（`agents` 0 内的补充）；再声明 [`configuration.providers`](../contract/v1/README.md#models-and-providers) 的 Agent 由宿主显示当前模型、模型供应商、配置档和登录账号标签，并按插件声明的操作经暂存副本修改（`agents` 0 内的补充），密钥、请求头和查询参数只报名字，端点不得带用户信息、查询或片段，插件不读凭据文件和钥匙串 | ACP 客户端（`acp` 只校验、列入审查）、MCP 会话搜索、远程工作区；Lithe 桌面端尚未声明 `agents` | [Agent](domains/agents.md) |
 
 ### 计划中的 API
 
@@ -158,6 +158,8 @@ Lithe 的插件公共 API 按 [API 实施计划](https://github.com/1lck/Lithe-I
 | API-25 | `languageServer/request` | 向本插件自己的语言服务器发 JSON-RPC 请求，受会话策略检查，返回 `{value}` | `languageServer.request` | 0 |
 | API-25 | `languageServer/notify` | 向本插件自己的语言服务器发通知，返回 `{delivered}` | `languageServer.request` | 0 |
 | API-27 | `editor/registerActions` | 注册编辑器动作：把后端的普通函数绑定到文件范围（`selector`），返回 `subscriptionID` | `editor.actions`（同时需要 `documents.read`） | 0 |
+| API-29 | `tests/start` | 插件启动原生测试，完成及重跑时回调原会话 | `tests.start` | 0 |
+| API-29 | `tests/results` | 完成回调期间分页读取本次用例结果 | `tests.start` | 0 |
 | API-29 | `build/getOptions` | 读取本插件构建实例的生效选项 | `build.options.read` | 0 |
 | API-29 | `build/watchConfiguration` | 订阅构建选项与配置文件变更 | `build.configuration.watch` | 0 |
 | API-29 | `lithe/build/prepareRun`（提供者方法） | 准备宿主启动的运行计划，可选 `outputEncoding` 声明进程管道编码；参数、失败码和生命周期见[运行准备](../contract/v1/README.md#provider-run-preparation) | `process.build` | `litheBuild` 0、1 |
@@ -167,8 +169,8 @@ Lithe 的插件公共 API 按 [API 实施计划](https://github.com/1lck/Lithe-I
 | API-38 | `network/request` | 使用宿主代理策略发送有界 HTTP 请求 | `network.request` | 0 |
 | API-40 | `workspace/getHostPaths` | 远程上下文的根目录在远端主机上的绝对路径 `hostPath`，可用 `rootIDs` 指定根目录和顺序；只用在远端运行的进程参数、工作目录和语言服务器、调试器配置里；本地上下文返回 `plugin.host.authorityUnsupported` | `workspace.metadata`，单独的方法授权（只有服务授权得到 `permissionDenied`） | 0 |
 | API-45 | `agents/write` | 写本插件原生会话里 CLI 的标准输入：1–256 行，合计不超过 16 MiB，不含换行符，由 Core 补上；Core 直接回答 | `agents.native`，单独的方法授权 | 0 |
-| API-45 | `agents/report` | 报告本插件原生会话的事件（会话、消息、工具调用、计划、权限请求、用量、额度、回合结束、提示、用户可改的会话设置）：1–256 个，一起校验，一个被拒就全部不生效；Core 直接回答 | `agents.native`，单独的方法授权 | 0 |
-| API-45 | `agents/usage` | 按天、Agent 或模型汇总用户已开启记录的 Agent 的用量，带最近的额度窗口；只有数字和模型名，不含对话正文、标题、会话 ID 和目录；Core 直接回答 | `agents.usage.read`，单独的方法授权 | 0 |
+| API-45 | `agents/report` | 报告本插件原生会话的事件（会话、消息、工具调用、计划、权限请求、用量、额度、回合结束、提示、会话设置、交互能力、结构化提问与交付确认）：1–256 个，一起校验，一个被拒就全部不生效；停止中抑制有效当前轮次提问，允许同批结束；Core 直接回答 | `agents.native`，单独的方法授权 | 0 |
+| API-45 | `agents/usage` | 按小时、天、Agent 或模型汇总用户已开启记录的 Agent 的用量，带最近的额度窗口；只有数字和模型名，不含对话正文、标题、会话 ID 和目录；Core 直接回答 | `agents.usage.read`，单独的方法授权 | 0 |
 
 快捷键导入提供者另有 `lithe/host/keymapImport/listInputs`、`lithe/host/keymapImport/readChunk` 两个方法，属于 `litheKeymapImport` 协议，不在 API-01–45 内，见[快捷键导入](domains/keymap-import.md)。
 
@@ -184,8 +186,9 @@ Lithe 的插件公共 API 按 [API 实施计划](https://github.com/1lck/Lithe-I
 | API-25 | `languageServer/didReceiveNotification` | 转发服务器发出、`forwardNotifications` 列出的通知；超过 `limits.notificationBytes` 时只送一次 `truncated: true`，不带 `params` | `languageServer.request` |
 | API-45 | `agents/didStart` | Core 为本插件启动了一个原生会话，带 `session`、`agentID`、`cwd`，续接时带 `resume` | `agents.native` |
 | API-45 | `agents/didOutput` | CLI 标准输出的完整行，按顺序；每条最多 64 行或 4 MiB | `agents.native` |
-| API-45 | `agents/didPrompt` | 用户在会话里发了提示，开始新回合 `turn`，带提示正文和附件（按 ACP 的方式分成图片和文件链接，各带路径、名称和 URI） | `agents.native` |
-| API-45 | `agents/didCancel` | 用户取消了当前回合 | `agents.native` |
+| API-45 | `agents/didPrompt` | 提示正文和附件；省略 `mode` 开始新回合（包括队列派发），`mode: "steer"` 与 `input` 向当前 `turn` 补充，插件在 CLI 确认后报告 `inputResolved` | `agents.native` |
+| API-45 | `agents/didCancel` | 用户停止当前回合并暂停剩余队列；Core 等待工具报告真实结束，主动取消不记错误终态 | `agents.native` |
+| API-45 | `agents/didAnswerQuestion` | 用户回答或取消结构化提问，带 `turn`、`request`、`answers`、`cancelled`；SDK 在处理器成功交付后自动报告 `questionAnswered`，失败保留提问供重试 | `agents.native` |
 | API-45 | `agents/didDecidePermission` | 用户回答了权限请求，带所选的 `option`；后端照此回复 CLI，自己不做决定 | `agents.native` |
 | API-45 | `agents/didSetConfigOption` | 用户为后端报告的会话设置（模型、推理等级、模式等）选了一个值，带 `option` 和 `value`；后端在 CLI 能接受时应用，再报告一次设置 | `agents.native` |
 | API-45 | `agents/didExit` | CLI 进程退出，可能带 `exitCode`；会话因后端结束而结束时不发 | `agents.native` |
@@ -213,7 +216,7 @@ Lithe 的插件公共 API 按 [API 实施计划](https://github.com/1lck/Lithe-I
 | 内容提供者 | 提供的内容 ≤1 MiB，宿主等待 30 秒 |
 | `functions/invoke` | `timeoutMilliseconds` 默认 60000 ms，上限 600000 ms；`parentOperationID` 1–128 字节 |
 | `agents/write` | 1–256 行，合计 16 MiB；等待 CLI 读取的写入最多 64 个 |
-| `agents/report` | 1–256 个事件；标签和 ID 1 字节到 1 KiB，正文最多 1 MiB；待回答的权限请求最多 16 个 |
+| `agents/report` | 1–256 个事件；标签和 ID 1 字节到 1 KiB，正文最多 1 MiB；待回答权限请求最多 16 个；提问批次最多 8 个，每批 1–8 题，每题最多 16 选项；问题/回答正文 16 KiB，选项说明 4 KiB |
 | `agents/didOutput` | 每条最多 64 行或 4 MiB；超过 16 MiB 的单行被丢弃 |
 | `agents/usage` | 默认 30 天，最多 366 天 |
 | Agent 原生启动函数 | `timeoutMilliseconds` 1000–120000 ms，默认 15000 |
@@ -281,7 +284,7 @@ Status meanings:
 | API-38 | Managed network | Partial | `network/request`: bounded HTTP(S) with cancellation | File downloads and authentication sessions | [Workflows](../guides/plugin-workflows.md) |
 | API-40 | Workspace authority | Partial | [Workspace contexts](../contract/v1/README.md#workspace-contexts-and-capability-discovery) carry `local` or `remote`, and a remote one also the remote host's `platform` (`os`, `arch`); `workspace/getHostPaths` gives the roots' paths on the remote host on its own; file and editor methods refuse a remote context with `plugin.host.authorityUnsupported`; the remote failure codes `remoteDisconnected` and `platformUnavailable` | Remote execution (processes, language servers, and debuggers running on the remote host), the `placement` of contributions | [Plugin backend](domains/backend.md), [Remote workspaces](../guides/plugin-backend-remote-workspaces.md) |
 | API-41 | Activation events and startup budget | Partial | [`onWorkspaceOpen`](../contract/v1/README.md#permissions-and-activation), `onCommand`, two concurrent background starts, `initialize` timeout, bounded notification queues | Activation by workspace content, a global cold-start budget | [Plugin backend](domains/backend.md) |
-| API-45 | Agents | Partial | [`agents`](../contract/v1/README.md#agents) declares agent CLIs the user installed: [native sessions](../contract/v1/README.md#native-sessions) (Core starts and reaps the CLI; the backend translates the CLI's own protocol with `agents/write` and `agents/report`), terminal forms, and update commands. After the user consents for an agent, Core reads the [session records](../contract/v1/README.md#session-records) in the declared directories, the backend parses them, and Core caches, searches, and sums them; `agents/usage` sums usage and quotas without conversation text, titles, session IDs, or directories. For an agent that declares [`configuration`](../contract/v1/README.md#agent-configuration), the host's library manages instructions, skills, MCP servers, and hooks, and Core writes them into the CLI's own configuration only on a user action | An ACP client (`acp` is only validated and reviewed), MCP session search, remote workspaces; the Lithe desktop client does not declare `agents` yet | [Agents](domains/agents.md) |
+| API-45 | Agents | Partial | [`agents`](../contract/v1/README.md#agents) declares agent CLIs the user installed: [native sessions](../contract/v1/README.md#native-sessions) (Core starts and reaps the CLI; the backend translates the CLI's own protocol with `agents/write` and `agents/report`), terminal forms, and update commands. After the user consents for an agent, Core reads the [session records](../contract/v1/README.md#session-records) in the declared directories, the backend parses them, and Core caches, searches, and sums them; `agents/usage` sums usage and quotas without conversation text, titles, session IDs, or directories. For an agent that declares [`configuration`](../contract/v1/README.md#agent-configuration), the host's library manages instructions, skills, MCP servers, and hooks, and Core writes them into the CLI's own configuration only on a user action; `agentLibrary.read` optionally filters and sorts library items by text, by whether one agent has them, by name, or by how many agents have them on (an addition within `agents` 0); for an agent that also declares [`configuration.providers`](../contract/v1/README.md#models-and-providers), the host shows the current model, model providers, profiles, and signed-in account label, and changes the operations the plugin declares through a staged copy (an addition within `agents` 0); keys, headers, and query parameters are reported by name only, endpoints carry no user info, query, or fragment, and plugins never read credential files or the keychain | An ACP client (`acp` is only validated and reviewed), MCP session search, remote workspaces; the Lithe desktop client does not declare `agents` yet | [Agents](domains/agents.md) |
 
 ### Planned APIs
 
@@ -378,6 +381,8 @@ Requests a backend sends to the host, all prefixed `lithe/host/`; the tables omi
 | API-25 | `languageServer/request` | Sends a JSON-RPC request to the plugin's own language server, checked against the session policy, and returns `{value}` | `languageServer.request` | 0 |
 | API-25 | `languageServer/notify` | Sends a notification to the plugin's own language server and returns `{delivered}` | `languageServer.request` | 0 |
 | API-27 | `editor/registerActions` | Registers editor actions that bind an ordinary backend function to file ranges (`selector`) and returns a `subscriptionID` | `editor.actions` (also needs `documents.read`) | 0 |
+| API-29 | `tests/start` | Starts a native Tests run with session-owned completion and rerun routing | `tests.start` | 0 |
+| API-29 | `tests/results` | Reads a page of per-case statuses during completion | `tests.start` | 0 |
 | API-29 | `build/getOptions` | Reads effective options of the calling plugin’s build instance | `build.options.read` | 0 |
 | API-29 | `build/watchConfiguration` | Subscribes to changes to build options and configuration files | `build.configuration.watch` | 0 |
 | API-29 | `lithe/build/prepareRun` (provider method) | Prepares a host-owned launch plan; optional `outputEncoding` declares the process pipe encoding; see [run preparation](../contract/v1/README.md#provider-run-preparation) for params, failures and lifecycle | `process.build` | `litheBuild` 0, 1 |
@@ -387,8 +392,8 @@ Requests a backend sends to the host, all prefixed `lithe/host/`; the tables omi
 | API-38 | `network/request` | Send a bounded HTTP request with host proxy policy | `network.request` | 0 |
 | API-40 | `workspace/getHostPaths` | Gives the absolute paths `hostPath` of a remote context's root folders on the remote host, optionally for the roots `rootIDs` names, in that order; used only in the arguments, working directories, and language server or debugger configuration of what runs on that host; a local context gets `plugin.host.authorityUnsupported` | `workspace.metadata`, as a method grant of its own (the service grant alone gets `permissionDenied`) | 0 |
 | API-45 | `agents/write` | Writes the standard input of the CLI in one of this plugin's native sessions: 1–256 lines of at most 16 MiB together, without line breaks, which Core adds; answered by Core | `agents.native`, as a method grant of its own | 0 |
-| API-45 | `agents/report` | Reports the events of one of this plugin's native sessions (session, message, tool call, plan, permission request, usage, rate limits, turn end, notice, session settings the user may change): 1–256, checked together, so when one is refused none applies; answered by Core | `agents.native`, as a method grant of its own | 0 |
-| API-45 | `agents/usage` | Sums the usage of the agents whose records the user enabled, by day, agent, or model, with the latest quota windows; only numbers and model names, never conversation text, titles, session IDs, or directories; answered by Core | `agents.usage.read`, as a method grant of its own | 0 |
+| API-45 | `agents/report` | Reports native-session events (session, message, tool call, plan, permission request, usage, rate limits, turn end, notice, settings, interaction capabilities, structured questions and delivery confirmations): 1–256, checked together, so when one is refused none applies; valid stopping-turn questions are suppressed without blocking a same-batch turn end; answered by Core | `agents.native`, as a method grant of its own | 0 |
+| API-45 | `agents/usage` | Sums the usage of the agents whose records the user enabled, by hour, day, agent, or model, with the latest quota windows; only numbers and model names, never conversation text, titles, session IDs, or directories; answered by Core | `agents.usage.read`, as a method grant of its own | 0 |
 
 Shortcut import providers also have two methods, `lithe/host/keymapImport/listInputs` and `lithe/host/keymapImport/readChunk`. They belong to the `litheKeymapImport` protocol, outside API-01–45; see [Shortcut import](domains/keymap-import.md).
 
@@ -404,8 +409,9 @@ Notifications the host sends to a backend (the backend answers none), also prefi
 | API-25 | `languageServer/didReceiveNotification` | Forwards a notification the server sent and `forwardNotifications` lists; past `limits.notificationBytes` it is delivered once with `truncated: true` and without `params` | `languageServer.request` |
 | API-45 | `agents/didStart` | Core started a native session for this plugin, with `session`, `agentID`, `cwd`, and `resume` when it continues one | `agents.native` |
 | API-45 | `agents/didOutput` | Complete lines of the CLI's standard output, in order; at most 64 lines or 4 MiB per notification | `agents.native` |
-| API-45 | `agents/didPrompt` | The user sent a prompt in the session, starting the new turn `turn`, with the prompt text and its attachments (images and file links, the way ACP sends them, each with path, name and URI) | `agents.native` |
-| API-45 | `agents/didCancel` | The user cancelled the active turn | `agents.native` |
+| API-45 | `agents/didPrompt` | Prompt text and attachments; absent `mode` starts a new turn (including queued dispatch), while `mode: "steer"` and `input` supplement the current `turn`, confirmed by the plugin's `inputResolved` after the CLI responds | `agents.native` |
+| API-45 | `agents/didCancel` | The user stopped the active turn and paused the remaining queue; Core waits for the tool to report its actual end, without an error outcome for user cancellation | `agents.native` |
+| API-45 | `agents/didAnswerQuestion` | The user's answer or cancellation of a structured question, with `turn`, `request`, `answers`, `cancelled`; the SDK reports `questionAnswered` after handler delivery, retaining failed questions for retry | `agents.native` |
 | API-45 | `agents/didDecidePermission` | The user answered a permission request with `option`; the backend relays it to the CLI and decides nothing itself | `agents.native` |
 | API-45 | `agents/didSetConfigOption` | The user picked a value, `value`, for a session setting the backend reported, `option` (a model, reasoning level, mode, and so on); the backend applies it when the CLI can take it and reports the settings again | `agents.native` |
 | API-45 | `agents/didExit` | The CLI process exited, with `exitCode` when there is one; not sent when the session ended because the backend did | `agents.native` |
@@ -433,7 +439,7 @@ Notifications the host sends to a backend (the backend answers none), also prefi
 | Content providers | Provided content up to 1 MiB; the host waits 30 seconds |
 | `functions/invoke` | `timeoutMilliseconds` defaults to 60000 ms, capped at 600000 ms; `parentOperationID` is 1–128 bytes |
 | `agents/write` | 1–256 lines, 16 MiB together; at most 64 writes waiting for the CLI |
-| `agents/report` | 1–256 events; labels and IDs 1 byte to 1 KiB, texts at most 1 MiB; at most 16 pending permission requests |
+| `agents/report` | 1–256 events; labels and IDs 1 byte to 1 KiB, texts at most 1 MiB; 16 pending permission requests; 8 pending question batches, 1–8 questions per batch, 16 options each; question/answer bodies 16 KiB, option descriptions 4 KiB |
 | `agents/didOutput` | At most 64 lines or 4 MiB per notification; a single line over 16 MiB is dropped |
 | `agents/usage` | 30 days by default, at most 366 days |
 | Agent native launch function | `timeoutMilliseconds` 1000–120000 ms, default 15000 |

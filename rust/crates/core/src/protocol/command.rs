@@ -236,6 +236,10 @@ pub enum AgentsCommand {
     Cancel,
     /// Answers a pending permission request (`agents.respondPermission`).
     RespondPermission,
+    /// Removes a queued prompt or resumes its paused queue (`agents.updateQueue`).
+    UpdateQueue,
+    /// Answers a structured question of the active turn (`agents.respondQuestion`).
+    RespondQuestion,
     /// Picks a value of a session setting the backend reported (`agents.setConfigOption`).
     SetConfigOption,
     /// Ends a live session (`agents.close`).
@@ -272,6 +276,10 @@ pub enum AgentsCommand {
     LibraryImportSkill,
     /// Removes a library skill and its links (`agentLibrary.removeSkill`).
     LibraryRemoveSkill,
+    /// Reads each agent's model, providers and profiles (`agentProviders.read`).
+    ProvidersRead,
+    /// Applies one declared model or provider change (`agentProviders.apply`).
+    ProvidersApply,
 }
 
 impl AgentsCommand {
@@ -285,6 +293,8 @@ impl AgentsCommand {
             Self::Prompt => "agents.prompt",
             Self::Cancel => "agents.cancel",
             Self::RespondPermission => "agents.respondPermission",
+            Self::UpdateQueue => "agents.updateQueue",
+            Self::RespondQuestion => "agents.respondQuestion",
             Self::SetConfigOption => "agents.setConfigOption",
             Self::Close => "agents.close",
             Self::WaitEvents => "agents.waitEvents",
@@ -303,6 +313,8 @@ impl AgentsCommand {
             Self::LibraryApply => "agentLibrary.apply",
             Self::LibraryImportSkill => "agentLibrary.importSkill",
             Self::LibraryRemoveSkill => "agentLibrary.removeSkill",
+            Self::ProvidersRead => "agentProviders.read",
+            Self::ProvidersApply => "agentProviders.apply",
         }
     }
 }
@@ -612,6 +624,8 @@ pub enum BuildCommand {
     DecodeModel,
     /// Normalizes build test results (`build.decodeTestResults`).
     DecodeTestResults,
+    /// Normalizes one inline native Tests report without a build-system declaration.
+    DecodeInlineTestResults,
     /// Normalizes build diagnostics from process output (`build.decodeDiagnostics`).
     DecodeDiagnostics,
     /// Normalizes a project's dependency tree (`build.decodeDependencies`).
@@ -1290,6 +1304,8 @@ impl CoreCommand {
             "agents.prompt" => Some(Self::Agents(AgentsCommand::Prompt)),
             "agents.cancel" => Some(Self::Agents(AgentsCommand::Cancel)),
             "agents.respondPermission" => Some(Self::Agents(AgentsCommand::RespondPermission)),
+            "agents.updateQueue" => Some(Self::Agents(AgentsCommand::UpdateQueue)),
+            "agents.respondQuestion" => Some(Self::Agents(AgentsCommand::RespondQuestion)),
             "agents.setConfigOption" => Some(Self::Agents(AgentsCommand::SetConfigOption)),
             "agents.close" => Some(Self::Agents(AgentsCommand::Close)),
             "agents.waitEvents" => Some(Self::Agents(AgentsCommand::WaitEvents)),
@@ -1308,6 +1324,8 @@ impl CoreCommand {
             "agentLibrary.apply" => Some(Self::Agents(AgentsCommand::LibraryApply)),
             "agentLibrary.importSkill" => Some(Self::Agents(AgentsCommand::LibraryImportSkill)),
             "agentLibrary.removeSkill" => Some(Self::Agents(AgentsCommand::LibraryRemoveSkill)),
+            "agentProviders.read" => Some(Self::Agents(AgentsCommand::ProvidersRead)),
+            "agentProviders.apply" => Some(Self::Agents(AgentsCommand::ProvidersApply)),
             "plugins.declarative.validate" => {
                 Some(Self::Plugins(PluginsCommand::DeclarativeValidate))
             }
@@ -1492,6 +1510,9 @@ impl CoreCommand {
             "build.decodeRunEntrypoints" => Some(Self::Build(BuildCommand::DecodeRunEntrypoints)),
             "build.dependencyPlan" => Some(Self::Build(BuildCommand::DependencyPlan)),
             "build.decodeModel" => Some(Self::Build(BuildCommand::DecodeModel)),
+            "build.decodeInlineTestResults" => {
+                Some(Self::Build(BuildCommand::DecodeInlineTestResults))
+            }
             "build.decodeTestResults" => Some(Self::Build(BuildCommand::DecodeTestResults)),
             "build.decodeDiagnostics" => Some(Self::Build(BuildCommand::DecodeDiagnostics)),
             "build.decodeDependencies" => Some(Self::Build(BuildCommand::DecodeDependencies)),

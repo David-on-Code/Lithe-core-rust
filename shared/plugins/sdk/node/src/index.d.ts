@@ -466,6 +466,11 @@ export interface Host {
       onEvent: (event: { type: 'exit'; terminalID: string; exitCode: number | null; reason: 'exited' | 'closed'; generation: number }, metadata: SubscriptionEventInfo) => void,
       options?: HostRequestOptions): Promise<Subscription>;
   };
+  /** Permission `tests.start`. Results are available during the completion callback. */
+  readonly tests: {
+    start: Scoped<(({buildSystemID: string; root: string} & ({project?: string; target?: never} | {project: string; target: string})) | {runner: string; project?: string; data?: unknown; filters?: ('suite'|'case')[]}) & {suite?: string; case?: string; onFinish: string}, {runID: string}>;
+    results: Scoped<{runID: string; offset?: number}, {tests: {project?: string; suite: string; case: string; status: string}[]; nextOffset?: number}>;
+  };
   /** Permission `window.messages`. `selectedIndex` is zero-based, or null on dismissal. */
   readonly window: {
     showQuickPick: Scoped<{title?:string;placeholder?:string;items:QuickPickItem[];canPickMany?:boolean},{selectedIDs:string[]}|null>;
@@ -930,6 +935,12 @@ export interface AgentSessionStart {
   cwd: string;
   /** The CLI's own session ID to resume, or null. */
   resume: string | null;
+  /**
+   * Whether Core takes a `command` on `execute` tool calls. A backend sends
+   * `command` (and a `title` saying what the command is for) only when this
+   * is true; older hosts reject the field.
+   */
+  toolCommands: boolean;
 }
 
 /**
@@ -980,6 +991,8 @@ export function textWithLinks(text: string, attachments: AgentAttachment[]): str
  * one before; a rejected `prompt` or `promptAttachments` ends its turn as
  * failed.
  */
+export interface AgentQuestionAnswer { question: string; options: string[]; text: string; }
+
 export interface AgentSession {
   /** Lines the CLI wrote to standard output, without line breaks. */
   output(lines: string[]): unknown;
@@ -994,6 +1007,10 @@ export interface AgentSession {
    * turn.
    */
   promptAttachments?(turn: number, text: string, attachments: AgentAttachment[]): unknown;
+  /** Supplements the active turn; report inputResolved after the CLI acknowledges it. */
+  steer?(turn: number, input: string, text: string, attachments: AgentAttachment[]): unknown;
+  /** Answers or cancels a structured question. */
+  answerQuestion?(turn: number, request: string, answers: AgentQuestionAnswer[], cancelled: boolean): unknown;
   /** The user cancelled `turn`. */
   cancel?(turn: number): unknown;
   /** The user answered permission request `permission` with `option`. */
@@ -1020,7 +1037,9 @@ export interface AgentSessionHandle {
 export type AgentSessionEvent = JsonObject & { kind: string };
 
 export interface AgentUsageParams {
-  groupBy: 'day' | 'agent' | 'model';
+  groupBy: 'hour' | 'day' | 'agent' | 'model';
+  /** For hour grouping, aligns 60-minute buckets to this Unix millisecond instant. */
+  hourAnchorMs?: number;
   sinceMs?: number;
   untilMs?: number;
   utcOffsetSeconds?: number;
@@ -1117,6 +1136,7 @@ export const HOST_METHODS: Readonly<Record<
   | 'workspaceStat' | 'workspaceReadFile' | 'workspaceWatch' | 'workspaceFindFiles' | 'workspaceFindText'
   | 'workspaceCreate' | 'workspaceRename' | 'workspaceCopy' | 'workspaceTrash'
   | 'documentsList' | 'documentsGetSnapshot' | 'documentsSave' | 'documentsSaveAs' | 'documentsClose'
+  | 'testsStart' | 'testsResults'
   | 'editorRegisterActions' | 'editorGetActive'
   | 'editorGetSelections' | 'editorApplyEdits' | 'editorReplaceSelections' | 'editorInsertText'
   | 'editorOpen' | 'editorReveal' | 'previewOpenHTML' | 'browserOpenExternal'

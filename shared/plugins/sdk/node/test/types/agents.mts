@@ -18,6 +18,8 @@ void usageMethod;
 backend.onAgentSessions((start: AgentSessionStart, session: AgentSessionHandle): AgentSession => {
   const resume: string | null = start.resume;
   void resume;
+  const toolCommands: boolean = start.toolCommands;
+  void toolCommands;
   return {
     async output(lines: string[]) {
       for (const line of lines) {
@@ -50,7 +52,8 @@ backend.function('usage.today', async (_params, context) => {
   return { summaries: usage.summaries.length };
 });
 
-// @ts-expect-error groupBy is day, agent or model.
+void backend.host.agents.usage({ groupBy: 'hour', hourAnchorMs: 1 });
+// @ts-expect-error session is a host-only grouping.
 void backend.host.agents.usage({ groupBy: 'session' });
 // @ts-expect-error a handler answers prompts.
 backend.onAgentSessions(() => ({ output() {}, decidePermission() {} }));

@@ -584,8 +584,10 @@ backend.onAgentSessions((start, session) -> new AgentSession() {
 ```
 
 `map` stands for a helper that builds a `LinkedHashMap` from key-value pairs.
-`AgentSessionStart` carries `session()`, `agentId()`, `cwd()` and `resume()`
-(the CLI's own session ID when the user resumes one, or null). `cancel`,
+`AgentSessionStart` carries `session()`, `agentId()`, `cwd()`, `resume()`
+(the CLI's own session ID when the user resumes one, or null) and
+`toolCommands()` (whether Core takes `command` on `execute` tool calls; send
+it only when true). `cancel`,
 `setConfigOption` and `exited` have empty defaults. `host().agents()` offers the same `write` and
 `report` for any session ID, and `usage(params)` for usage totals.
 
@@ -603,18 +605,31 @@ the CLI reads it with its own tools. The default passes a prompt of file
 links to `prompt` as `AgentAttachment.textWithLinks(text, attachments)` and
 fails a turn with an image.
 
+Override default `steer(turn, input, text, List<AgentAttachment>)` and
+`answerQuestion(turn, request, List<AgentQuestionAnswer>, cancelled)` for
+running-turn input and question answers. Defaults throw unsupported errors.
+Report `interactionCapabilities` only for real CLI support. Steering preserves
+the active turn and reports `inputResolved` after the CLI responds; handler
+failure delegates the one terminal diagnostic to Core using a controlled
+failure code. Return from `answerQuestion` only after CLI delivery: the SDK
+automatically reports `questionAnswered` (false on failure). Do not duplicate
+it; retain opaque ID mappings until delivery succeeds. Bounds and retries are
+in the [contract](../../contract/v1/README.md#native-sessions).
+
 - Each session has its own worker. `didStart` makes the session's handler;
   the session's `didOutput`, `didPrompt`, `didCancel`, `didDecidePermission`,
-  `didSetConfigOption` and `didExit` then reach it one at a time, in the order
+  `didAnswerQuestion`, `didSetConfigOption` and `didExit` then reach it one at a time, in the order
   Core sent them, so
   a handler may wait for host requests. Other sessions keep running.
 - When making the handler fails, or a prompt fails, the SDK reports
   `turnEnded` with reason `failed` for the turn and logs the failure. Other
-  failures are only logged; a cancellation is not logged.
+  failures are logged except steering, diagnosed by Core through
+  `inputResolved`; question failure also releases its reservation through
+  `questionAnswered`. A cancellation is not logged.
 - A notification for a session that never started, or one that already
   exited, is logged as `agent_session_unknown`. A started session without a
   registration is logged as `agent_unhandled`.
-- The six `lithe/host/agents/did*` notifications reach only this API;
+- The `lithe/host/agents/did*` notifications reach only this API;
   registering one with `onHostNotification` fails with `sdk.method.reserved`.
 - `write` and `report` need `agents.native` and act only on the plugin's own
   sessions. `usage` needs `agents.usage.read` and answers
@@ -647,6 +662,25 @@ and gives each call 10 seconds.
   CLI installed itself, such as its plugins, to report it with
   `origin: "agent"`; it never opens credential files. `edit` writes only
   the file at `staging`.
+
+An agent may also declare
+[`configuration.providers`](../../contract/v1/README.md#models-and-providers)
+with a `read` function, an optional `edit` function and the `operations`
+`edit` makes. They are ordinary plugin functions too, registered the same
+way, with the same 10 seconds and the same `agents.configuration` permission:
+
+- `providers.read` receives `{agentID, files: [{id, path, exists}]}` and
+  answers `{format: "litheAgentProviders", version: 0, ...}`: the model,
+  provider and profile in use, the providers, profiles, account label, other
+  environment variable names and the file `targets` of each kind of change.
+- `providers.edit` receives `{agentID, file: {id, staging, exists}, change}`,
+  where `change.op` is one of the declared `operations`, changes only the
+  file at `staging` and answers
+  `{format: "litheAgentProvidersEdit", version: 0, changed}`.
+- Keys, headers and query parameters are reported by name only; a `baseUrl`
+  has no user, password, query or fragment. Neither function opens a CLI's
+  credential files (such as `auth.json` or `.credentials.json`) or the
+  system keychain. Core refuses any answer that breaks these rules.
 
 ## Testing
 

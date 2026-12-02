@@ -13,9 +13,9 @@ use lithe_lsp_engine::agent_host::{AgentBackend, AgentCallFailure, AgentHost, Ag
 use lithe_lsp_transport::process::{LspProcessLauncher, LspProcessSpec, LspProcessStreams};
 use lithe_lsp_transport::scripted::ScriptedServer;
 use lithe_plugin_rpc::{
-    codes, AGENTS_DID_CANCEL, AGENTS_DID_DECIDE_PERMISSION, AGENTS_DID_EXIT, AGENTS_DID_OUTPUT,
-    AGENTS_DID_PROMPT, AGENTS_DID_SET_CONFIG_OPTION, AGENTS_DID_START, AGENTS_REPORT, AGENTS_USAGE,
-    AGENTS_WRITE,
+    codes, AGENTS_DID_ANSWER_QUESTION, AGENTS_DID_CANCEL, AGENTS_DID_DECIDE_PERMISSION,
+    AGENTS_DID_EXIT, AGENTS_DID_OUTPUT, AGENTS_DID_PROMPT, AGENTS_DID_SET_CONFIG_OPTION,
+    AGENTS_DID_START, AGENTS_REPORT, AGENTS_USAGE, AGENTS_WRITE,
 };
 use lithe_protocol::{CoreError, ErrorCode};
 use lithe_request_context::{trace, Source};
@@ -459,7 +459,6 @@ impl BackendLink for FakeLink {
 /// A runtime with the synthetic plugin configured, a tool file, a working
 /// directory and a session cache, driven as a user request.
 struct Harness {
-    dir: TempDir,
     runtime: Arc<Runtime>,
     link: Arc<FakeLink>,
     host: Host,
@@ -468,6 +467,8 @@ struct Harness {
     /// The last event sequence [`Harness::next_event`] looked at.
     cursor: u64,
     trace: Option<trace::Context>,
+    // Drop the runtime and its SQLite handles before removing the test directory on Windows.
+    dir: TempDir,
 }
 
 impl Harness {
@@ -812,7 +813,12 @@ fn native_session_relays_the_cli_and_checks_reports_against_turns() {
     );
     assert_eq!(
         harness.link.await_notice(AGENTS_DID_START, |_| true),
-        json!({ "agentID": AGENT, "cwd": path_text(&harness.work), "session": session })
+        json!({
+            "agentID": AGENT,
+            "cwd": path_text(&harness.work),
+            "session": session,
+            "toolCommands": true
+        })
     );
     let started = harness.next_event(&session, "started");
     assert_eq!(started["pluginID"], PLUGIN);
@@ -904,6 +910,30 @@ fn native_session_relays_the_cli_and_checks_reports_against_turns() {
         harness.next_event(&session, "permissionRequested")["permission"],
         "p1"
     );
+
+    // An `execute` call carries its command line apart from its title.
+    harness
+        .report(
+            &session,
+            json!([{
+                "kind": "toolCall", "turn": 1, "toolCallID": "c1", "status": "completed",
+                "toolKind": "execute", "title": "List the files", "command": "ls -la"
+            }]),
+        )
+        .expect("a tool call with a command");
+    let call = harness.next_event(&session, "toolCall");
+    assert_eq!(call["title"], "List the files");
+    assert_eq!(call["command"], "ls -la");
+    let refusal = harness
+        .report(
+            &session,
+            json!([{
+                "kind": "toolCall", "turn": 1, "toolCallID": "c2", "status": "completed",
+                "toolKind": "execute", "command": ""
+            }]),
+        )
+        .expect_err("an empty command is refused");
+    assert_eq!(refusal.code, codes::HOST_INVALID_PARAMS);
     let sessions = harness.sessions();
     assert_eq!(sessions.len(), 1);
     assert_eq!(sessions[0]["pendingPermissions"], json!(["p1"]));
@@ -1722,6 +1752,164 @@ fn records_sync_list_search_read_and_sum_through_the_plugin() {
 }
 
 #[test]
+fn hourly_stats_match_the_shared_desktop_fixture() {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../fixtures/ai/agent-usage-hours-v1.json"
+    ))
+    .expect("hourly stats fixture");
+    let harness = Harness::new("hourly-stats", ALL_GRANTS);
+    let at = fixture["callStartMs"].as_i64().expect("fixture call start");
+    write_session_file(&harness, at);
+    harness.run(
+        "agentSessions.sync",
+        json!({ "pluginID": PLUGIN, "agentID": AGENT }),
+    );
+    for case in fixture["cases"].as_array().expect("hourly stats cases") {
+        let mut query = case["query"].clone();
+        let host = harness.run("agentSessions.stats", query.clone());
+        let plugin = harness
+            .answer(AGENTS_USAGE, query.clone())
+            .expect("hourly usage");
+        assert_eq!(host["summaries"], plugin["summaries"]);
+        assert_eq!(host["summaries"][0]["key"], case["key"]);
+        assert_eq!(host["summaries"][0]["tokens"]["input"], 100);
+        query["sinceMs"] = json!(at - 1);
+        query["untilMs"] = json!(at);
+        assert_eq!(
+            harness.run("agentSessions.stats", query)["summaries"],
+            json!([])
+        );
+    }
+    let bad = json!({"groupBy": "day", "hourAnchorMs": at});
+    assert_eq!(
+        harness.refused("agentSessions.stats", bad.clone()),
+        "agentSessions.invalidGroup"
+    );
+    assert_eq!(
+        harness
+            .answer(AGENTS_USAGE, bad)
+            .expect_err("anchor without hour")
+            .code,
+        codes::HOST_INVALID_PARAMS
+    );
+}
+
+#[test]
+fn stats_split_filter_and_detail_the_calls() {
+    let harness = Harness::new("stats-split", ALL_GRANTS);
+    write_session_file(&harness, crate::now_ms());
+    harness.run(
+        "agentSessions.sync",
+        json!({ "pluginID": PLUGIN, "agentID": AGENT }),
+    );
+
+    // A day split by model carries the split key and, on request, the group's
+    // median speed and first-token average.
+    let detailed = harness.run(
+        "agentSessions.stats",
+        json!({ "groupBy": "day", "splitBy": "model", "detail": true }),
+    );
+    let summary = &detailed["summaries"][0];
+    assert_eq!(summary["calls"], 1, "{detailed}");
+    assert_eq!(
+        summary["split"],
+        json!({ "kind": "model", "model": "sample-model" }),
+        "{detailed}"
+    );
+    assert_eq!(
+        summary["speed"],
+        json!({ "calls": 1, "medianTokensPerSecond": 150.0, "lowerBound": false }),
+        "{detailed}"
+    );
+    assert_eq!(
+        summary["firstToken"],
+        json!({ "calls": 1, "averageMs": 500.0 }),
+        "{detailed}"
+    );
+    let plain = harness.run("agentSessions.stats", json!({ "groupBy": "day" }));
+    assert!(plain["summaries"][0].get("split").is_none(), "{plain}");
+    assert!(plain["summaries"][0].get("speed").is_none(), "{plain}");
+    assert!(plain["summaries"][0].get("firstToken").is_none(), "{plain}");
+
+    for (group, key) in [
+        ("all", json!({ "kind": "all" })),
+        ("provider", json!({ "kind": "provider" })),
+        (
+            "modelProvider",
+            json!({ "kind": "modelProvider", "model": "sample-model" }),
+        ),
+    ] {
+        let stats = harness.run("agentSessions.stats", json!({ "groupBy": group }));
+        assert_eq!(stats["summaries"][0]["key"], key, "{stats}");
+    }
+
+    // Filters narrow what is summed and what the request table lists.
+    for (filter, kept) in [
+        (json!({ "models": ["sample-model"] }), 1),
+        (json!({ "models": ["other-model"] }), 0),
+        (json!({ "providers": [""] }), 1),
+        (json!({ "providers": ["p1"] }), 0),
+        (json!({ "failed": false }), 1),
+        (json!({ "failed": true }), 0),
+        (json!({ "search": "SAMPLE" }), 1),
+        (json!({ "search": "sample nothing" }), 0),
+        (json!({ "search": "/work/project" }), 1),
+    ] {
+        let mut stats_query = filter.clone();
+        stats_query["groupBy"] = json!("all");
+        let stats = harness.run("agentSessions.stats", stats_query);
+        let counted = stats["summaries"][0]["calls"].as_u64().unwrap_or(0);
+        assert_eq!(counted, kept, "stats {filter} {stats}");
+        let mut calls_query = filter.clone();
+        calls_query["limit"] = json!(10);
+        let calls = harness.run("agentSessions.calls", calls_query);
+        assert_eq!(calls["total"], kept, "calls {filter} {calls}");
+    }
+    let narrowed = harness.run(
+        "agentSessions.stats",
+        json!({ "groupBy": "model", "models": ["other-model"], "detail": true }),
+    );
+    assert_eq!(narrowed["summaries"], json!([]), "{narrowed}");
+    assert_eq!(narrowed["speeds"], json!([]), "{narrowed}");
+
+    for (query, code) in [
+        (
+            json!({ "groupBy": "day", "splitBy": "day" }),
+            "agentSessions.invalidSplit",
+        ),
+        (
+            json!({ "groupBy": "day", "search": "x".repeat(257) }),
+            "agentSessions.invalidFilter",
+        ),
+        (
+            json!({ "groupBy": "day", "models": vec!["m"; 65] }),
+            "agentSessions.invalidFilter",
+        ),
+    ] {
+        assert_eq!(harness.refused("agentSessions.stats", query.clone()), code);
+    }
+    assert_eq!(
+        harness.refused(
+            "agentSessions.calls",
+            json!({ "limit": 1, "providers": vec!["p"; 65] })
+        ),
+        "agentSessions.invalidFilter"
+    );
+
+    // Plugins keep the grouping and the answer they had.
+    for group in ["provider", "modelProvider", "all"] {
+        let refusal = harness
+            .answer(AGENTS_USAGE, json!({ "groupBy": group }))
+            .expect_err("plugins cannot group by this");
+        assert_eq!(refusal.code, codes::HOST_INVALID_PARAMS);
+    }
+    let usage = harness
+        .answer(AGENTS_USAGE, json!({ "groupBy": "model" }))
+        .expect("usage");
+    assert!(usage["summaries"][0].get("speed").is_none(), "{usage}");
+}
+
+#[test]
 fn rate_limits_survive_a_restart() {
     let dir;
     {
@@ -1823,6 +2011,268 @@ fn wait_events_says_when_events_were_dropped() {
 }
 
 #[test]
+fn event_replay_is_bounded_by_bytes_and_reports_an_oversized_gap() {
+    let queue = crate::events::EventQueue::default();
+    for _ in 0..20 {
+        queue.push(
+            "agent-0",
+            json!({"kind":"notice", "text":"x".repeat(1024 * 1024)}),
+        );
+    }
+    let batch = queue.wait(0, Duration::ZERO, 512);
+    let bytes = serde_json::to_vec(&batch["events"]).unwrap().len();
+    eprintln!("retained replay JSON: {bytes} bytes");
+    assert!(bytes <= 16 * 1024 * 1024, "replay retained {bytes} bytes");
+    assert_eq!(batch["missed"], true);
+    queue.push(
+        "agent-0",
+        json!({"kind":"notice", "text":"x".repeat(17 * 1024 * 1024)}),
+    );
+    let gap = queue.wait(20, Duration::ZERO, 512);
+    assert_eq!(gap["missed"], true);
+    assert_eq!(gap["next"], 21);
+}
+
+#[test]
+fn interaction_replay_keeps_one_current_snapshot_without_losing_queued_content() {
+    let harness = Harness::new("snapshot-memory", ALL_GRANTS);
+    let session = harness.start();
+    harness.run("agents.prompt", json!({"session":session,"text":"first"}));
+    for _ in 0..3 {
+        harness.run(
+            "agents.prompt",
+            json!({"session":session,"mode":"queue","text":"x".repeat(128 * 1024)}),
+        );
+    }
+    for _ in 0..64 {
+        harness
+            .report(
+                &session,
+                json!([{"kind":"interactionCapabilities","questions":true}]),
+            )
+            .unwrap();
+    }
+    let batch = harness.run("agents.waitEvents", json!({"limit":512}));
+    let snapshots: Vec<_> = batch["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["event"]["kind"] == "interactionState")
+        .collect();
+    let bytes = serde_json::to_vec(&snapshots).unwrap().len();
+    eprintln!(
+        "retained interaction JSON: {bytes} bytes in {} snapshots",
+        snapshots.len()
+    );
+    assert_eq!(
+        snapshots.len(),
+        1,
+        "only the latest interaction is replayable"
+    );
+    assert_eq!(
+        snapshots[0]["event"]["queue"],
+        harness.sessions()[0]["interaction"]["queue"]
+    );
+    assert_eq!(
+        batch["missed"], false,
+        "superseding a snapshot loses no current state"
+    );
+}
+
+#[test]
+fn stopping_suppresses_late_questions_but_validates_the_report_and_allows_resume() {
+    let harness = Harness::new("stop-question", ALL_GRANTS);
+    let session = harness.start();
+    harness.run("agents.prompt", json!({"session":session,"text":"first"}));
+    harness.run(
+        "agents.prompt",
+        json!({"session":session,"mode":"queue","text":"next"}),
+    );
+    harness
+        .report(
+            &session,
+            json!([{"kind":"interactionCapabilities","questions":true}]),
+        )
+        .unwrap();
+    harness.run("agents.cancel", json!({"session":session}));
+    let question = json!({"kind":"questionRequested","turn":1,"request":"late","questions":[
+        {"id":"scope","title":"Scope","text":"Which scope?","allowText":true}
+    ]});
+    let ended = json!({"kind":"turnEnded","turn":1,"reason":"cancelled"});
+    let mut foreign = question.clone();
+    foreign["turn"] = json!(2);
+    assert_eq!(
+        harness
+            .report(&session, json!([foreign, ended]))
+            .unwrap_err()
+            .code,
+        codes::HOST_PRECONDITION_FAILED
+    );
+    let mut malformed = question.clone();
+    malformed["questions"] = json!([]);
+    assert_eq!(
+        harness
+            .report(&session, json!([malformed, ended]))
+            .unwrap_err()
+            .code,
+        codes::HOST_INVALID_PARAMS
+    );
+    harness.report(&session, json!([question])).unwrap();
+    assert_eq!(harness.sessions()[0]["interaction"]["questions"], json!([]));
+    assert_eq!(
+        harness.refused(
+            "agents.respondQuestion",
+            json!({"session":session,"request":"late","cancelled":true})
+        ),
+        "agents.questionNotPending"
+    );
+    harness
+        .report(
+            &session,
+            json!([question, {"kind":"questionClosed","turn":1,"request":"late"}, ended]),
+        )
+        .unwrap();
+    let state = &harness.sessions()[0]["interaction"];
+    assert_eq!(state["activeTurn"], 0);
+    assert_eq!(state["stopping"], false);
+    assert_eq!(state["paused"], true);
+    assert_eq!(state["questions"], json!([]));
+    assert_eq!(state["answering"], json!([]));
+    let batch = harness.run("agents.waitEvents", json!({}));
+    assert!(!batch["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|entry| entry["event"]["kind"] == "questionRequested"));
+    harness.run(
+        "agents.updateQueue",
+        json!({"session":session,"resume":true}),
+    );
+    harness
+        .link
+        .await_notice(AGENTS_DID_PROMPT, |p| p["turn"] == 2 && p["text"] == "next");
+}
+
+#[test]
+fn rejected_input_recovery_survives_eviction_lost_reads_exit_and_explicit_acknowledgement() {
+    let harness = Harness::new("recovery-replay", ALL_GRANTS);
+    let session = harness.start();
+    harness.run("agents.prompt", json!({"session":session,"text":"first"}));
+    harness
+        .report(
+            &session,
+            json!([{"kind":"interactionCapabilities","steering":true}]),
+        )
+        .unwrap();
+    let sent = harness.run("agents.prompt", json!({"session":session,"mode":"steer","expectedTurn":1,"text":"keep this original input"}));
+    harness
+        .link
+        .await_notice(AGENTS_DID_PROMPT, |p| p["input"] == sent["input"]);
+    harness.report(&session, json!([{"kind":"inputResolved","turn":1,"input":sent["input"],"accepted":false,"code":"cancelled"}])).unwrap();
+    let first = harness.run("agents.waitEvents", json!({}));
+    let recovery = first["recoveries"][0].clone();
+    let sequence = recovery["sequence"].as_u64().unwrap();
+    assert_eq!(
+        recovery["event"]["content"]["text"],
+        "keep this original input"
+    );
+    // Another window's future probe neither consumes nor receives the draft.
+    let probe = harness.run("agents.waitEvents", json!({"after":1_u64 << 53}));
+    assert_eq!(probe["recoveries"], json!([]));
+    harness.run("agents.close", json!({"session":session}));
+    harness.link.server(0).exit(Some(0));
+    assert!(harness.settle(), "closed synthetic CLI must end");
+    for _ in 0..8200 {
+        harness
+            .runtime
+            .live
+            .queue
+            .push("other-window", json!({"kind":"notice"}));
+    }
+    let batch = harness.run("agents.waitEvents", json!({"after":first["next"]}));
+    assert_eq!(batch["missed"], true);
+    assert!(!batch["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|event| event["sequence"] == sequence));
+    assert_eq!(batch["recoveries"], json!([recovery]));
+    // Losing an entire response cannot consume its one-shot recovery.
+    assert_eq!(
+        harness.run("agents.waitEvents", json!({"after":batch["next"]}))["recoveries"],
+        batch["recoveries"]
+    );
+    let acknowledged = harness.run(
+        "agents.waitEvents",
+        json!({"after":batch["next"],"acknowledge":[sequence]}),
+    );
+    assert_eq!(acknowledged["recoveries"], json!([]));
+}
+
+#[test]
+fn recovery_capacity_refuses_new_steering_before_delivery_until_a_draft_is_acknowledged() {
+    let harness = Harness::new("recovery-limit", ALL_GRANTS);
+    let session = harness.start();
+    harness.run("agents.prompt", json!({"session":session,"text":"first"}));
+    harness
+        .report(
+            &session,
+            json!([{"kind":"interactionCapabilities","steering":true}]),
+        )
+        .unwrap();
+    let queue = &harness.runtime.live.queue;
+    for index in 0..64 {
+        let input = crate::interaction::Input {
+            id: format!("reserved-{index}"),
+            text: "retained".into(),
+            attachments: vec![],
+            turn: 1,
+        };
+        assert!(queue.reserve_input("closed-session", &input));
+        queue.push("closed-session", json!({"kind":"inputResolved","turn":1,"input":input.id,"accepted":false,"content":input}));
+    }
+    let request =
+        json!({"session":session,"mode":"steer","expectedTurn":1,"text":"must remain in draft"});
+    assert_eq!(
+        harness.refused("agents.prompt", request.clone()),
+        "agents.interactionBusy"
+    );
+    assert!(!harness
+        .link
+        .notices_of(AGENTS_DID_PROMPT)
+        .iter()
+        .any(|p| p["mode"] == "steer"));
+    let batch = queue.wait(0, Duration::ZERO, 512);
+    let sequence = batch["recoveries"][0]["sequence"].as_u64().unwrap();
+    queue.acknowledge(&[sequence]);
+    let sent = harness.run("agents.prompt", request);
+    harness
+        .link
+        .await_notice(AGENTS_DID_PROMPT, |p| p["input"] == sent["input"]);
+    harness
+        .report(
+            &session,
+            json!([{"kind":"inputResolved","turn":1,"input":sent["input"],"accepted":true}]),
+        )
+        .unwrap();
+    // Successful input consumes no recovery capacity, even without host ack.
+    assert!(queue.reserve_input(
+        "closed-session",
+        &crate::interaction::Input {
+            id: "next".into(),
+            text: "retained".into(),
+            attachments: vec![],
+            turn: 1
+        }
+    ));
+    let invalid = harness
+        .runtime
+        .execute("agents.waitEvents", json!({"acknowledge":vec![0;513]}))
+        .unwrap_err();
+    assert!(matches!(invalid.code, ErrorCode::InvalidRequest));
+}
+
+#[test]
 fn chunk_lines_keep_byte_offsets_and_text_lines_drop_line_breaks() {
     assert_eq!(
         crate::records::chunk_lines_for_test(10, b"a\r\nbb\nccc"),
@@ -1837,6 +2287,351 @@ fn chunk_lines_keep_byte_offsets_and_text_lines_drop_line_breaks() {
 }
 
 mod library;
+mod providers;
+
+#[test]
+fn turn_interaction_follows_the_shared_application_fixture() {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../fixtures/agents/turn-interaction-v1.json"
+    ))
+    .unwrap();
+    let harness = Harness::new("interaction-fixture", ALL_GRANTS);
+    let session = harness.start();
+    let mut cursor = 0;
+    for phase in fixture["phases"].as_array().unwrap() {
+        for action in phase["actions"].as_array().unwrap() {
+            if let Some(command) = action["command"].as_str() {
+                let mut payload = action["payload"].clone();
+                payload["session"] = json!(session);
+                let result = harness.run(command, payload);
+                if command == "agents.prompt" && action["payload"]["mode"] == "steer" {
+                    harness
+                        .link
+                        .await_notice(AGENTS_DID_PROMPT, |p| p["input"] == result["input"]);
+                }
+            } else {
+                harness.report(&session, action["report"].clone()).unwrap();
+            }
+        }
+        let active = &phase["interaction"]["activeTurn"];
+        if active.as_u64().unwrap() > 1 {
+            harness
+                .link
+                .await_notice(AGENTS_DID_PROMPT, |p| &p["turn"] == active);
+        }
+        assert_eq!(harness.sessions()[0]["interaction"], phase["interaction"]);
+        let batch = harness.run("agents.waitEvents", json!({"after":cursor}));
+        cursor = batch["next"].as_u64().unwrap();
+        let events: Vec<_> = batch["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| &entry["event"])
+            .filter(|event| {
+                matches!(
+                    event["kind"].as_str(),
+                    Some(
+                        "turnStarted"
+                            | "turnEnded"
+                            | "promptDispatched"
+                            | "promptRetracted"
+                            | "inputResolved"
+                            | "questionRequested"
+                            | "questionAnswered"
+                    )
+                )
+            })
+            .cloned()
+            .collect();
+        assert_eq!(json!(events), phase["events"]);
+    }
+    assert_eq!(harness.link.notices_of(AGENTS_DID_PROMPT).len(), 3);
+}
+
+#[test]
+fn queued_inputs_follow_fifo_and_stop_pauses_even_a_completed_turn() {
+    let harness = Harness::new("queue-stop", ALL_GRANTS);
+    let session = harness.start();
+    harness.run("agents.prompt", json!({"session":session,"text":"first"}));
+    let second = harness.run(
+        "agents.prompt",
+        json!({"session":session,"text":"second","mode":"queue"}),
+    );
+    let third = harness.run(
+        "agents.prompt",
+        json!({"session":session,"text":"third","mode":"queue"}),
+    );
+    assert_eq!(harness.link.notices_of(AGENTS_DID_PROMPT).len(), 1);
+    harness
+        .report(
+            &session,
+            json!([{"kind":"turnEnded","turn":1,"reason":"completed"}]),
+        )
+        .unwrap();
+    harness.link.await_notice(AGENTS_DID_PROMPT, |p| {
+        p["turn"] == 2 && p["text"] == "second"
+    });
+    harness.run("agents.cancel", json!({"session":session}));
+    assert_eq!(harness.sessions()[0]["interaction"]["stopping"], true);
+    // A result racing the stop cannot silently restart the queue.
+    harness
+        .report(
+            &session,
+            json!([{"kind":"turnEnded","turn":2,"reason":"completed"}]),
+        )
+        .unwrap();
+    let state = &harness.sessions()[0]["interaction"];
+    assert_eq!(state["paused"], true);
+    assert_eq!(state["queue"][0]["id"], third["input"]);
+    assert_eq!(harness.link.notices_of(AGENTS_DID_PROMPT).len(), 2);
+    harness.run(
+        "agents.updateQueue",
+        json!({"session":session,"remove":third["input"]}),
+    );
+    assert_eq!(harness.sessions()[0]["interaction"]["queue"], json!([]));
+    harness.run(
+        "agents.prompt",
+        json!({"session":session,"mode":"queue","text":"fourth"}),
+    );
+    harness.run(
+        "agents.updateQueue",
+        json!({"session":session,"resume":true}),
+    );
+    harness.link.await_notice(AGENTS_DID_PROMPT, |p| {
+        p["turn"] == 3 && p["text"] == "fourth"
+    });
+    assert_ne!(second["input"], third["input"]);
+}
+
+#[test]
+fn steering_requires_capability_and_expected_turn_and_retains_rejected_content() {
+    let mut harness = Harness::new("steering", ALL_GRANTS);
+    let session = harness.start();
+    harness.run("agents.prompt", json!({"session":session,"text":"first"}));
+    let input =
+        json!({"session":session,"mode":"steer","expectedTurn":1,"text":"also keep comments"});
+    assert_eq!(
+        harness.refused("agents.prompt", input.clone()),
+        "agents.steeringUnavailable"
+    );
+    harness
+        .report(
+            &session,
+            json!([{"kind":"interactionCapabilities","steering":true}]),
+        )
+        .unwrap();
+    let mut stale = input.clone();
+    stale["expectedTurn"] = json!(2);
+    assert_eq!(
+        harness.refused("agents.prompt", stale),
+        "agents.turnChanged"
+    );
+    let sent = harness.run("agents.prompt", input.clone());
+    let notice = harness
+        .link
+        .await_notice(AGENTS_DID_PROMPT, |p| p["mode"] == "steer");
+    assert_eq!(notice["turn"], 1);
+    assert_eq!(notice["input"], sent["input"]);
+    assert_eq!(
+        harness.refused("agents.prompt", input),
+        "agents.steeringUnavailable"
+    );
+    let invalid = harness
+        .report(
+            &session,
+            json!([{
+                "kind":"inputResolved", "turn":1, "input":sent["input"],
+                "accepted":false, "code":"private details"
+            }]),
+        )
+        .expect_err("failure categories are closed");
+    assert_eq!(invalid.code, codes::HOST_INVALID_PARAMS);
+    assert_eq!(
+        harness.sessions()[0]["interaction"]["steering"]["id"],
+        sent["input"]
+    );
+    let (result, logs) =
+        capture::run(false, || {
+            harness.report(&session, json!([{
+        "kind":"inputResolved", "turn":1, "input":sent["input"],
+        "accepted":false, "code":"internal_error", "message":"private failure explanation"
+    }]))
+        });
+    result.unwrap();
+    let failures: Vec<_> = logs
+        .iter()
+        .filter(|log| log.event == "agent.interaction.failed")
+        .collect();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].fields["code"], "internal_error");
+    let fields = serde_json::to_string(&failures[0].fields).unwrap();
+    assert!(
+        !fields.contains("private failure explanation") && !fields.contains("also keep comments")
+    );
+    let event = harness.next_event(&session, "inputResolved");
+    assert_eq!(event["content"]["text"], "also keep comments");
+    assert_eq!(harness.sessions()[0]["activeTurn"], 1);
+    assert_eq!(harness.sessions()[0]["interaction"]["canSteer"], true);
+
+    let cancelled = harness.run(
+        "agents.prompt",
+        json!({
+            "session":session, "mode":"steer", "expectedTurn":1, "text":"cancel this input"
+        }),
+    );
+    let (result, logs) = capture::run(false, || {
+        harness.report(&session, json!([{
+        "kind":"inputResolved", "turn":1, "input":cancelled["input"], "accepted":false, "code":"cancelled"
+    }]))
+    });
+    result.unwrap();
+    assert!(!logs
+        .iter()
+        .any(|log| log.event == "agent.interaction.failed"));
+}
+
+#[test]
+fn questions_validate_every_answer_and_retry_failed_delivery_without_losing_the_request() {
+    let harness = Harness::new("questions", ALL_GRANTS);
+    let session = harness.start();
+    harness.run("agents.prompt", json!({"session":session,"text":"first"}));
+    harness.report(&session, json!([
+        {"kind":"interactionCapabilities","questions":true},
+        {"kind":"questionRequested","turn":1,"request":"q1","questions":[
+            {"id":"one","title":"Choice","text":"Choose one","options":[{"id":"a","label":"A"},{"id":"b","label":"B"}]},
+            {"id":"two","title":"Details","text":"Why?","allowText":true}
+        ]}
+    ])).unwrap();
+    let mut answer = json!({"session":session,"request":"q1","answers":[{"question":"one","options":["a","b"]},{"question":"two","text":"reason"}]});
+    assert_eq!(
+        harness.refused("agents.respondQuestion", answer.clone()),
+        "agents.invalidQuestionAnswer"
+    );
+    answer["answers"][0]["options"] = json!(["a"]);
+    harness.run("agents.respondQuestion", answer.clone());
+    assert_eq!(
+        harness.sessions()[0]["interaction"]["answering"],
+        json!(["q1"])
+    );
+    assert_eq!(
+        harness.refused("agents.respondQuestion", answer.clone()),
+        "agents.questionNotPending"
+    );
+    harness
+        .link
+        .await_notice(AGENTS_DID_ANSWER_QUESTION, |p| p["request"] == "q1");
+    // The SDK reports failure and the same card becomes answerable again.
+    harness
+        .report(
+            &session,
+            json!([{"kind":"questionAnswered","turn":1,"request":"q1","accepted":false}]),
+        )
+        .unwrap();
+    assert_eq!(
+        harness.sessions()[0]["interaction"]["questions"][0]["request"],
+        "q1"
+    );
+    harness.run("agents.respondQuestion", answer);
+    harness
+        .report(
+            &session,
+            json!([{"kind":"questionAnswered","turn":1,"request":"q1","accepted":true}]),
+        )
+        .unwrap();
+    assert_eq!(harness.sessions()[0]["interaction"]["questions"], json!([]));
+    let previous = trace::replace(trace::Context {
+        op: None,
+        source: Source::Background,
+    });
+    for (command, payload) in [
+        ("agents.cancel", json!({"session":session})),
+        (
+            "agents.updateQueue",
+            json!({"session":session,"resume":true}),
+        ),
+        (
+            "agents.respondQuestion",
+            json!({"session":session,"request":"q1","cancelled":true}),
+        ),
+    ] {
+        assert_eq!(
+            harness.refused(command, payload),
+            "agents.userActionRequired"
+        );
+    }
+    trace::replace(previous);
+}
+
+#[test]
+fn user_cancellation_restores_unconfirmed_input_without_a_failure() {
+    for action in ["stop", "close"] {
+        let mut harness = Harness::new("steer-cancelled", ALL_GRANTS);
+        let session = harness.start();
+        harness.run("agents.prompt", json!({"session":session,"text":"first"}));
+        harness
+            .report(
+                &session,
+                json!([{"kind":"interactionCapabilities","steering":true}]),
+            )
+            .unwrap();
+        let sent = harness.run(
+            "agents.prompt",
+            json!({"session":session,"mode":"steer","expectedTurn":1,"text":"keep this input"}),
+        );
+        harness
+            .link
+            .await_notice(AGENTS_DID_PROMPT, |p| p["input"] == sent["input"]);
+        let (_, logs) = capture::run(false, || {
+            if action == "stop" {
+                harness.run("agents.cancel", json!({"session":session}));
+                // A completed report racing Stop is still a user cancellation.
+                harness
+                    .report(
+                        &session,
+                        json!([{"kind":"turnEnded","turn":1,"reason":"completed"}]),
+                    )
+                    .unwrap();
+            } else {
+                harness.run("agents.close", json!({"session":session}));
+            }
+        });
+        assert!(
+            !logs
+                .iter()
+                .any(|log| log.event == "agent.interaction.failed"),
+            "{action} must not record a rejected input"
+        );
+        let restored = harness.next_event(&session, "inputResolved");
+        assert_eq!(restored["code"], "cancelled");
+        assert_eq!(restored["accepted"], false);
+        assert_eq!(restored["content"]["text"], "keep this input");
+    }
+}
+
+#[test]
+fn exiting_before_steering_acknowledgement_returns_the_original_input() {
+    let mut harness = Harness::new("steer-exit", ALL_GRANTS);
+    let session = harness.start();
+    harness.run("agents.prompt", json!({"session":session,"text":"first"}));
+    harness
+        .report(
+            &session,
+            json!([{"kind":"interactionCapabilities","steering":true}]),
+        )
+        .unwrap();
+    let sent = harness.run(
+        "agents.prompt",
+        json!({"session":session,"mode":"steer","expectedTurn":1,"text":"keep this input"}),
+    );
+    harness
+        .link
+        .await_notice(AGENTS_DID_PROMPT, |p| p["input"] == sent["input"]);
+    harness.link.server(0).exit(Some(1));
+    let restored = harness.next_event(&session, "inputResolved");
+    assert_eq!(restored["accepted"], false);
+    assert_eq!(restored["content"]["text"], "keep this input");
+    assert_eq!(harness.next_event(&session, "exited")["exitCode"], 1);
+}
 
 #[test]
 fn records_pages_walk_both_directions_without_cutting_or_dropping_lines() {
@@ -1966,6 +2761,7 @@ fn records_page_message_ids_are_opt_in_and_validated() {
         if function == "sessions.read" && params["mode"] == "messages" {
             assert_eq!(params["messageIDs"], true);
             assert_eq!(params["toolCalls"], true);
+            assert_eq!(params["toolCommands"], true);
             let mut answer = read(params);
             for message in answer["items"][0]["messages"].as_array_mut().unwrap() {
                 message["id"] = "source-message-1".into();
@@ -2004,11 +2800,15 @@ fn records_page_tool_call_details_follow_the_live_bounds() {
         "status": "inProgress", "toolKind": "read", "title": "Read main.go",
         "locations": [{ "path": "/work/main.go", "line": 3 }] });
     let result = json!({ "role": "tool", "text": "package main", "toolCallID": "call-1", "status": "completed" });
-    let answer = json!({ "items": [{ "messages": [call, result] }] });
+    let command = json!({ "role": "tool", "text": "", "toolCallID": "call-2", "status": "completed",
+        "toolKind": "execute", "title": "List the files", "command": "ls -la" });
+    let answer = json!({ "items": [{ "messages": [call, result, command] }] });
     harness.link.set_answer(move |_, _| Ok(answer.clone()));
     let page = harness.run("agentSessions.page", request.clone());
     assert_eq!(page["messages"][0]["locations"][0]["line"], 3);
     assert_eq!(page["messages"][1]["status"], "completed");
+    assert_eq!(page["messages"][2]["title"], "List the files");
+    assert_eq!(page["messages"][2]["command"], "ls -la");
     let refused = [
         json!({ "role": "assistant", "text": "x", "toolCallID": "call-1" }),
         json!({ "role": "tool", "text": "x", "status": "completed" }),
@@ -2016,6 +2816,8 @@ fn records_page_tool_call_details_follow_the_live_bounds() {
         json!({ "role": "tool", "text": "x", "toolCallID": "call-1", "toolKind": "shell" }),
         json!({ "role": "tool", "text": "x", "toolCallID": "", "title": "t" }),
         json!({ "role": "tool", "text": "x", "toolCallID": "c", "locations": [{ "path": "" }] }),
+        json!({ "role": "tool", "text": "x", "toolCallID": "c", "command": "" }),
+        json!({ "role": "assistant", "text": "x", "command": "ls" }),
     ];
     for message in refused {
         harness
@@ -2054,6 +2856,13 @@ fn legacy_reads_refuse_tool_details_they_did_not_ask_for() {
         harness.run("agentSessions.page", page)["messages"][0]["toolCallID"],
         "call-1"
     );
+    assert_eq!(
+        harness.refused("agentSessions.read", legacy.clone()),
+        "agentSessions.invalidRead"
+    );
+    let command =
+        json!({ "items": [{ "messages": [{ "role": "tool", "text": "x", "command": "ls" }] }] });
+    harness.link.set_answer(move |_, _| Ok(command.clone()));
     assert_eq!(
         harness.refused("agentSessions.read", legacy.clone()),
         "agentSessions.invalidRead"
