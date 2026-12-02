@@ -177,6 +177,71 @@ fn snapshot_batches_accept_only_batch_reasons_and_safe_revisions() {
 }
 
 #[test]
+fn snapshots_keep_who_caused_them() {
+    let fixture = fixture();
+    let workspace = Workspace::new();
+    fs::write(workspace.root.join("a.txt"), "one\n").unwrap();
+    let storage = workspace.storage("actors");
+    for (index, actor) in fixture["actors"].as_array().unwrap().iter().enumerate() {
+        let recorded = data(
+            "history.record",
+            json!({"workspaceRoot": workspace.root, "storageRoot": storage, "path": "a.txt",
+                   "reason": "saved", "content": format!("text {index}\n"), "actor": actor}),
+        );
+        assert_eq!(&recorded["actor"], actor, "{recorded}");
+    }
+    let unattributed = data(
+        "history.record",
+        json!({"workspaceRoot": workspace.root, "storageRoot": storage, "path": "a.txt",
+               "reason": "saved", "content": "plain\n"}),
+    );
+    assert!(unattributed.get("actor").is_none(), "{unattributed}");
+    let listed = data(
+        "history.entries",
+        json!({"workspaceRoot": workspace.root, "storageRoot": storage, "path": "a.txt"}),
+    );
+    let mut actors = listed["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|entry| entry.get("actor").cloned())
+        .collect::<Vec<_>>();
+    actors.reverse();
+    assert_eq!(json!(actors), fixture["actors"], "{listed}");
+
+    let user = json!({"kind": "user"});
+    let batch = data(
+        "history.snapshotBatch",
+        json!({"workspaceRoot": workspace.root, "storageRoot": workspace.storage("batch"),
+               "reason": "beforeDelete", "paths": ["a.txt"], "actor": user}),
+    );
+    let entries = batch["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1, "{batch}");
+    assert_eq!(entries[0]["actor"], user);
+
+    for actor in fixture["rejectedActors"].as_array().unwrap() {
+        let record = execute(
+            "history.record",
+            json!({"workspaceRoot": workspace.root, "storageRoot": storage, "path": "a.txt",
+                   "reason": "saved", "content": "rejected\n", "actor": actor}),
+        );
+        assert_eq!(
+            record["error"]["code"], "invalid_request",
+            "{actor}: {record}"
+        );
+        let batch = execute(
+            "history.snapshotBatch",
+            json!({"workspaceRoot": workspace.root, "storageRoot": storage,
+                   "reason": "beforeDelete", "paths": ["a.txt"], "actor": actor}),
+        );
+        assert_eq!(
+            batch["error"]["code"], "invalid_request",
+            "{actor}: {batch}"
+        );
+    }
+}
+
+#[test]
 fn directory_events_group_batches_and_mark_deleted_files() {
     let fixture = fixture();
     let workspace = Workspace::repository(&fixture["repository"]);

@@ -185,6 +185,23 @@ pub struct FileWriteResponse {
     pub identity: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+/// Who caused a local-history snapshot, as the host knows it. Hosts pass it with
+/// `history.record` and `history.snapshotBatch`; Core keeps it with the snapshot and returns it
+/// unchanged, so the history can say who saved or changed the file. Snapshots recorded before
+/// the field existed, or without it, have none.
+pub struct HistoryActor {
+    /// `user` (the user's own action, such as Save, a Git operation or a delete),
+    /// `autoSave` (the editor's auto-save), `plugin` (a plugin, named by `id`),
+    /// `externalProgram` (a program outside Lithe changed the file on disk) or `lithe`
+    /// (Lithe itself, such as the project baseline); see [`crate::is_valid_actor`].
+    pub kind: String,
+    /// The plugin's identifier when `kind` is `plugin`; absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 /// Metadata for one retained local-history snapshot.
@@ -208,6 +225,9 @@ pub struct HistoryEntryResponse {
     /// for one operation such as a Git update.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub operation_id: Option<String>,
+    /// Who caused the snapshot, when the host said so.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actor: Option<HistoryActor>,
 }
 
 #[derive(Debug, Clone, Serialize)]

@@ -3928,6 +3928,17 @@ afterwards. The answer is `{ operationId, entries, truncated }`; every entry it 
 carries the same `operationId`, which `history.entries` and `history.record` answers also
 include when set.
 
+`history.record` and `history.snapshotBatch` accept an optional `actor: { kind, id? }`, who
+caused the snapshot as the host knows it: `user` (the user's own action, such as Save, a Git
+operation or a delete), `autoSave` (the editor's auto-save), `plugin` (a plugin; `id` is its
+identifier, 1 to 256 characters without control characters), `externalProgram` (a program
+outside Lithe changed the file on disk) or `lithe` (Lithe itself, such as the project
+baseline). `id` is given exactly when `kind` is `plugin`; any other actor is
+`invalid_request`. Core keeps the actor with each snapshot, a batch's on every file of it, and
+`history.entries`, `history.record`, `history.snapshotBatch` and `history.directoryEvents`
+entries return it unchanged. Snapshots recorded without one, including those of earlier
+releases, have no `actor`.
+
 `history.directoryEvents` accepts `workspaceRoot`, `storageRoot`, an optional relative
 `directory` (absent means the whole workspace), `deletedOnly` and the visibility fields. It
 returns `{ events, deletedPaths, truncated }`: `events`, newest first, are

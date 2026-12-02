@@ -1,7 +1,7 @@
 //! Versioned local-history snapshots with bounded retention and storage validation.
 
 use crate::contracts::{
-    HistoryDirectoryEntry, HistoryDirectoryEvent, HistoryDirectoryEventsResponse,
+    HistoryActor, HistoryDirectoryEntry, HistoryDirectoryEvent, HistoryDirectoryEventsResponse,
     HistoryEntriesResponse, HistoryEntryResponse, HistorySnapshotBatchResponse,
 };
 use crate::files::VisibilityRules;
@@ -68,6 +68,9 @@ pub struct HistoryRecordRequest {
     /// Batch the snapshot belongs to; only [`snapshot_batch`] sets it, never the wire request.
     #[serde(skip)]
     pub operation_id: Option<String>,
+    /// Who caused the snapshot; must pass [`is_valid_actor`] when present.
+    #[serde(default)]
+    pub actor: Option<HistoryActor>,
 }
 
 /// Rules for files whose changes local history should not record.
@@ -289,6 +292,10 @@ pub struct HistorySnapshotBatchRequest {
     /// Adds the files a Git operation would change.
     #[serde(default)]
     pub vcs: Option<HistorySnapshotVcs>,
+    /// Who caused the operation; every snapshot of the batch keeps it. Must pass
+    /// [`is_valid_actor`] when present.
+    #[serde(default)]
+    pub actor: Option<HistoryActor>,
     /// Extra directory names hidden from the tree, on top of the default ones.
     #[serde(default)]
     pub hidden_directory_names: Vec<String>,
@@ -357,6 +364,8 @@ struct StoredEntry {
     label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     operation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    actor: Option<HistoryActor>,
 }
 
 /// Records a snapshot unless the path is hidden, unchanged, or too large.
@@ -369,6 +378,7 @@ pub fn record(request: HistoryRecordRequest) -> Result<Option<HistoryEntryRespon
             "Unsupported local history reason",
         ));
     }
+    check_actor(request.actor.as_ref())?;
     let rules = VisibilityRules::new(request.hidden_directory_names, request.hidden_file_patterns);
     if rules.is_hidden(&relative_path, false)
         || ignored_rule(&request.ignore_rules, &relative_path).is_some()
@@ -442,6 +452,7 @@ pub fn record(request: HistoryRecordRequest) -> Result<Option<HistoryEntryRespon
         byte_count: content.len(),
         label: None,
         operation_id: request.operation_id,
+        actor: request.actor,
     };
     let metadata = serde_json::to_vec(&stored).expect("history metadata should encode");
     let added = allocated_bytes(content.len() as u64) + allocated_bytes(metadata.len() as u64);
@@ -589,6 +600,7 @@ pub fn snapshot_batch(
             "Unsupported local history batch reason",
         ));
     }
+    check_actor(request.actor.as_ref())?;
     let workspace = existing_root(&request.workspace_root)?;
     let rules = VisibilityRules::new(
         request.hidden_directory_names.clone(),
@@ -637,6 +649,7 @@ pub fn snapshot_batch(
             ignore_rules: request.ignore_rules.clone(),
             storage_limit_bytes: request.storage_limit_bytes,
             operation_id: Some(operation_id.clone()),
+            actor: request.actor.clone(),
         }) {
             entries.push(entry);
         }
@@ -1133,6 +1146,7 @@ impl StoredEntry {
             byte_count: self.byte_count,
             label: self.label,
             operation_id: self.operation_id,
+            actor: self.actor,
         }
     }
 }
@@ -1177,6 +1191,7 @@ fn read_entries(directory: &Path, storage: &Path) -> Vec<StoredEntry> {
                 byte_count: legacy.byte_count,
                 label: None,
                 operation_id: None,
+                actor: None,
             })
         })
         .filter(|entry| storage.join(&entry.content_path).is_file())
@@ -1519,6 +1534,34 @@ pub fn is_batch_reason(value: &str) -> bool {
     )
 }
 
+/// Longest plugin identifier a [`HistoryActor`] keeps.
+const MAX_ACTOR_ID_LENGTH: usize = 256;
+
+/// Whether `actor` names a known kind, with a plugin identifier exactly when the kind is
+/// `plugin`. The identifier is a plain name: not empty, at most 256 characters, no control
+/// characters.
+pub fn is_valid_actor(actor: &HistoryActor) -> bool {
+    match (actor.kind.as_str(), actor.id.as_deref()) {
+        ("user" | "autoSave" | "externalProgram" | "lithe", None) => true,
+        ("plugin", Some(id)) => {
+            !id.is_empty()
+                && id.chars().count() <= MAX_ACTOR_ID_LENGTH
+                && !id.chars().any(char::is_control)
+        }
+        _ => false,
+    }
+}
+
+fn check_actor(actor: Option<&HistoryActor>) -> Result<(), CoreError> {
+    match actor {
+        Some(actor) if !is_valid_actor(actor) => Err(CoreError::new(
+            ErrorCode::InvalidRequest,
+            "Unsupported local history actor",
+        )),
+        _ => Ok(()),
+    }
+}
+
 fn parse_iso_timestamp(value: &str) -> i64 {
     if value.len() < 19 {
         return 0;
@@ -1573,6 +1616,7 @@ mod tests {
             ignore_rules: HistoryIgnoreRules::default(),
             storage_limit_bytes: None,
             operation_id: None,
+            actor: None,
         }
     }
 
@@ -1613,6 +1657,7 @@ mod tests {
             byte_count: size,
             label: None,
             operation_id: None,
+            actor: None,
         };
         fs::write(storage.join(&entry.content_path), "x".repeat(size)).unwrap();
         fs::write(
