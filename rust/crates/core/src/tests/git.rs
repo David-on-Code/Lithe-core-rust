@@ -261,6 +261,10 @@ fn git_comparison_pathspecs_limit_tracked_and_untracked_files() {
     fs::write(root.join("z-target.txt"), "before\n").unwrap();
     run(&["add", "a-first.txt", "z-target.txt"]);
     run(&["-c", "commit.gpgsign=false", "commit", "-qm", "initial"]);
+    fs::write(root.join("a-first.txt"), "committed\n").unwrap();
+    fs::write(root.join("z-target.txt"), "committed\n").unwrap();
+    run(&["add", "a-first.txt", "z-target.txt"]);
+    run(&["-c", "commit.gpgsign=false", "commit", "-qm", "committed"]);
     fs::write(root.join("a-first.txt"), "after\n").unwrap();
     fs::write(root.join("z-target.txt"), "after\n").unwrap();
     fs::write(root.join("a-untracked.txt"), "new\n").unwrap();
@@ -316,6 +320,31 @@ fn git_comparison_pathspecs_limit_tracked_and_untracked_files() {
     assert_eq!(
         compare_paths(root.join("subdirectory"), &["."]),
         vec!["a-first.txt", "a-untracked.txt", "z-target.txt"]
+    );
+
+    run(&["clone", "--bare", ".", "bare"]);
+    let bare_response: Value = serde_json::from_str(&execute_json(
+        &serde_json::json!({
+            "id": "comparison-pathspecs-bare",
+            "command": "git.comparison",
+            "payload": {
+                "root": root.join("bare"),
+                "reference": "HEAD~1..HEAD",
+                "pathspecs": ["z-target.txt"],
+            }
+        })
+        .to_string(),
+    ))
+    .unwrap();
+    assert_eq!(bare_response["ok"], true, "{bare_response}");
+    assert_eq!(
+        bare_response["data"]["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|file| file["path"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>(),
+        vec!["z-target.txt"]
     );
 }
 

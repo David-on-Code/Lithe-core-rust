@@ -2175,7 +2175,8 @@ files. Optional `pathspecs` limit both sides of the comparison as literal
 repository-relative paths; naming a directory covers the paths below it, `.`
 names the repository root, and empty or `.` path components are normalized as
 in Git. They remain repository-relative when `root` is a subdirectory of the
-repository. Omitting the list keeps the whole-repository response. `includeUntracked: true`
+repository, and they also limit two-reference tree comparisons in bare
+repositories. Omitting the list keeps the whole-repository response. `includeUntracked: true`
 adds untracked worktree files with status `A` and `isUntracked: true`,
 deduplicated by path and limited by the same pathspecs; omitted or false keeps
 the previous response. The flag is invalid for a two-reference range. If status
