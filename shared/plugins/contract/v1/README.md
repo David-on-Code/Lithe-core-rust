@@ -4382,7 +4382,12 @@ and keeps no name or icon of its own for any agent.
   "skills": {"roots": ["${userHome}/.sample/skills"]},
   "files": [{"id": "main", "roots": ["${userHome}/.sample/config.json"]}],
   "read": "configuration.read",
-  "edit": "configuration.edit"
+  "edit": "configuration.edit",
+  "providers": {
+    "read": "providers.read",
+    "edit": "providers.edit",
+    "operations": ["addProvider", "updateProvider", "removeProvider", "setModel", "setProvider"]
+  }
 }
 ```
 
@@ -4390,9 +4395,10 @@ and keeps no name or icon of its own for any agent.
 | --- | --- |
 | `instructions` | `{roots}`: the Markdown file the CLI reads as the user's own instructions. Core reads and writes it. |
 | `skills` | `{roots}`: the directory of the CLI's user skills, one directory with a `SKILL.md` per skill. Core reads it and links library skills into it. |
-| `files` | At most 8 `{id, roots}`: the files in the CLI's own format that hold its MCP servers and hooks. `id` is 1–64 bytes of lowercase ASCII letters, digits and `-`, not starting or ending with `-`, unique in the agent. Only the backend reads their format. |
-| `read` | Backend function that reports what `files` hold. Required with `files` and refused without them. |
+| `files` | At most 8 `{id, roots}`: the files in the CLI's own format that hold its MCP servers, hooks, model and model providers. `id` is 1–64 bytes of lowercase ASCII letters, digits and `-`, not starting or ending with `-`, unique in the agent. Only the backend reads their format. |
+| `read` | Backend function that reports the MCP servers and hooks `files` hold. Required with `files`, unless `providers` is declared, and refused without them. |
 | `edit` | Backend function that applies one change to a staged copy of one of `files`. Needs `read`. Without it the agent's MCP servers and hooks are shown, never changed. |
+| `providers` | `{read, edit?, operations?}`: backend functions that report and change the CLI's model, model providers and profiles kept in `files` (see [Models and providers](#models-and-providers)). Needs `files`. `edit` and `operations` come together; `operations` lists each change `edit` makes at most once, from `addProvider`, `updateProvider`, `removeProvider`, `setProviderEnabled`, `setModel`, `setProvider` and `setProfile`. |
 
 - A configuration declares at least one of `instructions`, `skills` and
   `files`. A function ID is dot-separated lowerCamelCase segments.
@@ -4407,6 +4413,12 @@ and keeps no name or icon of its own for any agent.
   refuses a manifest that declares it as invalid (`configuration` is an
   unknown field of the agent), and answers none of the `agentLibrary.*`
   commands.
+- `providers` and the filters of `agentLibrary.read` were added later within
+  `agents` 0. A Core that predates them refuses a manifest that declares
+  `providers` as invalid, refuses a `read` payload with filters as
+  `agents.invalidPayload`, and answers no `agentProviders.*` command. A
+  host that sees no `configuration.providers` in the catalog shows no
+  models or providers for the agent.
 
 #### The library
 
@@ -4452,7 +4464,7 @@ neither has text.
 | Command | Payload | Result |
 | --- | --- | --- |
 | `agentLibrary.configure` | `{directory, userHome, environment?}` | `{}` |
-| `agentLibrary.read` | `{}` | `{revision, library, skills, states, agents}` |
+| `agentLibrary.read` | `{query?, agent?, presence?, sort?}` | `{revision, library, skills, states, agents, matches?}` |
 | `agentLibrary.save` | `{revision, library}` | `{revision}` |
 | `agentLibrary.apply` | `{agent, change}` | `{changed}` |
 | `agentLibrary.importSkill` | `{agent, name}` or `{directory}` | `{name, files, skipped}` |
@@ -4509,6 +4521,25 @@ neither has text.
   - `readError` is the code of a failed `read` (`agentLibrary.backendUnavailable`,
     `agentLibrary.readFailed` or `agentLibrary.invalidSnapshot`); the rest
     of the entry still answers.
+
+The filters of `read` are optional. Without any, the answer is exactly as
+above and has no `matches`. With any, `library`, `skills`, `states` and
+`agents` are still whole, because `save` replaces the whole library, and
+`matches` is `{mcpServers, hooks, skills}`: the keys (server name, hook
+`id`, skill name) of the library items the filters keep, in the order
+`sort` gives, or in library order without `sort`.
+
+| Filter | Keeps |
+| --- | --- |
+| `query` | Items whose text contains it, ignoring case: a server's name; a hook's `id`, `event`, `matcher` and `command`; a skill's name and description. At most 256 characters without NUL. |
+| `agent` with `presence` | Items whose state for the agent key `agent` is `on` (`presence: "present"`) or anything else (`"missing"`: `off`, `conflict` or `unsupported`). An agent with no state for the item, such as one whose `read` failed, keeps nothing. The two come together. |
+| `sort` | `name` orders by name ignoring case; `agentCount` orders by how many agents have the item `on`, most first, then by name. |
+
+A query that is too long or holds NUL, or an `agent` without `presence` or
+the other way round, is `agentLibrary.invalidFilter`. An `agent` that is not
+a configurable agent is `agentLibrary.unknownAgent`, and one whose plugin is
+not granted `agentLibrary.notGranted`. Any other field or value is
+`agents.invalidPayload`.
 
 `apply` makes one `change`, and answers `changed: false` when the agent
 already had what it asks for:
@@ -4623,6 +4654,166 @@ seconds. Any other answer is `agentLibrary.invalidEdit`; a failed call is
 `agentLibrary.editFailed`. The backend never learns the file's own path from
 `edit`.
 
+#### Models and providers
+
+An agent whose plugin declares `configuration.providers` shows the model
+the CLI uses, the model providers it can reach, its profiles and who is
+signed in, and lets the user change the operations the plugin declares.
+Core knows no CLI, variable or file layout: every name comes from the
+plugin, and the host draws the views.
+
+| Command | Payload | Result |
+| --- | --- | --- |
+| `agentProviders.read` | `{agent?}` | `{agents}` |
+| `agentProviders.apply` | `{agent, change}` | `{changed}` |
+
+`read` answers one entry per agent that declares `providers`, in catalog
+order, or only the agent `agent` names (`agentLibrary.unknownAgent`,
+`agentLibrary.notGranted`, and `agentProviders.notDeclared` for an agent
+without `providers`):
+
+```json
+{
+  "agents": [{
+    "agent": "dev.example.agents/alpha",
+    "pluginID": "dev.example.agents",
+    "agentID": "alpha",
+    "displayName": "Alpha",
+    "mayConfigure": true,
+    "operations": ["addProvider", "updateProvider", "removeProvider", "setModel", "setProvider"],
+    "files": [{"id": "main", "path": "/home/user/.alpha/config.json", "exists": true}],
+    "cliVersion": "1.4.0",
+    "model": {"id": "model-a", "source": {"layer": "user", "file": "main", "path": "/home/user/.alpha/config.json"}},
+    "provider": {"id": "gateway", "name": "Gateway", "source": {"layer": "environment", "variable": "ALPHA_PROVIDER"}},
+    "providers": [
+      {"id": "builtin", "name": "Built-in", "builtIn": true},
+      {"id": "gateway", "name": "Gateway", "baseUrl": "https://gateway.example.com/v1", "protocol": "responses",
+       "keyVariable": "GATEWAY_KEY", "headerNames": ["X-Team"], "enabled": true, "builtIn": false,
+       "source": {"layer": "user", "file": "main", "path": "/home/user/.alpha/config.json"}}
+    ],
+    "profiles": [{"name": "fast", "model": "model-b", "provider": "gateway"}],
+    "profile": {"name": "fast", "source": {"layer": "user", "file": "main", "path": "/home/user/.alpha/config.json"}},
+    "account": {"label": "Team plan"},
+    "environmentNames": ["ALPHA_TIMEOUT"],
+    "targets": {"providers": "main", "model": "main", "provider": "main", "profile": "main"}
+  }]
+}
+```
+
+- An agent whose plugin is not granted `agents.configuration` gives only
+  the fields up to `operations`, and is not read.
+- The rest is what the plugin's `read` reported, after Core's checks: Core
+  adds the resolved `path` to each `source` that names a declared `file`,
+  and the current provider's `name` from `providers` when the plugin left
+  it out. `files` lists the declared files Core resolved.
+- A failed read gives `readError` (`agentLibrary.backendUnavailable`,
+  `agentProviders.readFailed` or `agentProviders.invalidSnapshot`) in place
+  of the snapshot; the other agents still answer.
+
+`apply` runs only for a request whose origin is the user
+(`agentLibrary.userActionRequired`) and makes one `change`:
+
+| `change` | Effect | Target |
+| --- | --- | --- |
+| `{op: "addProvider", provider}` | adds a provider of a new `id` (`agentProviders.providerExists`) | `providers` |
+| `{op: "updateProvider", provider}` | replaces the provider's `name`, `baseUrl`, `protocol`, `keyVariable` and, when given, `enabled` | `providers` |
+| `{op: "removeProvider", id}` | removes the provider | `providers` |
+| `{op: "setProviderEnabled", id, enabled}` | turns the provider on or off (`agentProviders.noEnabledState` when its `enabled` was not reported) | `providers` |
+| `{op: "setModel", model}` | sets the model the CLI uses | `model` |
+| `{op: "setProvider", id}` | sets the provider the CLI uses | `provider` |
+| `{op: "setProfile", name}` | sets the profile the CLI uses (`agentProviders.unknownProfile`) | `profile` |
+
+`provider` in a change is `{id, name, baseUrl?, protocol?, keyVariable?,
+enabled?}`; the provider's header and query parameter names stay as the
+plugin keeps them. Core checks, in this order:
+
+1. The agent declares `providers` (`agentProviders.notDeclared`); `op` is
+   one of the operations above (`agentProviders.invalidChange`) and one the
+   manifest lists (`agentProviders.unsupportedOperation`).
+2. The change has exactly the fields its `op` takes, each following the
+   rules of the snapshot below (`agentProviders.invalidChange`); a
+   `baseUrl` that is not an allowed endpoint is
+   `agentProviders.invalidEndpoint`.
+3. Core calls `read`. `updateProvider`, `removeProvider`,
+   `setProviderEnabled` and `setProvider` name a provider the agent has
+   (`agentProviders.unknownProvider`); the first three refuse a `builtIn`
+   one (`agentProviders.builtInProvider`). `setModel`, `setProvider` and
+   `setProfile` refuse a current value whose `source.layer` is
+   `environment` (`agentProviders.overridden`): the file would change and
+   the CLI would still use the variable.
+4. The snapshot's `targets` names the file for the change
+   (`agentProviders.noTarget`). The file changes through a staged copy
+   exactly like a server or hook: Core calls `edit` on the copy, reads the
+   copy back with `read`, and the change must show there
+   (`agentProviders.editNotApplied`); the file is replaced only if it still
+   holds the bytes Core copied (`agentLibrary.fileChanged`), with the same
+   `agentLibrary.brokenLink`, `agentLibrary.fileTooLarge`,
+   `agentLibrary.unreadable` and `agentLibrary.writeFailed` refusals.
+
+`apply` answers `changed: false` when the file already held the change.
+
+`providers.read` receives `{agentID, files: [{id, path, exists}]}`, like the
+configuration `read`, and answers within 10 seconds exactly:
+
+- `format: "litheAgentProviders"` and `version: 0`;
+- `cliVersion?`, the CLI's version as it names it;
+- `model?`: `{id, source?}`, the model in use;
+- `provider?`: `{id, name?, source?}`, the provider in use;
+- `providers`: at most 64 `{id, name, baseUrl?, protocol?, keyVariable?,
+  headerNames?, queryParameterNames?, enabled?, builtIn?, source?}`, IDs
+  unique. `keyVariable` is the environment variable the key is read from;
+  `headerNames` and `queryParameterNames` are at most 64 names each.
+  `enabled` is left out when the CLI has no on/off switch; `builtIn` marks a
+  provider built into the CLI, which is shown and never changed;
+- `profiles`: at most 64 `{name, model?, provider?, source?}`, names unique;
+- `profile?`: `{name, source?}`, the profile in use;
+- `account?`: `{label}`, who is signed in as the plugin labels it;
+- `environmentNames`: at most 64 names of other environment variables the
+  CLI reads;
+- `targets`: `{providers?, model?, provider?, profile?}`, the declared file
+  `id` each kind of change goes to.
+
+A `source` is `{layer, file?, path?, variable?, profile?}`: `layer` is
+`user`, `profile`, `default` or `environment`; `file` is a declared file's
+`id` and `path` an absolute path of at most 4096 bytes the plugin found
+itself, never both; `variable` names the variable of the `environment`
+layer and `profile` the profile of the `profile` layer, each required there
+and refused elsewhere.
+
+Every answer follows these rules, and any other answer, including one with
+an unknown field, is `agentProviders.invalidSnapshot`; a failed call is
+`agentProviders.readFailed`:
+
+- **No secret value passes.** A key, header or query parameter is reported
+  by name only, and no field can hold a value. When the CLI keeps a
+  provider's endpoint in an environment block of its settings, the plugin
+  reports it as that provider's `baseUrl`; every other variable of the
+  block is reported by name only, in `environmentNames`.
+- **Endpoints carry no credentials.** A `baseUrl` is `http://` or
+  `https://` with a host, and has no user or password, no query, no
+  fragment, no space or control character, and at most 2048 bytes.
+- **Names have limits.** A provider ID, header or query parameter name is
+  1–128 bytes of ASCII letters, digits, `-`, `_` and `.`; an environment
+  variable name is an ASCII letter or `_` followed by ASCII letters, digits
+  and `_`, at most 128 bytes; `protocol` and `cliVersion` are 1–64 bytes of
+  ASCII letters, digits, `-`, `_`, `.` and `+`; a display name, model,
+  profile name or account label is 1–128 characters without leading or
+  trailing spaces or control characters.
+- **Plugins do not read credentials.** `read` and `edit` never open a CLI's
+  credential files (such as `auth.json` or `.credentials.json`) or the
+  system keychain, and never put a token, key or password in any field.
+  `account.label` comes from what the CLI's settings or a CLI command
+  report without credentials, and is left out otherwise.
+
+`providers.edit` receives `{agentID, file: {id, staging, exists}, change}`
+with `change` as the host gave it, changes only the file at `staging` in the
+CLI's own format, keeping everything else it holds, and answers
+`{format: "litheAgentProvidersEdit", version: 0, changed}` within 10
+seconds. Any other answer is `agentProviders.invalidEdit`; a failed call is
+`agentProviders.editFailed`. A provider `edit` adds is enabled unless
+`enabled` is `false`; `keyVariable` names where the key is read from, and
+the user puts the key itself there outside Lithe.
+
 #### Limits, refusals and logging
 
 - Core reads at most 8 MiB of `library.json`, 16 MiB of a configuration
@@ -4637,7 +4828,11 @@ seconds. Any other answer is `agentLibrary.invalidEdit`; a failed call is
 - Changes never interleave: Core checks and replaces one file at a time,
   never while waiting for a backend.
 - Core logs plugin and agent IDs, categories, operations, counts, durations
-  and refusal codes, never names, commands, paths or text.
+  and refusal codes, never names, commands, paths or text. Models and
+  providers log `agent.providers.read_finished`,
+  `agent.providers.read_failed`, `agent.providers.change_applied` and
+  `agent.providers.change_failed` with the `op` only, never a model,
+  provider, URL, variable name or label.
 
 ### Privacy and logging
 
