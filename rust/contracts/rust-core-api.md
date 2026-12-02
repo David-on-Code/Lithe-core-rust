@@ -2177,12 +2177,23 @@ range comparisons.
 
 `git.comparison` accepts `root` plus the same `reference` or `gitReference` /
 `targetGitReference` forms and returns the deterministically ordered changed
-files. `includeUntracked: true` adds untracked worktree files with status `A`
-and `isUntracked: true`, deduplicated by path; omitted or false keeps the
-previous response. The flag is invalid for a two-reference range. If status
+files. Optional `pathspecs` limit both sides of the comparison as literal
+repository-relative paths; naming a directory covers the paths below it, `.`
+names the repository root, and empty or `.` path components are normalized as
+in Git. Optional `exactPaths: true` restricts each pathspec to exact entries at
+that pathspec's depth (excluding descendants when the compared reference has a
+directory at the same path) while preserving Git's repository path normalization
+(`core.precomposeUnicode`, `core.ignorecase`); it requires at least one non-root
+pathspec. They remain repository-relative when `root` is a subdirectory of the
+repository, and they also limit two-reference tree comparisons in bare
+repositories. Omitting the list keeps the whole-repository response. `includeUntracked: true`
+adds untracked worktree files with status `A` and `isUntracked: true`,
+deduplicated by path and limited by the same pathspecs; omitted or false keeps
+the previous response. The flag is invalid for a two-reference range. If status
 cannot be read, the request fails rather than returning an incomplete result.
-See `rust/fixtures/git/comparison-untracked-v1.json`. Platforms must not
-construct a two-ref range themselves.
+See `rust/fixtures/git/comparison-untracked-v1.json` and
+`rust/fixtures/git/comparison-pathspecs-v1.json`. Platforms must not construct
+a two-ref range themselves.
 `git.apply` accepts `root`, `patch`, and `mode`; supported modes are `stage`,
 `unstage`, `discard`, `restoreIndex`, `worktree`, `restoreIndexCheck`, and
 `worktreeCheck`. The two `*Check` modes only test whether the reverse patch
