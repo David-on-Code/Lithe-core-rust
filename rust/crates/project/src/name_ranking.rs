@@ -269,9 +269,7 @@ fn match_container(qualifier: &str, container: &str, path: Option<&str>) -> Opti
     let tail_hit = match_name(tail, container)?;
     if let Some(path) = path {
         let normalized_prefix = prefix.replace("::", "/").replace('.', "/");
-        if match_name(&normalized_prefix, path).is_none() {
-            return None;
-        }
+        match_name(&normalized_prefix, path)?;
     }
     Some((tail_hit.degree / (PATH_DEGREE_DIVISOR * 2)).max(1))
 }
