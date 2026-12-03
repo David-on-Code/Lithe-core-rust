@@ -100,7 +100,7 @@ fn apply_keeps_the_original_once_and_restore_puts_it_back() {
     );
 
     let (restored, restore_logs) = capture::run(false, || test.restore(None));
-    assert_eq!(restored, json!({ "restored": true }));
+    assert_eq!(restored, json!({ "restored": true, "unfollowed": false }));
     assert_eq!(fs::read(&file).unwrap(), original, "byte for byte");
     assert!(
         test.read().get("backup").is_none(),
@@ -177,7 +177,10 @@ fn restore_refuses_to_discard_later_changes_unless_asked() {
         "agentProviders.changedSinceApply"
     );
 
-    assert_eq!(test.restore(Some(true)), json!({ "restored": true }));
+    assert_eq!(
+        test.restore(Some(true)),
+        json!({ "restored": true, "unfollowed": false })
+    );
     assert_eq!(fs::read(&file).unwrap(), original);
     assert!(
         test.history().contains(&external),

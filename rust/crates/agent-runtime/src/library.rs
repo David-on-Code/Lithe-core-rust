@@ -26,9 +26,11 @@
 //!   old file's permissions, renamed over it.
 //! - Skills: a library skill is turned on as a symbolic link in the agent's
 //!   skills directory; turning it off removes only a link into the library.
-//! - Instructions: Core writes the active instruction set and the agent's
-//!   extra text, and refuses to replace text it did not write unless the user
-//!   confirms.
+//! - Instructions (`instructions` module): Core writes only its own block of
+//!   the instruction file, the sets on for the agent and the agent's extra
+//!   text, never the user's text around it, and refuses to replace a block
+//!   edited outside Lithe unless the user confirms. Saving the library brings
+//!   every agent that follows it up to date.
 //! - Model, providers and profiles (`providers` module): the same staged
 //!   copy, for the operations the manifest declares.
 //!
@@ -41,6 +43,7 @@
 //! names, commands, paths or text.
 
 mod backups;
+mod instructions;
 mod providers;
 mod saved;
 
@@ -194,6 +197,7 @@ impl LibraryHook {
     }
 }
 
+/// A named instruction text, and which agents get it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct InstructionSet {
@@ -201,10 +205,24 @@ struct InstructionSet {
     name: String,
     #[serde(default)]
     text: String,
+    /// Whether the set is switched on; off when a save leaves it out.
+    #[serde(default)]
+    on: bool,
+    /// The agent keys the set gives its text to while it is on; empty is
+    /// every agent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    agents: Vec<String>,
+}
+
+impl InstructionSet {
+    /// Whether the set gives its text to the agent `key`.
+    fn gives(&self, key: &str) -> bool {
+        self.on && (self.agents.is_empty() || self.agents.iter().any(|agent| agent == key))
+    }
 }
 
 /// Whether an agent's instruction file follows the library, and the text
-/// only that agent gets after the shared set.
+/// only that agent gets after the sets.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct AgentInstructions {
@@ -219,11 +237,38 @@ struct AgentInstructions {
 struct Instructions {
     #[serde(default)]
     sets: Vec<InstructionSet>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The one set a library saved before each set had its own switch gave
+    /// every agent. Only `library.json` may hold it: `load` turns it into
+    /// the sets' `on` and drops it, `check` refuses it, and it is never
+    /// written.
+    #[serde(default, skip_serializing)]
     active: Option<String>,
     /// By agent key, `<pluginID>/<agentID>`.
     #[serde(default)]
     agents: BTreeMap<String, AgentInstructions>,
+}
+
+impl Instructions {
+    /// Whether the agent `key`'s instruction file follows the library.
+    fn follows(&self, key: &str) -> bool {
+        self.agents.get(key).is_some_and(|agent| agent.enabled)
+    }
+
+    /// Turns the `active` set of a library saved before each set had its own
+    /// switch into the switches: that set on, every other set off. Each
+    /// agent's instructions then compose byte for byte as before.
+    fn migrate_active(&mut self) -> Check {
+        let Some(active) = self.active.take() else {
+            return Ok(());
+        };
+        if !self.sets.iter().any(|set| set.id == active) {
+            return Err("instructions.active".into());
+        }
+        for set in &mut self.sets {
+            set.on = set.id == active;
+        }
+        Ok(())
+    }
 }
 
 /// What the user keeps in the library, as the host reads and saves it.
@@ -238,11 +283,18 @@ struct LibraryData {
     instructions: Instructions,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct LibraryFile {
     version: u32,
     library: LibraryData,
+}
+
+/// `library.json` as Core writes it.
+#[derive(Serialize)]
+struct LibraryFileOut<'a> {
+    version: u32,
+    library: &'a LibraryData,
 }
 
 /// What Core wrote, kept apart from the library so writing an agent's file
@@ -251,7 +303,9 @@ struct LibraryFile {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct StateFile {
     version: u32,
-    /// SHA-256 of the text Core last wrote to each agent's instruction file.
+    /// SHA-256 of the text Core last put in each agent's instruction block,
+    /// by agent key. A Core that predates blocks kept the whole file it
+    /// wrote, so a file without a block that matches is Lithe's throughout.
     /// A restore that puts the file back forgets it, so the restored text
     /// reads as text Lithe did not write.
     #[serde(default)]
@@ -555,6 +609,12 @@ impl LibraryData {
         if instructions.sets.len() > MAX_SETS {
             return Err("instructions.sets".into());
         }
+        // Only a `library.json` from before the switches names an active
+        // set, and `load` has already turned it into them; a save that
+        // names one is refused.
+        if instructions.active.is_some() {
+            return Err("instructions.active".into());
+        }
         let mut set_ids = BTreeSet::new();
         for (index, set) in instructions.sets.iter().enumerate() {
             let field = format!("instructions.sets[{index}]");
@@ -565,20 +625,22 @@ impl LibraryData {
             if set.text.len() > MAX_SET_TEXT_BYTES || set.text.contains('\0') {
                 return Err(format!("{field}.text"));
             }
-        }
-        if instructions
-            .active
-            .as_deref()
-            .is_some_and(|active| !set_ids.contains(active))
-        {
-            return Err("instructions.active".into());
+            let mut agents = BTreeSet::new();
+            if set.agents.len() > MAX_AGENT_ENTRIES
+                || !set
+                    .agents
+                    .iter()
+                    .all(|key| is_agent_key(key) && agents.insert(key.as_str()))
+            {
+                return Err(format!("{field}.agents"));
+            }
         }
         if instructions.agents.len() > MAX_AGENT_ENTRIES {
             return Err("instructions.agents".into());
         }
         for (key, agent) in &instructions.agents {
             let field = format!("instructions.agents[{key}]");
-            if key.len() > 512 || !key.contains('/') {
+            if !is_agent_key(key) {
                 return Err(field);
             }
             if agent.extra.len() > MAX_EXTRA_BYTES || agent.extra.contains('\0') {
@@ -588,32 +650,38 @@ impl LibraryData {
         Ok(())
     }
 
-    /// The instruction text of the agent `key`: the active set, then the
-    /// agent's extra text, ending with one line break. Empty when neither has
-    /// text.
+    /// The instruction text of the agent `key`: the text of each set on for
+    /// it, in the library's order, then the agent's extra text, a blank line
+    /// apart and ending with one line break. Empty when none has text. With
+    /// one set on for every agent this is, byte for byte, what a library of
+    /// a single active set composed.
     fn compose(&self, key: &str) -> String {
         let instructions = &self.instructions;
-        let shared = instructions
-            .active
-            .as_deref()
-            .and_then(|active| instructions.sets.iter().find(|set| set.id == active))
-            .map_or("", |set| set.text.trim_end());
+        let mut parts: Vec<&str> = instructions
+            .sets
+            .iter()
+            .filter(|set| set.gives(key))
+            .map(|set| set.text.trim_end())
+            .filter(|text| !text.is_empty())
+            .collect();
         let extra = instructions
             .agents
             .get(key)
             .map_or("", |agent| agent.extra.trim());
-        let mut text = shared.to_string();
         if !extra.is_empty() {
-            if !text.is_empty() {
-                text.push_str("\n\n");
-            }
-            text.push_str(extra);
+            parts.push(extra);
         }
+        let mut text = parts.join("\n\n");
         if !text.is_empty() {
             text.push('\n');
         }
         text
     }
+}
+
+/// An agent key, `<pluginID>/<agentID>`, as the library keeps it.
+fn is_agent_key(key: &str) -> bool {
+    key.len() <= 512 && key.contains('/')
 }
 
 impl Snapshot {
@@ -777,9 +845,69 @@ fn write_replacing(target: &Path, bytes: &[u8]) -> io::Result<()> {
         fs::rename(&temporary, target)
     })();
     if result.is_err() {
-        let _ = fs::remove_file(&temporary);
+        remove_leftover(&temporary, Leftover::Temporary);
     }
     result
+}
+
+/// What the library leaves behind when it cannot clean up after itself,
+/// as `agent.library.cleanup_failed` names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Leftover {
+    /// The new file a failed [`write_replacing`] left next to its target.
+    Temporary,
+    /// A staged copy of an agent's configuration file.
+    Staging,
+    /// A skill directory copied in part before its import failed.
+    SkillImport,
+    /// A backup baseline or history entry.
+    Backup,
+    /// The backup record, not put back after a failure.
+    BackupRecord,
+}
+
+impl Leftover {
+    fn token(self) -> &'static str {
+        match self {
+            Leftover::Temporary => "temporary",
+            Leftover::Staging => "staging",
+            Leftover::SkillImport => "skillImport",
+            Leftover::Backup => "backup",
+            Leftover::BackupRecord => "backupRecord",
+        }
+    }
+}
+
+/// Logs that `leftover` stays behind because of `error`. What stays may
+/// be a copy of the user's configuration, keys included, so the event
+/// carries the error's category alone, never a path or the message.
+fn leftover_kept(leftover: Leftover, error: &io::Error) {
+    log(
+        "agent.library.cleanup_failed",
+        [
+            ("target", json!(leftover.token())),
+            ("error", json!("The agent library could not clean up")),
+            ("error_code", json!(format!("{:?}", error.kind()))),
+            ("error_domain", json!("io")),
+        ],
+    );
+}
+
+/// Removes `path`, a file the library no longer needs, or a directory for
+/// a [`Leftover::SkillImport`]. Nothing at `path` is what removing wants;
+/// any other failure leaves it there and is logged, since it is a fact no
+/// other record holds.
+fn remove_leftover(path: &Path, leftover: Leftover) {
+    let removed = if leftover == Leftover::SkillImport {
+        fs::remove_dir_all(path)
+    } else {
+        fs::remove_file(path)
+    };
+    if let Err(error) = removed {
+        if error.kind() != io::ErrorKind::NotFound {
+            leftover_kept(leftover, &error);
+        }
+    }
 }
 
 /// The file a path names, through any links. A path whose link leads
@@ -1275,23 +1403,6 @@ fn read_snapshot(
     Ok(snapshot)
 }
 
-/// What an agent's instruction file holds, compared with the library.
-fn instructions_state(
-    current: &Result<Option<Vec<u8>>, ReadFailure>,
-    composed: &str,
-    written: Option<&String>,
-) -> &'static str {
-    match current {
-        Err(ReadFailure::TooLarge) => "tooLarge",
-        Err(ReadFailure::Io) => "unreadable",
-        Ok(None) => "absent",
-        Ok(Some(bytes)) if bytes == composed.as_bytes() => "current",
-        Ok(Some(bytes)) if String::from_utf8_lossy(bytes).trim().is_empty() => "empty",
-        Ok(Some(bytes)) if written.is_some_and(|written| *written == digest(bytes)) => "written",
-        Ok(Some(_)) => "other",
-    }
-}
-
 /// An agent as `agentLibrary.read` reports it, with what Core needs to
 /// derive the library's states.
 struct AgentView {
@@ -1452,6 +1563,9 @@ enum Operation {
     Link,
     Unlink,
     Write,
+    /// Moves the user's own instructions out of the agent's file into the
+    /// library.
+    Import,
 }
 
 impl Operation {
@@ -1462,6 +1576,7 @@ impl Operation {
             Operation::Link => "link",
             Operation::Unlink => "unlink",
             Operation::Write => "write",
+            Operation::Import => "import",
         }
     }
 }
@@ -1472,18 +1587,23 @@ impl Operation {
 struct Change {
     category: Category,
     op: Operation,
-    /// The MCP server or skill.
+    /// The MCP server or skill; for an instructions import, the name of the
+    /// new set.
     #[serde(default)]
     name: Option<String>,
-    /// The library hook to put.
+    /// The library hook to put; for an instructions import, the set.
     #[serde(default)]
     id: Option<String>,
     /// The agent's hook to remove.
     #[serde(default)]
     hook: Option<Hook>,
-    /// Write instructions over text Lithe did not write.
+    /// Write over a block of the instruction file that holds text Lithe did
+    /// not write there.
     #[serde(default)]
     replace: bool,
+    /// The library revision an instructions import was chosen at.
+    #[serde(default)]
+    revision: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1562,11 +1682,28 @@ impl Library {
                 "The agent library file is not a library Lithe reads.",
             )
         };
-        let file: LibraryFile = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
-        if file.version != 0 || file.library.check().is_err() {
+        let mut file: LibraryFile = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+        if file.version != 0
+            || file.library.instructions.migrate_active().is_err()
+            || file.library.check().is_err()
+        {
             return Err(invalid());
         }
         Ok((file.library, digest(&bytes)))
+    }
+
+    /// Replaces `library.json` with `library` and answers its new revision.
+    /// Callers hold the writing lock.
+    fn store_library(config: &Config, library: &LibraryData) -> Result<String, CoreError> {
+        ensure_private_directory(&config.directory)?;
+        let file = LibraryFileOut {
+            version: 0,
+            library,
+        };
+        let bytes = serde_json::to_vec_pretty(&file).map_err(|_| write_failed())?;
+        write_replacing(&config.directory.join(LIBRARY_FILE), &bytes)
+            .map_err(|_| write_failed())?;
+        Ok(digest(&bytes))
     }
 
     fn load_state(config: &Config) -> StateFile {
@@ -1794,12 +1931,11 @@ impl Library {
             view.entry["backup"] = backup.answer();
         }
         if let Some(path) = &paths.instructions {
-            let current = read_bounded(path, MAX_INSTRUCTIONS_FILE_BYTES);
-            let composed = library.compose(&key);
-            view.entry["instructions"] = json!({
-                "path": path_text(path),
-                "state": instructions_state(&current, &composed, state.instructions.get(&key)),
-            });
+            view.entry["instructions"] = instructions::entry(
+                path,
+                &instructions::block_text(&library.compose(&key)),
+                state.instructions.get(&key).map(String::as_str),
+            );
         }
         if let Some(root) = &paths.skills {
             let mut skills = json!({ "path": path_text(root) });
@@ -1876,8 +2012,9 @@ impl Library {
     }
 
     /// `agentLibrary.save`: replaces the library if it is still at
-    /// `revision`.
-    pub fn save(&self, payload: Value) -> Result<Value, CoreError> {
+    /// `revision`, then brings the instruction block of every agent that
+    /// follows the library up to date (`instructions` module).
+    pub fn save(&self, runtime: &Runtime, payload: Value) -> Result<Value, CoreError> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase", deny_unknown_fields)]
         struct SaveRequest {
@@ -1888,43 +2025,34 @@ impl Library {
         let request: SaveRequest = crate::decode(payload)?;
         let config = self.config()?;
         if let Err(field) = request.library.check() {
-            return Err(refusal(
-                ErrorCode::InvalidRequest,
-                "agentLibrary.invalidLibrary",
-                &format!("The library is invalid at {field}."),
-            ));
+            return Err(invalid_library(&field));
         }
         let path = config.directory.join(LIBRARY_FILE);
-        let _writing = self.lock_writing();
-        let current = match read_bounded(&path, MAX_LIBRARY_FILE_BYTES) {
-            Ok(Some(bytes)) => digest(&bytes),
-            Ok(None) => EMPTY_REVISION.to_string(),
-            // An unreadable library is replaced only by a save that read it.
-            Err(_) => return Err(unreadable_file()),
+        let revision = {
+            let _writing = self.lock_writing();
+            let current = match read_bounded(&path, MAX_LIBRARY_FILE_BYTES) {
+                Ok(Some(bytes)) => digest(&bytes),
+                Ok(None) => EMPTY_REVISION.to_string(),
+                // An unreadable library is replaced only by a save that read it.
+                Err(_) => return Err(unreadable_file()),
+            };
+            if current != request.revision {
+                return Err(revision_changed());
+            }
+            Self::store_library(&config, &request.library)?
         };
-        if current != request.revision {
-            return Err(refusal(
-                ErrorCode::InvalidRequest,
-                "agentLibrary.revisionChanged",
-                "The agent library changed since it was read.",
-            ));
-        }
-        ensure_private_directory(&config.directory)?;
-        let file = LibraryFile {
-            version: 0,
-            library: request.library,
-        };
-        let bytes = serde_json::to_vec_pretty(&file).map_err(|_| write_failed())?;
-        write_replacing(&path, &bytes).map_err(|_| write_failed())?;
         log(
             "agent.library.updated",
             [
-                ("servers", json!(file.library.mcp_servers.len())),
-                ("hooks", json!(file.library.hooks.len())),
-                ("sets", json!(file.library.instructions.sets.len())),
+                ("servers", json!(request.library.mcp_servers.len())),
+                ("hooks", json!(request.library.hooks.len())),
+                ("sets", json!(request.library.instructions.sets.len())),
             ],
         );
-        Ok(json!({ "revision": digest(&bytes) }))
+        // Each agent is written under the writing lock of its own, so a
+        // change elsewhere never waits for every agent's file.
+        let instructions = self.sync_instructions(runtime, &config, &request.library, None);
+        Ok(json!({ "revision": revision, "instructions": instructions }))
     }
 
     /// `agentLibrary.apply`: one change to one agent's configuration.
@@ -1937,14 +2065,14 @@ impl Library {
         let op = request.change.op;
         let outcome = self.apply_checked(runtime, &agent, &request.change);
         match &outcome {
-            Ok(changed) => log(
+            Ok(answer) => log(
                 "agent.library.change_applied",
                 [
                     ("plugin", json!(agent.plugin_id)),
                     ("agent", json!(agent.agent.id)),
                     ("category", json!(category.token())),
                     ("change", json!(op.token())),
-                    ("changed", json!(changed)),
+                    ("changed", answer["changed"].clone()),
                     (
                         "duration_ms",
                         json!(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)),
@@ -1968,15 +2096,17 @@ impl Library {
                 ],
             ),
         }
-        outcome.map(|changed| json!({ "changed": changed }))
+        outcome
     }
 
+    /// One change, answered as `apply` answers it: `{changed}`, and for an
+    /// instructions import also the library's `revision` and `instructions`.
     fn apply_checked(
         &self,
         runtime: &Runtime,
         agent: &CatalogAgent,
         change: &Change,
-    ) -> Result<bool, CoreError> {
+    ) -> Result<Value, CoreError> {
         let config = self.config()?;
         let configuration = agent
             .agent
@@ -1984,10 +2114,11 @@ impl Library {
             .as_ref()
             .expect("configurable agents declare configuration");
         let paths = agent_paths(&config, configuration);
+        let changed = |changed: bool| json!({ "changed": changed });
         match (change.category, change.op) {
-            (Category::McpServers | Category::Hooks, Operation::Put | Operation::Remove) => {
-                self.apply_file(runtime, &config, agent, configuration, &paths, change)
-            }
+            (Category::McpServers | Category::Hooks, Operation::Put | Operation::Remove) => self
+                .apply_file(runtime, &config, agent, configuration, &paths, change)
+                .map(changed),
             (Category::Skills, Operation::Link | Operation::Unlink) => {
                 let name = change
                     .name
@@ -1995,12 +2126,16 @@ impl Library {
                     .filter(|name| is_skill_name(name))
                     .ok_or_else(|| invalid_change("A skill change names a library skill."))?;
                 self.apply_skill(&config, &paths, change.op, name)
+                    .map(changed)
             }
-            (Category::Instructions, Operation::Write) => {
-                self.apply_instructions(&config, &agent.record_key(), &paths, change.replace)
+            (Category::Instructions, Operation::Write) => self
+                .apply_instructions(&config, &agent.record_key(), &paths, change.replace)
+                .map(changed),
+            (Category::Instructions, Operation::Import) => {
+                self.import_instructions(runtime, &config, agent, &paths, change)
             }
             _ => Err(invalid_change(
-                "MCP servers and hooks take put and remove, skills link and unlink, instructions write.",
+                "MCP servers and hooks take put and remove, skills link and unlink, instructions write and import.",
             )),
         }
     }
@@ -2238,7 +2373,7 @@ impl Library {
             }
             Ok(true)
         })();
-        let _ = fs::remove_file(&staging);
+        remove_leftover(&staging, Leftover::Staging);
         outcome
     }
 
@@ -2270,7 +2405,7 @@ impl Library {
         lithe_platform::fs::owner_only_file(&mut options);
         let mut file = options.open(&path).map_err(|_| write_failed())?;
         if let Err(_error) = file.write_all(original.unwrap_or_default()) {
-            let _ = fs::remove_file(&path);
+            remove_leftover(&path, Leftover::Staging);
             return Err(write_failed());
         }
         Ok(path)
@@ -2340,80 +2475,6 @@ impl Library {
                 Err(_) => Err(unreadable_file()),
             },
         }
-    }
-
-    fn apply_instructions(
-        &self,
-        config: &Config,
-        key: &str,
-        paths: &AgentPaths,
-        replace: bool,
-    ) -> Result<bool, CoreError> {
-        let Some(path) = &paths.instructions else {
-            return Err(refusal(
-                ErrorCode::NotSupported,
-                "agentLibrary.noInstructions",
-                "The agent keeps no instruction file.",
-            ));
-        };
-        let (library, _) = self.load(config)?;
-        if !library
-            .instructions
-            .agents
-            .get(key)
-            .is_some_and(|agent| agent.enabled)
-        {
-            return Err(refusal(
-                ErrorCode::InvalidRequest,
-                "agentLibrary.instructionsOff",
-                "The library's instructions are off for this agent.",
-            ));
-        }
-        let text = library.compose(key);
-        let _writing = self.lock_writing();
-        let real = real_file(path)?;
-        let current = read_bounded(&real, MAX_INSTRUCTIONS_FILE_BYTES).map_err(read_failure)?;
-        let mut state = Self::load_state(config);
-        if current.as_deref() == Some(text.as_bytes()) {
-            return Ok(false);
-        }
-        if let Some(current) = &current {
-            let empty = String::from_utf8_lossy(current).trim().is_empty();
-            let written = state
-                .instructions
-                .get(key)
-                .is_some_and(|written| *written == digest(current));
-            if !empty && !written && !replace {
-                return Err(refusal(
-                    ErrorCode::InvalidRequest,
-                    "agentLibrary.otherInstructions",
-                    "The instruction file holds text Lithe did not write.",
-                ));
-            }
-        }
-        // Backed up like any file Core replaces, the write over text Lithe
-        // did not write that the user confirmed with `replace` included.
-        let taken = backups::take(
-            config,
-            key,
-            &paths.backup_id(path, INSTRUCTIONS_BACKUP_ID),
-            current.as_deref(),
-            text.as_bytes(),
-        )?;
-        let written = real
-            .parent()
-            .map_or(Ok(()), ensure_directory)
-            .and_then(|()| write_replacing(&real, text.as_bytes()).map_err(|_| write_failed()));
-        if let Err(error) = written {
-            backups::undo(taken);
-            return Err(error);
-        }
-        state.version = 0;
-        state
-            .instructions
-            .insert(key.to_string(), digest(text.as_bytes()));
-        Self::store_state(config, &state)?;
-        Ok(true)
     }
 
     /// `agentLibrary.importSkill`: copies a skill into the library, from an
@@ -2541,7 +2602,7 @@ impl Library {
             })
         });
         if outcome.is_err() {
-            let _ = fs::remove_dir_all(&partial);
+            remove_leftover(&partial, Leftover::SkillImport);
         }
         outcome?;
         log(
@@ -2627,6 +2688,31 @@ fn invalid_skill_name() -> CoreError {
     )
 }
 
+/// A library that breaks a rule at `field`, saved or made by an import.
+fn invalid_library(field: &str) -> CoreError {
+    refusal(
+        ErrorCode::InvalidRequest,
+        "agentLibrary.invalidLibrary",
+        &format!("The library is invalid at {field}."),
+    )
+}
+
+fn revision_changed() -> CoreError {
+    refusal(
+        ErrorCode::InvalidRequest,
+        "agentLibrary.revisionChanged",
+        "The agent library changed since it was read.",
+    )
+}
+
+fn not_granted() -> CoreError {
+    refusal(
+        ErrorCode::PermissionDenied,
+        "agentLibrary.notGranted",
+        "The user has not allowed the plugin to change this agent's configuration.",
+    )
+}
+
 /// The agent `key` names, if it declares configuration and its plugin is
 /// granted `agents.configuration`.
 fn configurable_agent(runtime: &Runtime, key: &str) -> Result<CatalogAgent, CoreError> {
@@ -2642,11 +2728,7 @@ fn configurable_agent(runtime: &Runtime, key: &str) -> Result<CatalogAgent, Core
             )
         })?;
     if !agent.may_configure {
-        return Err(refusal(
-            ErrorCode::PermissionDenied,
-            "agentLibrary.notGranted",
-            "The user has not allowed the plugin to change this agent's configuration.",
-        ));
+        return Err(not_granted());
     }
     Ok(agent)
 }
@@ -2656,8 +2738,25 @@ pub(crate) fn front_matter_for_test(text: &str) -> (Option<String>, Option<Strin
     front_matter(text)
 }
 
+/// The instruction text of the agent `key` for `library`, read as `load`
+/// reads `library.json`, so a library with `active` is migrated first.
 #[cfg(test)]
 pub(crate) fn compose_for_test(library: Value, key: &str) -> String {
-    let library: LibraryData = serde_json::from_value(library).expect("library decodes");
+    let mut library: LibraryData = serde_json::from_value(library).expect("library decodes");
+    library
+        .instructions
+        .migrate_active()
+        .expect("active names a set");
+    library.check().expect("the library is valid");
     library.compose(key)
+}
+
+#[cfg(test)]
+pub(crate) use instructions::{rewrite_for_test, state_tokens, sync_result_tokens};
+
+/// Removes a backup file the way the library removes what it no longer
+/// needs, logging a failure.
+#[cfg(test)]
+pub(crate) fn remove_backup_leftover_for_test(path: &Path) {
+    remove_leftover(path, Leftover::Backup);
 }

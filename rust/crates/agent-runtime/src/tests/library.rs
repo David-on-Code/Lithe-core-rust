@@ -200,12 +200,20 @@ impl LibraryTest {
     }
 
     fn save(&self, library: Value) -> String {
+        self.save_answer(library)["revision"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    /// The whole answer of a save over the library as last read, with what
+    /// the save did to each agent that follows the library.
+    fn save_answer(&self, library: Value) -> Value {
         let revision = self.read()["revision"].clone();
-        let saved = self.harness.run(
+        self.harness.run(
             "agentLibrary.save",
             json!({ "revision": revision, "library": library }),
-        );
-        saved["revision"].as_str().unwrap().to_string()
+        )
     }
 
     fn apply(&self, change: Value) -> bool {
@@ -437,54 +445,6 @@ fn a_linked_configuration_file_is_replaced_where_it_points() {
     assert_eq!(
         read_file(&real)["servers"]["web"]["url"],
         "https://web.example.test/mcp"
-    );
-}
-
-#[test]
-fn instructions_follow_the_library_and_keep_text_lithe_did_not_write() {
-    let test = LibraryTest::new("library instructions", CONFIGURATION_GRANTS);
-    let file = test.home.join(".sample").join("INSTRUCTIONS.md");
-    fs::write(&file, b"My own notes\n").unwrap();
-    let library = |text: &str, enabled: bool| {
-        json!({
-            "instructions": {
-                "sets": [{ "id": "default", "name": "Default", "text": text }],
-                "active": "default",
-                "agents": { AGENT_KEY: { "enabled": enabled, "extra": "Only for the sample agent." } }
-            }
-        })
-    };
-    test.save(library("Shared rule.\n", true));
-    assert_eq!(test.read()["agents"][0]["instructions"]["state"], "other");
-    assert_eq!(
-        test.refused_change(json!({ "category": "instructions", "op": "write" })),
-        "agentLibrary.otherInstructions"
-    );
-    assert_eq!(fs::read(&file).unwrap(), b"My own notes\n");
-
-    assert!(test.apply(json!({ "category": "instructions", "op": "write", "replace": true })));
-    assert_eq!(
-        fs::read_to_string(&file).unwrap(),
-        "Shared rule.\n\nOnly for the sample agent.\n"
-    );
-    assert_eq!(test.read()["agents"][0]["instructions"]["state"], "current");
-
-    test.save(library("Shared rule, revised.", true));
-    assert_eq!(test.read()["agents"][0]["instructions"]["state"], "written");
-    assert!(
-        test.apply(json!({ "category": "instructions", "op": "write" })),
-        "Lithe rewrites what it wrote"
-    );
-    assert_eq!(
-        fs::read_to_string(&file).unwrap(),
-        "Shared rule, revised.\n\nOnly for the sample agent.\n"
-    );
-    assert!(!test.apply(json!({ "category": "instructions", "op": "write" })));
-
-    test.save(library("Shared rule, revised.", false));
-    assert_eq!(
-        test.refused_change(json!({ "category": "instructions", "op": "write" })),
-        "agentLibrary.instructionsOff"
     );
 }
 
@@ -772,3 +732,4 @@ fn malformed_requests_and_a_damaged_library_file_are_refused_each_with_its_own_c
 }
 
 mod backups;
+mod instructions;

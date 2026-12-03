@@ -55,33 +55,54 @@ pub(super) fn model_edit(params: &Value) -> Result<Value, AgentCallFailure> {
     Ok(json!({ "format": "litheAgentProvidersEdit", "version": 0, "changed": changed }))
 }
 
-/// A library with one server, one hook and instructions on for the agent.
+/// A library with one server, one hook and one instruction set on, which
+/// the agent follows.
 fn full_library(rule: &str) -> Value {
+    library_following(rule, true)
+}
+
+/// [`full_library`], with the agent following the instructions or not. A
+/// save brings an agent that follows them up to date, so a test that must
+/// see no instruction write yet saves with `following` false.
+fn library_following(rule: &str, following: bool) -> Value {
     json!({
         "mcpServers": [{ "name": "docs", "transport": "stdio", "command": "docs-mcp", "args": ["--stdio"] }],
         "hooks": [{ "id": "check-on-stop", "event": "Stop", "command": "sample-check" }],
         "instructions": {
-            "sets": [{ "id": "default", "name": "Default", "text": rule }],
-            "active": "default",
-            "agents": { AGENT_KEY: { "enabled": true } }
+            "sets": [{ "id": "default", "name": "Default", "text": rule, "on": true }],
+            "agents": { AGENT_KEY: { "enabled": following } }
         }
     })
 }
+
+/// The instruction file holding `user` and then Lithe's block of `text`.
+pub(super) fn with_block(user: &str, text: &str) -> String {
+    let block = format!("{BEGIN}\n{text}{END}\n");
+    if user.is_empty() {
+        block
+    } else {
+        format!("{user}\n{block}")
+    }
+}
+
+/// The lines Core writes around its block.
+pub(super) const BEGIN: &str = "<!-- lithe:begin (written by Lithe from the agent library) -->";
+pub(super) const END: &str = "<!-- lithe:end -->";
 
 /// The original configuration file, formatted so only a byte-for-byte
 /// restore gives it back.
 const ORIGINAL_CONFIG: &[u8] = b"{\"keep\": 1}\n";
 
 impl LibraryTest {
-    fn instructions_file(&self) -> PathBuf {
+    pub(super) fn instructions_file(&self) -> PathBuf {
         self.home.join(".sample").join("INSTRUCTIONS.md")
     }
 
-    fn agent(&self) -> Value {
+    pub(super) fn agent(&self) -> Value {
         self.read()["agents"][0].clone()
     }
 
-    fn backup(&self) -> Option<Value> {
+    pub(super) fn backup(&self) -> Option<Value> {
         self.agent().get("backup").cloned()
     }
 
@@ -96,7 +117,7 @@ impl LibraryTest {
     }
 
     /// The baselines kept, sorted by content.
-    fn baselines(&self) -> Vec<Vec<u8>> {
+    pub(super) fn baselines(&self) -> Vec<Vec<u8>> {
         let mut baselines: Vec<Vec<u8>> = fs::read_dir(self.backup_directory().join("baseline"))
             .unwrap()
             .map(|entry| fs::read(entry.unwrap().path()).unwrap())
@@ -105,9 +126,9 @@ impl LibraryTest {
         baselines
     }
 
-    /// The digest `state.json` keeps of what Core last wrote to the agent's
-    /// instruction file, if any.
-    fn written_instructions(&self) -> Option<Value> {
+    /// The digest `state.json` keeps of what Core last put in the agent's
+    /// instruction block, if any.
+    pub(super) fn written_instructions(&self) -> Option<Value> {
         let bytes = fs::read(self.library.join("state.json")).ok()?;
         let state: Value = serde_json::from_slice(&bytes).unwrap();
         state["instructions"].get(AGENT_KEY).cloned()
@@ -121,7 +142,7 @@ impl LibraryTest {
         payload
     }
 
-    fn restore(&self, discard: Option<bool>) -> Value {
+    pub(super) fn restore(&self, discard: Option<bool>) -> Value {
         self.harness
             .run("agentProviders.restore", Self::restore_payload(discard))
     }
@@ -148,7 +169,7 @@ fn library_changes_back_up_each_file_once_and_restore_puts_them_back() {
     fs::write(&config, ORIGINAL_CONFIG).unwrap();
     let instructions = test.instructions_file();
     fs::write(&instructions, b"My own notes\n").unwrap();
-    test.save(full_library("Shared rule."));
+    test.save(library_following("Shared rule.", false));
     assert!(test.backup().is_none(), "no backup before a change");
 
     let before = crate::now_ms();
@@ -173,12 +194,18 @@ fn library_changes_back_up_each_file_once_and_restore_puts_them_back() {
         "two changes to one file keep the first baseline only"
     );
 
-    // The write the user confirmed over text Lithe did not write is the one
-    // that most needs a backup.
-    let (_, write_logs) = capture::run(false, || {
-        assert!(test.apply(json!({ "category": "instructions", "op": "write", "replace": true })));
-    });
-    assert_eq!(fs::read_to_string(&instructions).unwrap(), "Shared rule.\n");
+    // Following the library puts the block after the user's text, and the
+    // file is backed up before that first write like any other.
+    let (synced, write_logs) =
+        capture::run(false, || test.save_answer(full_library("Shared rule.")));
+    assert_eq!(
+        synced["instructions"],
+        json!([{ "agent": AGENT_KEY, "result": "written" }])
+    );
+    assert_eq!(
+        fs::read_to_string(&instructions).unwrap(),
+        with_block("My own notes\n", "Shared rule.\n")
+    );
     assert_eq!(test.agent()["instructions"]["state"], "current");
     assert!(test.written_instructions().is_some());
     assert_eq!(
@@ -198,7 +225,7 @@ fn library_changes_back_up_each_file_once_and_restore_puts_them_back() {
         json!([])
     );
     let (restored, restore_logs) = capture::run(false, || test.restore(None));
-    assert_eq!(restored, json!({ "restored": true }));
+    assert_eq!(restored, json!({ "restored": true, "unfollowed": true }));
     assert_eq!(fs::read(&config).unwrap(), ORIGINAL_CONFIG, "byte for byte");
     assert_eq!(
         fs::read(&instructions).unwrap(),
@@ -212,8 +239,12 @@ fn library_changes_back_up_each_file_once_and_restore_puts_them_back() {
         "a restore forgets the backup"
     );
     assert_eq!(
-        agent["instructions"]["state"], "other",
-        "the restored text is not the library's, so it never reads as current"
+        agent["instructions"]["state"], "noBlock",
+        "the restored file has no block of Lithe's"
+    );
+    assert_eq!(
+        read["library"]["instructions"]["agents"][AGENT_KEY]["enabled"], false,
+        "the agent stops following the library, or the next save would undo the restore"
     );
     assert_eq!(read["states"]["mcpServers"]["docs"][AGENT_KEY], "off");
     assert_eq!(read["states"]["hooks"]["check-on-stop"][AGENT_KEY], "off");
@@ -223,15 +254,23 @@ fn library_changes_back_up_each_file_once_and_restore_puts_them_back() {
     );
     assert_eq!(
         test.refused_change(json!({ "category": "instructions", "op": "write" })),
-        "agentLibrary.otherInstructions",
-        "writing over the restored text needs the user's consent again"
+        "agentLibrary.instructionsOff",
+        "Lithe writes the restored file again only once the user follows the library again"
     );
+    let revision = read["revision"].clone();
+    let saved = test.harness.run(
+        "agentLibrary.save",
+        json!({ "revision": revision, "library": read["library"] }),
+    );
+    assert_eq!(saved["instructions"], json!([]));
+    assert_eq!(fs::read(&instructions).unwrap(), b"My own notes\n");
 
     let applied = restore_logs
         .iter()
         .find(|log| log.event == "agent.providers.restore_applied")
         .expect("the restore is logged");
     assert_eq!(applied.fields["files"], json!(2));
+    assert_eq!(applied.fields["unfollowed"], json!(true));
     let home = path_text(&test.home);
     for log in logs.iter().chain(&write_logs).chain(&restore_logs) {
         let text = format!("{:?}", log.fields);
@@ -253,7 +292,10 @@ fn a_restored_instruction_file_is_no_longer_claimed_as_lithe_text() {
     let test = LibraryTest::new("library backup absent", CONFIGURATION_GRANTS);
     let file = test.instructions_file();
     test.save(full_library("First rule."));
-    assert!(test.apply(json!({ "category": "instructions", "op": "write" })));
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        with_block("", "First rule.\n")
+    );
     assert_eq!(test.backup().unwrap()["modifiedSince"], false);
 
     test.restore(None);
@@ -261,17 +303,20 @@ fn a_restored_instruction_file_is_no_longer_claimed_as_lithe_text() {
     assert_eq!(test.agent()["instructions"]["state"], "absent");
     assert_eq!(test.restore_refused(None), "agentProviders.noBackup");
 
-    // The same text by hand after the restore is the user's: a claim left
-    // from before the restore would read it as written by Lithe and let a
-    // later write replace it without asking.
+    // The text Lithe last wrote, put there by hand after the restore, is the
+    // user's: a claim left from before the restore would read the file as
+    // Lithe's throughout and replace it with the block.
     fs::write(&file, "First rule.\n").unwrap();
-    test.save(full_library("Second rule."));
-    assert_eq!(test.agent()["instructions"]["state"], "other");
+    let synced = test.save_answer(full_library("Second rule."));
     assert_eq!(
-        test.refused_change(json!({ "category": "instructions", "op": "write" })),
-        "agentLibrary.otherInstructions"
+        synced["instructions"],
+        json!([{ "agent": AGENT_KEY, "result": "written" }])
     );
-    assert_eq!(fs::read_to_string(&file).unwrap(), "First rule.\n");
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        with_block("First rule.\n", "Second rule.\n"),
+        "the user's text stays, the block goes after it"
+    );
 }
 
 #[test]
@@ -282,7 +327,7 @@ fn restore_discards_later_changes_to_library_files_only_when_asked() {
     let instructions = test.instructions_file();
     test.save(full_library("Shared rule."));
     assert!(test.apply(json!({ "category": "mcpServers", "op": "put", "name": "docs" })));
-    assert!(test.apply(json!({ "category": "instructions", "op": "write" })));
+    assert!(instructions.exists(), "the save wrote the block");
     assert_eq!(test.backup().unwrap()["modifiedSince"], false);
 
     fs::write(&instructions, "Shared rule.\nEdited by hand.\n").unwrap();
@@ -309,7 +354,11 @@ fn restore_discards_later_changes_to_library_files_only_when_asked() {
         "a refused restore keeps Core's record"
     );
 
-    assert_eq!(test.restore(Some(true)), json!({ "restored": true }));
+    assert_eq!(
+        test.restore(Some(true)),
+        json!({ "restored": true, "unfollowed": true }),
+        "taking out the file Lithe created puts it back too"
+    );
     assert_eq!(fs::read(&config).unwrap(), ORIGINAL_CONFIG);
     assert!(!instructions.exists());
     assert!(test.backup().is_none());
@@ -322,7 +371,7 @@ fn a_library_change_whose_backup_fails_is_not_written() {
     fs::write(&config, ORIGINAL_CONFIG).unwrap();
     let instructions = test.instructions_file();
     fs::write(&instructions, b"My own notes\n").unwrap();
-    test.save(full_library("Shared rule."));
+    test.save(library_following("Shared rule.", false));
     // A file where the backups directory goes cannot hold one.
     fs::write(test.library.join("backups"), b"not a directory").unwrap();
 
@@ -342,8 +391,21 @@ fn a_library_change_whose_backup_fails_is_not_written() {
         json!("agentProviders.backupFailed")
     );
 
+    // The save itself succeeds; the agent it could not bring up to date is
+    // reported with the reason, and its file is untouched.
+    let (synced, sync_logs) =
+        capture::run(false, || test.save_answer(full_library("Shared rule.")));
     assert_eq!(
-        test.refused_change(json!({ "category": "instructions", "op": "write", "replace": true })),
+        synced["instructions"],
+        json!([{ "agent": AGENT_KEY, "result": "failed", "reason": "agentProviders.backupFailed" }])
+    );
+    assert!(sync_logs
+        .iter()
+        .any(|log| log.event == "agent.library.change_failed"
+            && log.fields["category"] == json!("instructions")
+            && log.fields["reason"] == json!("agentProviders.backupFailed")));
+    assert_eq!(
+        test.refused_change(json!({ "category": "instructions", "op": "write" })),
         "agentProviders.backupFailed"
     );
     assert_eq!(fs::read(&instructions).unwrap(), b"My own notes\n");
@@ -392,9 +454,16 @@ fn a_file_the_library_and_providers_both_change_keeps_one_baseline() {
 
     // The providers page sees the whole agent: a hand edit to the
     // instruction file Lithe wrote shows there too, and its restore puts
-    // the instruction file back with the configuration.
+    // the instruction file back with the configuration. The first restore
+    // stopped the agent following the library, so it follows again first.
     let instructions = test.instructions_file();
-    assert!(test.apply(json!({ "category": "instructions", "op": "write" })));
+    assert!(
+        !test.read()["library"]["instructions"]["agents"][AGENT_KEY]["enabled"]
+            .as_bool()
+            .unwrap()
+    );
+    test.save(full_library("Shared rule."));
+    assert!(instructions.exists());
     assert_eq!(providers_backup()["modifiedSince"], false);
     fs::write(&instructions, "Shared rule.\nEdited by hand.\n").unwrap();
     assert_eq!(providers_backup()["modifiedSince"], true);
@@ -404,4 +473,30 @@ fn a_file_the_library_and_providers_both_change_keeps_one_baseline() {
     assert!(!instructions.exists());
     assert_eq!(test.agent()["instructions"]["state"], "absent");
     assert!(providers_backup().is_null());
+}
+
+#[test]
+fn a_file_the_library_cannot_remove_is_logged_by_its_kind_alone() {
+    use crate::library::remove_backup_leftover_for_test;
+    let dir = TempDir::new("library leftovers");
+    // Removing a file fails for a directory on every platform.
+    let directory = dir.path().join("secret-name");
+    fs::create_dir_all(directory.join("inside")).unwrap();
+    let ((), logs) = capture::run(false, || {
+        remove_backup_leftover_for_test(&directory);
+        remove_backup_leftover_for_test(&dir.path().join("absent"));
+    });
+    let failed: Vec<_> = logs
+        .iter()
+        .filter(|log| log.event == "agent.library.cleanup_failed")
+        .collect();
+    assert_eq!(failed.len(), 1, "nothing to remove is not a failure");
+    assert_eq!(failed[0].fields["target"], json!("backup"));
+    assert_eq!(failed[0].fields["error_domain"], json!("io"));
+    assert!(failed[0].fields["error_code"]
+        .as_str()
+        .is_some_and(|code| !code.is_empty()));
+    let logged = serde_json::to_string(&failed[0].fields).unwrap();
+    assert!(!logged.contains("secret-name"), "no path is logged");
+    assert!(directory.exists(), "what Core cannot remove stays");
 }

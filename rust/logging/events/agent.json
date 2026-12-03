@@ -345,7 +345,7 @@
         "change": {
           "type": "token",
           "required": true,
-          "description": "Change applied: put, remove, link, unlink or write"
+          "description": "Change applied: put, remove, link, unlink, write (also each agent a library save brings up to date) or import"
         },
         "changed": {
           "type": "bool",
@@ -385,12 +385,32 @@
         "change": {
           "type": "token",
           "required": true,
-          "description": "Change applied: put, remove, link, unlink or write"
+          "description": "Change applied: put, remove, link, unlink, write (also each agent a library save brings up to date) or import"
         },
         "reason": {
           "type": "token",
           "required": true,
           "description": "Stable refusal code such as agentLibrary.fileChanged; never names, commands, paths or text"
+        }
+      },
+      "rate": 60,
+      "owner": "lithe-core"
+    },
+    {
+      "id": "agent.library.cleanup_failed",
+      "channel": "agent",
+      "level": "warn",
+      "message": "The agent library could not clean up after itself, and what it names stays behind",
+      "fields": {
+        "target": {
+          "type": "token",
+          "required": true,
+          "description": "What stays behind: temporary (the new file a failed write left next to the file it replaces), staging (a staged copy of an agent's configuration file), skillImport (a partly copied skill), backup (a backup baseline or history entry) or backupRecord (the backup record, not put back after a failure)"
+        },
+        "error": {
+          "type": "error",
+          "required": true,
+          "description": "Filesystem error category raised by the removal or write, such as PermissionDenied; never a path or file content"
         }
       },
       "rate": 60,
@@ -536,6 +556,11 @@
           "type": "bool",
           "required": true,
           "description": "Whether the user chose to discard changes made after Lithe's last write"
+        },
+        "unfollowed": {
+          "type": "bool",
+          "required": true,
+          "description": "Whether putting the instruction file back stopped the agent following the library's instructions"
         },
         "duration": {
           "type": "duration",

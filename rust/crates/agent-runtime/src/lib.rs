@@ -128,7 +128,7 @@ impl Runtime {
             "agentSessions.calls" => self.records.calls(self, payload),
             "agentLibrary.configure" => self.library.configure(payload),
             "agentLibrary.read" => self.library.read(self, payload),
-            "agentLibrary.save" => self.library.save(payload),
+            "agentLibrary.save" => self.library.save(self, payload),
             "agentLibrary.apply" => self.library.apply(self, payload),
             "agentLibrary.importSkill" => self.library.import_skill(self, payload),
             "agentLibrary.removeSkill" => self.library.remove_skill(self, payload),

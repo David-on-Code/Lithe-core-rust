@@ -4420,7 +4420,7 @@ and keeps no name or icon of its own for any agent.
 
 | Field | Meaning |
 | --- | --- |
-| `instructions` | `{roots}`: the Markdown file the CLI reads as the user's own instructions. Core reads and writes it. |
+| `instructions` | `{roots}`: the Markdown file the CLI reads as the user's own instructions. Core reads it and writes only its own block in it (see [Instruction files](#instruction-files)). |
 | `skills` | `{roots}`: the directory of the CLI's user skills, one directory with a `SKILL.md` per skill. Core reads it and links library skills into it. |
 | `files` | At most 8 `{id, roots}`: the files in the CLI's own format that hold its MCP servers, hooks, model and model providers. `id` is 1–64 bytes of lowercase ASCII letters, digits and `-`, not starting or ending with `-`, unique in the agent. Only the backend reads their format. |
 | `read` | Backend function that reports the MCP servers and hooks `files` hold. Required with `files`, unless `providers` is declared, and refused without them. |
@@ -4461,8 +4461,8 @@ values of the catalog's `sessionRootVariables`: at most 256, each name 1–256
 bytes and each value at most 32 KiB (`agentLibrary.invalidEnvironment`). In
 `directory`, created owner-only, Core keeps `library.json` (the servers,
 hooks and instruction sets), `skills/<name>/` (one directory per skill),
-`state.json` (a digest of what Core last wrote to each agent's instruction
-file), `staging/` (the copies plugins edit) and `backups/` (each agent's
+`state.json` (a digest of what Core last put in each agent's instruction
+block), `staging/` (the copies plugins edit) and `backups/` (each agent's
 files as they were before Lithe changed them; see
 [Backups and restore](#backups-and-restore)).
 
@@ -4478,19 +4478,34 @@ The library is `{mcpServers, hooks, instructions}`:
   `-`, unique); `event` is 1–64 ASCII letters, digits and `_`, as the CLIs
   name their hook events; `command` is nonblank; `timeoutSeconds` is
   1–86400.
-- `instructions`: `{sets, active?, agents}`. `sets` holds at most 64 `{id,
-  name, text}`, `id` like a hook's and `text` at most 256 KiB; `active`
-  names one set. `agents` maps at most 256 agent keys `<pluginID>/<agentID>`
-  to `{enabled, extra?}`: whether the agent's instruction file follows the
-  library, and at most 64 KiB of text only that agent gets.
+- `instructions`: `{sets, agents}`. `sets` holds at most 64 `{id, name,
+  text, on?, agents?}`, `id` like a hook's and `text` at most 256 KiB
+  without NUL. `on` (default `false`) switches the set on; `agents` lists at
+  most 256 distinct agent keys `<pluginID>/<agentID>` the set gives its text
+  to, and an empty or absent list is every agent. `agents` of
+  `instructions` maps at most 256 agent keys to `{enabled, extra?}`: whether
+  the agent's instruction file follows the library, and at most 64 KiB of
+  text only that agent gets. An agent key is at most 512 bytes and holds a
+  `/`; it need not name an agent the catalog has now.
 
 A name is 1–128 characters without leading or trailing spaces or control
 characters. A command, URL, matcher or argument is at most 4 KiB without
 NUL.
 
-An agent's instructions are the active set's text, then, after a blank
-line, the agent's `extra`, ending with one line break; they are empty when
-neither has text.
+An agent's instructions are the text of each set that is on and gives the
+agent its text, in `sets` order, without trailing whitespace, then the
+agent's `extra` without leading or trailing whitespace; the parts that have
+text are joined by a blank line and end with one line break, and the
+instructions are empty when none has text.
+
+Each set had no switch of its own before, and `instructions` named the one
+set every agent got in `active`. Core still reads such a `library.json`: the
+set `active` names is on for every agent and every other set off, so each
+agent's instructions are byte for byte what they were (an `active` that
+names no set is `agentLibrary.invalidLibraryFile`). `read` never answers
+`active`, Core writes the switches at the next save, and a `save` that gives
+`active` is `agentLibrary.invalidLibrary`. `read` answers every set's `on`,
+and its `agents` when not empty.
 
 #### Library commands
 
@@ -4498,8 +4513,8 @@ neither has text.
 | --- | --- | --- |
 | `agentLibrary.configure` | `{directory, userHome, environment?}` | `{}` |
 | `agentLibrary.read` | `{query?, agent?, presence?, sort?}` | `{revision, library, skills, states, agents, matches?}` |
-| `agentLibrary.save` | `{revision, library}` | `{revision}` |
-| `agentLibrary.apply` | `{agent, change}` | `{changed}` |
+| `agentLibrary.save` | `{revision, library}` | `{revision, instructions}` |
+| `agentLibrary.apply` | `{agent, change}` | `{changed}`; `{changed, revision, instructions}` for an `import` |
 | `agentLibrary.importSkill` | `{agent, name}` or `{directory}` | `{name, files, skipped}` |
 | `agentLibrary.removeSkill` | `{name}` | `{unlinked}` |
 
@@ -4514,6 +4529,10 @@ neither has text.
 - `agent` is `<pluginID>/<agentID>` of an agent that declares
   `configuration` (`agentLibrary.unknownAgent`) and whose plugin is granted
   `agents.configuration` (`agentLibrary.notGranted`).
+- After the library is saved, Core brings the instruction block of every
+  agent the library says follows it up to date and answers what it did in
+  `instructions`, as [Instruction files](#instruction-files) describes. The
+  library is saved whatever happens to an agent's file.
 
 `read` answers the library, `skills`, `states` and `agents`:
 
@@ -4542,10 +4561,12 @@ neither has text.
     agent's files, whichever command changed them, as
     [Backups and restore](#backups-and-restore) describes; the same that
     `agentProviders.read` gives an agent that declares `providers`.
-  - `instructions`: `{path, state}`, `state` being `absent`, `empty` (only
-    whitespace), `current` (exactly the agent's instructions), `written`
-    (what Lithe last wrote, since changed in the library), `other` (text
-    Lithe did not write), `tooLarge` or `unreadable`.
+  - `instructions`: `{path, state, ownLines?}`, for an agent that declares
+    `instructions`. `state` compares the file with the agent's
+    instructions, as [Instruction files](#instruction-files) describes:
+    `absent`, `noBlock`, `current`, `stale`, `edited`, `tooLarge` or
+    `unreadable`. `ownLines`, given whenever the file could be read, counts
+    the lines of the user's own text outside Lithe's block.
   - `skills`: `{path, items}` with up to 512 `{name, kind, description?}`,
     `kind` being `library` (a link into the library), `own` (a directory of
     the agent's own) or `link` (a link elsewhere); or `{path, error:
@@ -4589,7 +4610,8 @@ already had what it asks for:
 | `{category: "hooks", op: "remove", hook: {event, matcher?, command, timeoutSeconds?}}` | removes the agent's own hook that is this hook |
 | `{category: "skills", op: "link", name}` | links the library skill `name` into the agent's skills directory |
 | `{category: "skills", op: "unlink", name}` | removes the agent's link of that name into the library |
-| `{category: "instructions", op: "write", replace?}` | writes the agent's instructions to its instruction file |
+| `{category: "instructions", op: "write", replace?}` | brings Lithe's block in the agent's instruction file up to date |
+| `{category: "instructions", op: "import", id, name?, revision, replace?}` | moves the user's own text in the agent's instruction file into the set `id` of the library |
 
 Any other combination is `agentLibrary.invalidChange`; a library item that
 does not exist is `agentLibrary.unknownItem`.
@@ -4626,14 +4648,8 @@ an elevated process, otherwise `agentLibrary.linkFailed`. An agent without
 the agent's own, so Core keeps no backup for it, and a restore leaves links
 as they are.
 
-Instructions are written only while the agent's `enabled` is true
-(`agentLibrary.instructionsOff`). Text Lithe did not write is replaced only
-with `replace: true` (`agentLibrary.otherInstructions`); an empty file and
-the text Lithe last wrote are replaced without it. The file is replaced the
-same way as a configuration file, and backed up first like one
-(`agentProviders.backupFailed`), the write over text Lithe did not write
-that `replace: true` allows included. An agent without `instructions` is
-`agentLibrary.noInstructions`.
+Instructions are written and imported as
+[Instruction files](#instruction-files) describes.
 
 `importSkill` copies a skill into the library: `{agent, name}` the agent's
 own skill directory `name` (a link is `agentLibrary.notOwnSkill`),
@@ -4655,6 +4671,128 @@ moves the copy into the library without replacing a skill
 agent whose plugin is granted, then the skill, and answers how many links it
 removed. A link in an agent whose plugin is not granted is left, and leads
 nowhere.
+
+#### Instruction files
+
+Lithe writes only its own block in an agent's instruction file; every other
+line is the user's:
+
+```markdown
+The user's own text, kept as it is.
+
+<!-- lithe:begin (written by Lithe from the agent library) -->
+The agent's instructions.
+<!-- lithe:end -->
+```
+
+- A line that, without its leading and trailing whitespace, starts with
+  `<!-- lithe:begin` and ends with `-->` is a begin line, and one that
+  starts with `<!-- lithe:end` and ends with `-->` an end line, whatever
+  words come between. A block runs from a begin line to the first end line
+  after it and holds the lines between them. A marker line in no block, an
+  end line no begin line opened or a begin line no end line follows, is a
+  stray.
+- A write keeps every line outside the blocks byte for byte; only the blank
+  lines next to the block become one blank line. The block stays where the
+  first block is, and a new block goes after the user's text, one blank
+  line apart. Every other block and every stray is removed. When the agent's
+  instructions are empty, the block is removed and the user's text stays,
+  an empty file when there is none.
+- The block holds the agent's instructions with `\n` line breaks, or `\r\n`
+  when the file has any `\r\n`. Each `<!-- lithe:` in them is written
+  `<!-- lithe :`, so no line of the library's text begins or ends a block.
+  Writing the same instructions again changes nothing.
+- Core keeps in `state.json` the SHA-256 of the text it last put in each
+  agent's block. A block that holds neither that text nor the agent's
+  instructions was edited outside Lithe.
+- A Core that predates blocks wrote the whole file and kept its digest. A
+  file without a marker line whose bytes have that digest is Lithe's
+  throughout, and the next write leaves only the block. Any other file
+  without a block is the user's text, and the block goes after it without
+  `replace`.
+- Core reads at most 1 MiB of the file, and refuses a write or import that
+  would make it larger with `agentLibrary.fileTooLarge`. A file that is not
+  UTF-8 is never written (`agentLibrary.unreadable`).
+
+`instructions.state` in `agentLibrary.read` says what the file holds:
+
+| `state` | The file |
+| --- | --- |
+| `absent` | Nothing is at the path. |
+| `noBlock` | Holds no block, and the agent's instructions are not empty or the file holds a stray. |
+| `current` | Holds one block, with the agent's instructions, and no stray; or, while the agent's instructions are empty, neither a block nor a stray. |
+| `stale` | Is not `current`, and each block holds what Lithe last wrote there or the agent's instructions: the library changed since, or the file holds a second block or a stray. Also a file of a Core that predates blocks that is Lithe's throughout. |
+| `edited` | Holds a block with text Lithe did not write there. |
+| `tooLarge` | Is larger than 1 MiB. |
+| `unreadable` | Cannot be read, or is not UTF-8. |
+
+The user's own text is the part of the file before the first block and the
+part after it, each without the blank lines around it, joined by a blank
+line, with `\n` line breaks; `ownLines` counts its lines, and is 0 for a file
+that is Lithe's throughout.
+
+Writing:
+
+- `apply` of `{category: "instructions", op: "write", replace?}` writes the
+  agent's block while the agent's `enabled` is true
+  (`agentLibrary.instructionsOff`), and answers `changed: false` when the
+  file already held it. An `edited` block is written over only with
+  `replace: true` (`agentLibrary.otherInstructions`); its text then goes,
+  kept only in the backup.
+- After a `save`, Core writes the block the same way, without `replace`,
+  for every agent the catalog has whose `enabled` is true, in catalog order.
+  `instructions` is one `{agent, result, reason?}` per such agent, `result`
+  being `written` (the file changed), `unchanged`, `skipped` or `failed`.
+  `skipped` is a file left alone on purpose, `reason` being
+  `agentLibrary.otherInstructions` (an `edited` block, which stays as it is),
+  `agentLibrary.notGranted`, `agentLibrary.noInstructions` or
+  `agentLibrary.instructionsOff` (a later save stopped the agent following
+  first); `failed` is a write that failed, `reason` being its refusal code,
+  such as `agentLibrary.unreadable`, `agentLibrary.fileTooLarge`,
+  `agentLibrary.brokenLink`, `agentLibrary.writeFailed` or
+  `agentProviders.backupFailed`. One agent's outcome never stops the
+  others, and the library stays saved. An agent whose `enabled` is false is
+  not written, so turning it off leaves its block as it is.
+- Each write follows links in the file's path to the file itself
+  (`agentLibrary.brokenLink`), replaces the file the same way as a
+  configuration file, and backs it up first like one
+  (`agentProviders.backupFailed`), the write over an `edited` block
+  included. An agent without `instructions` is
+  `agentLibrary.noInstructions`.
+
+`apply` of `{category: "instructions", op: "import", id, name?, revision,
+replace?}` moves the user's own text out of the agent's instruction file
+into the library, so the library keeps one copy of it:
+
+- `revision` is the library revision the host last read
+  (`agentLibrary.revisionChanged`). With `name`, the text becomes a new set
+  `id` named `name`, on, whose `agents` is this agent alone
+  (`agentLibrary.setExists` when the library has a set `id`). Without
+  `name`, it goes at the end of the set `id` (`agentLibrary.unknownItem`),
+  after a blank line, unless the set's text already holds it; the set is
+  switched on, and a set that lists agents lists this agent too. Either way
+  the agent's `enabled` becomes true.
+- An `id` that is missing or not like a hook's, a missing `revision` or a
+  `name` that is not a name is `agentLibrary.invalidChange`; a library the
+  import would make break a rule above is `agentLibrary.invalidLibrary`.
+- The text of an `edited` block is not the user's own text and is not
+  moved: the import needs `replace: true` (`agentLibrary.otherInstructions`),
+  and that text then goes, kept only in the backup.
+- Core backs the file up, makes it hold only the block with the agent's
+  instructions from the new library, then saves the library. When the
+  library cannot be saved, Core puts the file back and refuses with that
+  failure.
+- It answers `changed: false`, the same `revision` and empty
+  `instructions` when nothing is at the path or the file holds no text of
+  the user's. Otherwise it answers `changed: true`, the library's
+  `revision` after the import, which stays the same when the set held the
+  text already, and `instructions`: this agent, `written`, then every other
+  agent that follows the library, as for a `save`, since the set may give
+  them the text too.
+
+A restore that puts the instruction file back also turns the agent's
+`enabled` off, so the next save does not write the block into the restored
+file again; see [Backups and restore](#backups-and-restore).
 
 #### Configuration functions
 
@@ -4710,7 +4848,7 @@ plugin, and the host draws the views.
 | --- | --- | --- |
 | `agentProviders.read` | `{agent?}` | `{agents}` |
 | `agentProviders.apply` | `{agent, change}` | `{changed}` |
-| `agentProviders.restore` | `{agent, discardLaterChanges?}` | `{restored: true}` |
+| `agentProviders.restore` | `{agent, discardLaterChanges?}` | `{restored: true, unfollowed}` |
 
 `restore` puts back every file of the agent Lithe changed, for any agent
 that declares `configuration`, with or without `providers`; see
@@ -4961,8 +5099,9 @@ command makes it:
 
 - a declared file `agentProviders.apply` changes;
 - a declared file `agentLibrary.apply` changes for an MCP server or hook;
-- the instruction file `agentLibrary.apply` writes, the write over text
-  Lithe did not write that `replace: true` allows included.
+- the instruction file an `agentLibrary.apply` write or import, or the
+  writes after an `agentLibrary.save`, change, the write over an `edited`
+  block that `replace: true` allows included.
 
 Linking or unlinking a skill replaces and removes nothing of the agent's
 own, so it keeps nothing. When the backup cannot be kept, the file is not
@@ -5004,13 +5143,18 @@ into the history.
 - A restore that cannot be written is `agentProviders.restoreFailed`; files
   it already put back stay put back.
 - Before it puts the instruction file back, Core forgets what it last wrote
-  there. `instructions.state` then follows what the restored file holds and
-  is never `written`, and writing the library's instructions over restored
-  text needs `replace: true` again.
+  there and turns the agent's `enabled` off in the library, so the next
+  save does not write the block into the restored file again.
+  `unfollowed` is `true` when the agent followed the library until then,
+  and `false` when it did not, when the restore put back no instruction
+  file, or when `library.json` cannot be read as a library, which no save
+  can then replace. `instructions.state` then follows what the restored
+  file holds. Once the user turns following on again, the block goes after
+  the restored text, and a block in it that Lithe did not write is
+  `edited`.
 - The MCP servers and hooks the plugin reads from the restored files follow
-  them. Nothing of the library changes, including whether an agent follows
-  its instructions, nor the list of providers Lithe keeps or the keys a
-  plugin keeps; skill links stay as they are.
+  them. Nothing else of the library changes, nor the list of providers
+  Lithe keeps or the keys a plugin keeps; skill links stay as they are.
 
 The backups of `agentLibrary.apply`, `backup` in `agentLibrary.read` and
 restoring an agent without `providers` were added within `agents` 0, after
@@ -5028,18 +5172,28 @@ in `agentLibrary.read` offers no restore there.
   A file Core cannot read is `agentLibrary.unreadable`, one it cannot write
   `agentLibrary.writeFailed`.
 - A request before `agentLibrary.configure` is `agentLibrary.notConfigured`.
-  A `save` whose library breaks a rule above is `agentLibrary.invalidLibrary`,
-  its message naming the field. A backend that is not running is
+  A `save` whose library breaks a rule above, or an `import` that would make
+  the library break one, is `agentLibrary.invalidLibrary`, its message
+  naming the field. A backend that is not running is
   `agentLibrary.backendUnavailable`.
 - Changes never interleave: Core checks and replaces one file at a time,
   never while waiting for a backend.
 - Core logs plugin and agent IDs, categories, operations, counts, durations
-  and refusal codes, never names, commands, paths or text. Models and
-  providers log `agent.providers.read_finished`,
+  and refusal codes, never names, commands, paths or text. A library change
+  logs `agent.library.change_applied` or `agent.library.change_failed`
+  (refusal code), an import with the operation `import`; each agent a save
+  writes logs `agent.library.change_applied` with the operation `write`,
+  and each it skips or fails to write `agent.library.change_failed`. A file
+  the library no longer needs and cannot remove (a write's temporary file,
+  a staged copy, a partly imported skill, a backup baseline or history
+  entry), or a backup record it cannot put back after a failure, stays
+  where it is and logs `agent.library.cleanup_failed` with what it is and
+  the filesystem error category, never its path. Models and providers log `agent.providers.read_finished`,
   `agent.providers.read_failed`, `agent.providers.change_applied` and
   `agent.providers.change_failed` with the `op` only. A restore, of any
-  agent, logs `agent.providers.restore_applied` (file count and whether
-  later changes were discarded) or `agent.providers.restore_failed`
+  agent, logs `agent.providers.restore_applied` (file count, whether
+  later changes were discarded and whether the agent stopped following the
+  library) or `agent.providers.restore_failed`
   (refusal code). None of them carries a model, provider, URL, variable
   name, label, key or backup content.
 
