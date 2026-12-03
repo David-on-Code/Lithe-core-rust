@@ -20,7 +20,7 @@ use crate::events::{check_rate_limits, RateLimits, RateWindow, MAX_RATE_WINDOWS}
 use crate::{log, now_ms, Runtime};
 use lithe_agent_sessions::pricing::{call_cost, PriceTable};
 use lithe_agent_sessions::stats::{
-    call_speed, model_name, CallSelector, GroupBy, SpeedRanker, Summarizer,
+    call_speed, model_name, CallSelector, GroupBy, Overview, OverviewQuery, SpeedRanker, Summarizer,
 };
 use lithe_agent_sessions::{
     discover, ByteRange, CallEntry, CallFilter, ScanChunk, ScanOutput, SearchQuery, SessionFilter,
@@ -987,6 +987,8 @@ impl Records {
             search: Option<String>,
             #[serde(default)]
             detail: bool,
+            #[serde(default)]
+            overview: Option<OverviewQuery>,
         }
         let request: StatsRequest = crate::decode(payload)?;
         let group_by = parse_group_by(
@@ -1021,7 +1023,68 @@ impl Records {
             request.failed,
             request.search.as_deref(),
         )?;
-        let (summaries, speeds) = match allowed_agents(runtime, request.agents) {
+        let readable = allowed_agents(runtime, request.agents);
+        if let Some(calendar) = request.overview {
+            let split = split_by.ok_or_else(|| {
+                refusal(
+                    ErrorCode::InvalidRequest,
+                    "agentSessions.invalidSplit",
+                    "An overview requires splitBy.",
+                )
+            })?;
+            if !matches!(group_by, GroupBy::Day { .. } | GroupBy::Hour { .. }) {
+                return Err(refusal(
+                    ErrorCode::InvalidRequest,
+                    "agentSessions.invalidOverviewGroup",
+                    "An overview requires day or hour grouping.",
+                ));
+            }
+            if !request.detail {
+                return Err(refusal(
+                    ErrorCode::InvalidRequest,
+                    "agentSessions.invalidOverviewDetail",
+                    "An overview requires detail.",
+                ));
+            }
+            if !calendar.valid() {
+                return Err(refusal(
+                    ErrorCode::InvalidRequest,
+                    "agentSessions.invalidCalendar",
+                    "Supply valid offsets and chronologically ordered changes for the overview.",
+                ));
+            }
+            let result = if let Some(agents) = readable {
+                let reader = self.lock_reader();
+                let store = reader.as_ref().ok_or_else(not_configured)?;
+                let prices = self.prices.read().unwrap_or_else(PoisonError::into_inner);
+                store.usage_overview(
+                    &CallFilter {
+                        agents,
+                        session_id: request.session_id,
+                        since_ms: request.since_ms,
+                        until_ms: request.until_ms,
+                    },
+                    &selector,
+                    prices.as_ref(),
+                    group_by,
+                    split,
+                    &calendar,
+                )?
+            } else {
+                Overview::default()
+            };
+            if let Some(reason) = result.cache_warning {
+                log(
+                    "agent.records.usage_cache_failed",
+                    [("reason", json!(reason))],
+                );
+            }
+            return Ok(
+                json!({"summaries": result.summaries, "groups": result.groups,
+                "series": result.series, "rateLimits": self.rate_limit_entries(runtime)}),
+            );
+        }
+        let (summaries, speeds) = match readable {
             None => (json!([]), json!([])),
             Some(agents) => {
                 let filter = CallFilter {

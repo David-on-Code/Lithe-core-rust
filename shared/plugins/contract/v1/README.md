@@ -4228,6 +4228,29 @@ Lithe list, search and sum them without the CLI running:
     `firstToken {calls, averageMs}`, the mean wait for the first token over
     its successful calls that report one. Each is absent when no call of the
     group qualifies. Without `detail` neither is present.
+  - The desktop may request an overview in one read. With `groupBy: "day"`
+    or `"hour"`, `splitBy` and `detail: true`, pass
+    `overview: {todayMs, initialOffset, offsets?: [{atMs, seconds}]}`.
+    `todayMs` is today's local midnight in Unix milliseconds. Offsets are
+    seconds east of UTC (strictly between −86400 and 86400). Changes have
+    strictly increasing UTC instants, at most 4096. Supply the offset in effect
+    before the first change and every change covering the requested days.
+    The answer has `summaries` (the overall group), `groups` (by `splitBy`),
+    `series` (time buckets split by that same dimension), and `rateLimits`.
+    All three arrays respect the same readable agents, filters and database
+    snapshot. Empty arrays denote no matches. Hour alignment and exact
+    median rules are unchanged. This mode omits the separate speed ranking.
+    Day buckets follow the overview calendar, including offset transitions.
+    For hour buckets, `utcOffsetSeconds` supplies the alignment unless an explicit
+    `hourAnchorMs` is given. Equivalent cost totals may differ in their last
+    floating-point digits when daily subtotals are added together.
+    A missing or unknown split refuses with `agentSessions.invalidSplit`.
+    An otherwise valid grouping other than day or hour refuses with
+    `agentSessions.invalidOverviewGroup`, and missing or false detail with
+    `agentSessions.invalidOverviewDetail`. Invalid calendar offsets, ordering or
+    too many changes refuse with `agentSessions.invalidCalendar`.
+    Earlier Core versions reject `overview`.
+    This host command is separate from the plugin SDK method `agents/usage`.
   - All of this was added within `agents` 0. An older Core refuses `splitBy`,
     the filters and `detail` as unknown fields and the new group names as
     `agentSessions.invalidGroup`.
@@ -4367,7 +4390,9 @@ in `rate-limits.json` in the cache directory.
 under the agent's roots), `agentSessions.discoveryFailed`,
 `agentSessions.backendUnavailable`, `agentSessions.scanFailed`,
 `agentSessions.invalidScan`, `agentSessions.readFailed`,
-`agentSessions.invalidRead` and `agentSessions.invalidGroup`.
+`agentSessions.invalidRead`, `agentSessions.invalidGroup`, `agentSessions.invalidSplit`,
+`agentSessions.invalidOverviewGroup`, `agentSessions.invalidOverviewDetail` and
+`agentSessions.invalidCalendar`.
 
 ### Agent configuration
 
