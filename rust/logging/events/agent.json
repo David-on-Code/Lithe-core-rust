@@ -88,6 +88,36 @@
       "owner": "lithe-core"
     },
     {
+      "id": "agent.session.cleanup_failed",
+      "channel": "agent",
+      "level": "warn",
+      "message": "The agent CLI of a session that failed to start or ended did not exit and may still be running",
+      "fields": {
+        "plugin": {
+          "type": "id",
+          "required": true,
+          "description": "Validated plugin identity that declares the agent"
+        },
+        "agent": {
+          "type": "id",
+          "required": true,
+          "description": "Agent ID the plugin declares"
+        },
+        "session": {
+          "type": "id",
+          "required": true,
+          "description": "Opaque session ID Core assigned to the session"
+        },
+        "error": {
+          "type": "error",
+          "required": true,
+          "description": "Redacted process cleanup failure with its Core error code; never arguments or CLI output"
+        }
+      },
+      "rate": 60,
+      "owner": "lithe-core"
+    },
+    {
       "id": "agent.interaction.failed",
       "channel": "agent",
       "level": "error",
@@ -191,6 +221,26 @@
           "type": "token",
           "required": true,
           "description": "Invalid cached data or SQLite result category when publishing daily usage"
+        }
+      },
+      "rate": 60,
+      "owner": "lithe-core"
+    },
+    {
+      "id": "agent.records.rate_limits_save_failed",
+      "channel": "agent",
+      "level": "warn",
+      "message": "The agents' latest rate limits could not be saved; each comes back with its agent's next report",
+      "fields": {
+        "stage": {
+          "type": "token",
+          "required": true,
+          "description": "Step that failed: write (the new file) or rename (putting it in place)"
+        },
+        "error": {
+          "type": "error",
+          "required": true,
+          "description": "Filesystem error category, such as PermissionDenied; never a path or file content"
         }
       },
       "rate": 60,

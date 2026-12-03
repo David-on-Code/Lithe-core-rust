@@ -710,6 +710,19 @@ impl CallSelector {
     }
 }
 
+/// The calendar date and time, as `YYYY-MM-DD HH:MM`, of `at_ms` at a UTC
+/// offset in seconds (east is positive).
+pub fn civil_date_time(at_ms: i64, utc_offset_seconds: i32) -> String {
+    let local_ms = at_ms.saturating_add(i64::from(utc_offset_seconds) * 1000);
+    let minutes = local_ms.rem_euclid(MILLISECONDS_PER_DAY) / 60_000;
+    format!(
+        "{} {:02}:{:02}",
+        civil_date(at_ms, utc_offset_seconds),
+        minutes / 60,
+        minutes % 60
+    )
+}
+
 /// The calendar date, as `YYYY-MM-DD`, of `at_ms` at a UTC offset.
 pub(crate) fn civil_date(at_ms: i64, utc_offset_seconds: i32) -> String {
     let local_ms = at_ms.saturating_add(i64::from(utc_offset_seconds) * 1000);

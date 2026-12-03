@@ -240,6 +240,19 @@ pub static EVENTS: &[EventMetadata] = &[
         owner: "Lithe",
     },
     EventMetadata {
+        id: "agent.records.rate_limits_save_failed",
+        channel: "agent",
+        level: LogLevel::Warn,
+        message: "The agents' latest rate limits could not be saved; each comes back with its agent's next report",
+        fields: &[
+            FieldMetadata { name: "error", field_type: FieldType::Error, required: true, description: "Filesystem error category, such as PermissionDenied; never a path or file content", reason: None },
+            FieldMetadata { name: "stage", field_type: FieldType::Token, required: true, description: "Step that failed: write (the new file) or rename (putting it in place)", reason: None },
+        ],
+        span: None,
+        rate: 60,
+        owner: "lithe-core",
+    },
+    EventMetadata {
         id: "agent.records.removed",
         channel: "agent",
         level: LogLevel::Info,
@@ -303,6 +316,21 @@ pub static EVENTS: &[EventMetadata] = &[
         fields: &[
             FieldMetadata { name: "code", field_type: FieldType::Token, required: true, description: "Stable rejection code; the event content is never logged", reason: None },
             FieldMetadata { name: "plugin", field_type: FieldType::Id, required: true, description: "Validated plugin identity of the reporting backend", reason: None },
+        ],
+        span: None,
+        rate: 60,
+        owner: "lithe-core",
+    },
+    EventMetadata {
+        id: "agent.session.cleanup_failed",
+        channel: "agent",
+        level: LogLevel::Warn,
+        message: "The agent CLI of a session that failed to start or ended did not exit and may still be running",
+        fields: &[
+            FieldMetadata { name: "agent", field_type: FieldType::Id, required: true, description: "Agent ID the plugin declares", reason: None },
+            FieldMetadata { name: "error", field_type: FieldType::Error, required: true, description: "Redacted process cleanup failure with its Core error code; never arguments or CLI output", reason: None },
+            FieldMetadata { name: "plugin", field_type: FieldType::Id, required: true, description: "Validated plugin identity that declares the agent", reason: None },
+            FieldMetadata { name: "session", field_type: FieldType::Id, required: true, description: "Opaque session ID Core assigned to the session", reason: None },
         ],
         span: None,
         rate: 60,

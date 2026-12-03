@@ -16,7 +16,8 @@ use lithe_protocol::{CoreError, ErrorCode};
 use serde_json::{json, Value};
 
 use crate::model::{
-    ByteRange, CallRecord, IndexSpan, ScanChunk, ScanOutput, SessionMeta, SessionParser, Tokens,
+    ByteRange, CallRecord, IndexSpan, ScanChunk, ScanOutput, SessionMeta, SessionParser,
+    ThreadMeta, Tokens,
 };
 
 /// A directory removed when the test ends.
@@ -52,9 +53,9 @@ impl Drop for TempDir {
 }
 
 /// Parses the synthetic format: one JSON object per line, with a `type` of
-/// `session`, `use`, `call` or `text`. Calls and texts belong to the last
-/// `session` or `use` line, which the parser carries across chunks in its
-/// state.
+/// `session`, `use`, `call`, `text` or `thread`. Calls, texts and threads
+/// belong to the last `session` or `use` line, which the parser carries
+/// across chunks in its state.
 #[derive(Default)]
 pub(crate) struct LinesParser {
     /// Fails any chunk that contains this text.
@@ -149,6 +150,15 @@ impl SessionParser for LinesParser {
                     at_ms: value.get("at").and_then(Value::as_i64),
                     range,
                     text: text("text").expect("span text"),
+                }),
+                Some("thread") => output.threads.push(ThreadMeta {
+                    session_id: session.clone().expect("a session line first"),
+                    thread_id: text("id").expect("thread id"),
+                    parent_thread_id: text("parent"),
+                    kind: text("kind"),
+                    started_at_ms: value.get("at").and_then(Value::as_i64),
+                    updated_at_ms: value.get("updated").and_then(Value::as_i64),
+                    title_range: value.get("title").map(|_| range),
                 }),
                 _ => {}
             }

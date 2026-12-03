@@ -126,6 +126,9 @@ impl Runtime {
             "agentSessions.page" => self.records.page(self, payload),
             "agentSessions.stats" => self.records.stats(self, payload),
             "agentSessions.calls" => self.records.calls(self, payload),
+            "agentSessions.resume" => self.records.resume(self, payload),
+            "agentSessions.export" => self.records.export(self, payload),
+            "agentSessions.subagents" => self.records.subagents(self, payload),
             "agentLibrary.configure" => self.library.configure(payload),
             "agentLibrary.read" => self.library.read(self, payload),
             "agentLibrary.save" => self.library.save(self, payload),
@@ -205,8 +208,9 @@ pub(crate) fn now_ms() -> i64 {
         })
 }
 
-/// Records a catalog event. Logging only queues, so it is safe under locks;
-/// a refused fact is a defect of this crate's fields and is dropped.
+/// Records a catalog event. Logging only queues, so it is safe under locks.
+/// A refused fact is a defect of this crate's fields; it counts as dropped,
+/// so the next drain reports that a fact was lost.
 pub(crate) fn log<const N: usize>(event: &str, fields: [(&str, Value); N]) {
     log_fields(event, fields.into_iter());
 }
@@ -215,5 +219,7 @@ pub(crate) fn log_fields<'a>(event: &str, fields: impl Iterator<Item = (&'a str,
     let fields: BTreeMap<String, Value> = fields
         .map(|(name, value)| (name.to_string(), value))
         .collect();
-    let _ = lithe_diagnostics::core_events::record(event, fields, None);
+    if lithe_diagnostics::core_events::record(event, fields, None).is_err() {
+        lithe_diagnostics::core_events::note_dropped();
+    }
 }

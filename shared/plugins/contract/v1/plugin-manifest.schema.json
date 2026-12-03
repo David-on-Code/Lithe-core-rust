@@ -355,6 +355,39 @@
         }
       }
     },
+    "agentTerminal": {
+      "description": "The terminal form: fixed arguments that start a new session, and optionally the arguments that continue one recorded session. In resumeArguments every ${sessionID} is replaced by the session's ID, which Core accepts only when it is 1 to 256 ASCII letters, digits, '.', '_', ':' or '-' and does not start with '-'. ${sessionID} occurs at least once and no other template appears.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "arguments"
+      ],
+      "properties": {
+        "arguments": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "type": "string",
+            "maxLength": 4096,
+            "pattern": "^[^\\u0000]*(?![\\s\\S])"
+          }
+        },
+        "resumeArguments": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 64,
+          "items": {
+            "type": "string",
+            "maxLength": 4096,
+            "pattern": "^(?:[^\\u0000$]|\\$(?!\\{)|\\$\\{sessionID\\})*(?![\\s\\S])"
+          },
+          "contains": {
+            "type": "string",
+            "pattern": "\\$\\{sessionID\\}"
+          }
+        }
+      }
+    },
     "agent": {
       "description": "One agent command-line tool. It declares at least one of native, acp and terminal. native, sessionSources and the read and edit of configuration are served by the plugin backend and need the activation event onAgent:<id>.",
       "type": "object",
@@ -436,7 +469,7 @@
         },
         "terminal": {
           "description": "Runs the tool with these arguments in a host terminal: the CLI's own interactive interface.",
-          "$ref": "#/$defs/agentArguments"
+          "$ref": "#/$defs/agentTerminal"
         },
         "update": {
           "description": "Runs the tool with these arguments to update the CLI, after the user confirms the command line.",

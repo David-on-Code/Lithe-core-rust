@@ -23,7 +23,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -240,11 +240,15 @@ struct Launch {
 #[derive(Default)]
 struct RecordingLauncher {
     launches: Mutex<Vec<Launch>>,
+    /// Whether the CLIs it starts refuse to be cleaned up, as a CLI that
+    /// does not exit when stopped.
+    cleanup_blocked: AtomicBool,
 }
 
 impl LspProcessLauncher for RecordingLauncher {
     fn launch(&self, spec: LspProcessSpec) -> Result<LspProcessStreams, CoreError> {
         let server = Arc::new(ScriptedServer::new());
+        server.block_cleanup(self.cleanup_blocked.load(Ordering::Acquire));
         let launch = Launch {
             executable: spec.executable.clone(),
             arguments: spec.arguments.clone(),
@@ -1592,13 +1596,120 @@ fn a_session_whose_error_reader_cannot_start_ends_as_failed() {
 fn a_backend_that_stops_while_the_session_starts_ends_the_cli() {
     let harness = Harness::new("start-refused", ALL_GRANTS);
     harness.link.refuse(Some(AGENTS_DID_START));
-    assert_eq!(
-        harness.refused("agents.start", harness.start_payload()),
-        "agents.backendUnavailable"
-    );
+    let (refused, logs) = capture::run(false, || {
+        harness.refused("agents.start", harness.start_payload())
+    });
+    assert_eq!(refused, "agents.backendUnavailable");
     assert_eq!(harness.link.launch_count(), 1);
     assert!(harness.link.server(0).input_was_closed());
     assert!(harness.sessions().is_empty());
+    // The CLI exited, so nothing is left to report.
+    assert!(!logs
+        .iter()
+        .any(|log| log.event == "agent.session.cleanup_failed"));
+}
+
+#[test]
+fn a_cli_a_refused_start_cannot_stop_is_logged() {
+    let harness = Harness::new("start-cleanup", ALL_GRANTS);
+    harness.link.refuse(Some(AGENTS_DID_START));
+    harness
+        .link
+        .launcher
+        .cleanup_blocked
+        .store(true, Ordering::Release);
+    let (refused, logs) = capture::run(false, || {
+        harness.refused("agents.start", harness.start_payload())
+    });
+    assert_eq!(refused, "agents.backendUnavailable");
+    let cleanup = logs
+        .iter()
+        .find(|log| log.event == "agent.session.cleanup_failed")
+        .expect("the CLI left running is logged");
+    assert_eq!(cleanup.fields["plugin"], PLUGIN);
+    assert_eq!(cleanup.fields["agent"], AGENT);
+    assert_eq!(cleanup.fields["session"], "agent-1");
+    assert_eq!(cleanup.fields["error_code"], "process_failed");
+    assert_eq!(cleanup.fields["error_domain"], "core");
+    // The start's own failure is still logged once, with its reason.
+    let failed: Vec<_> = logs
+        .iter()
+        .filter(|log| log.event == "agent.session.start_failed")
+        .collect();
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].fields["reason"], "agents.backendUnavailable");
+}
+
+#[test]
+fn a_cli_an_ended_session_cannot_stop_is_logged() {
+    let harness = Harness::new("exit-cleanup", ALL_GRANTS);
+    harness
+        .link
+        .launcher
+        .cleanup_blocked
+        .store(true, Ordering::Release);
+    // Without its output thread the session ends while it starts, on this
+    // thread, where its logs can be captured.
+    crate::live::REFUSED_THREADS.with(|refused| refused.borrow_mut().push("agent-output"));
+    let (session, logs) = capture::run(false, || harness.start());
+    crate::live::REFUSED_THREADS.with(|refused| refused.borrow_mut().clear());
+    assert!(harness.sessions().is_empty());
+    let cleanup = logs
+        .iter()
+        .find(|log| log.event == "agent.session.cleanup_failed")
+        .expect("the CLI left running is logged");
+    assert_eq!(cleanup.fields["plugin"], PLUGIN);
+    assert_eq!(cleanup.fields["agent"], AGENT);
+    assert_eq!(cleanup.fields["session"], json!(session));
+    assert_eq!(cleanup.fields["error_code"], "process_failed");
+    let finished = logs
+        .iter()
+        .find(|log| log.event == "agent.session.finished")
+        .expect("the session's end is logged");
+    assert_eq!(finished.fields["reason"], "failed");
+}
+
+#[test]
+fn an_exit_the_backend_cannot_take_is_logged() {
+    let harness = Harness::new("exit-refused", ALL_GRANTS);
+    harness.link.refuse(Some(AGENTS_DID_EXIT));
+    // Without its output thread the session ends while it starts, on this
+    // thread, where its logs can be captured.
+    crate::live::REFUSED_THREADS.with(|refused| refused.borrow_mut().push("agent-output"));
+    let (session, logs) = capture::run(false, || harness.start());
+    crate::live::REFUSED_THREADS.with(|refused| refused.borrow_mut().clear());
+    assert!(harness.sessions().is_empty());
+    let failure = logs
+        .iter()
+        .find(|log| log.event == "agent.interaction.failed")
+        .expect("the exit the backend missed is logged");
+    assert_eq!(failure.fields["session"], json!(session));
+    assert_eq!(failure.fields["method"], AGENTS_DID_EXIT);
+    assert_eq!(failure.fields["code"], "agents.backendUnavailable");
+}
+
+#[test]
+fn rate_limits_that_cannot_be_saved_are_logged_and_still_served() {
+    let harness = Harness::new("rate-unsaved", ALL_GRANTS);
+    let session = harness.start();
+    // A directory where the file goes makes putting the new file in place fail.
+    let taken = harness.dir.path().join("cache").join("rate-limits.json");
+    fs::create_dir_all(taken.join("taken")).unwrap();
+    let (reported, logs) = capture::run(false, || {
+        harness.report(
+            &session,
+            json!([{ "kind": "rateLimits", "windows": [{ "id": "5h", "usedPercent": 25.0 }] }]),
+        )
+    });
+    reported.expect("the report is taken");
+    let failure = logs
+        .iter()
+        .find(|log| log.event == "agent.records.rate_limits_save_failed")
+        .expect("the lost save is logged");
+    assert_eq!(failure.fields["stage"], "rename");
+    assert_eq!(failure.fields["error_domain"], "io");
+    let stats = harness.run("agentSessions.stats", json!({ "groupBy": "agent" }));
+    assert_eq!(stats["rateLimits"][0]["windows"][0]["usedPercent"], 25.0);
 }
 
 fn write_session_file(harness: &Harness, now: i64) -> PathBuf {
@@ -2396,6 +2507,7 @@ fn chunk_lines_keep_byte_offsets_and_text_lines_drop_line_breaks() {
 
 mod library;
 mod providers;
+mod sessions;
 
 #[test]
 fn turn_interaction_follows_the_shared_application_fixture() {

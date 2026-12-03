@@ -13,19 +13,24 @@
 //! writer syncs and forgets, the reader lists, searches, reads and sums. The
 //! writer lock is held across calls to plugin backends; nothing a backend can
 //! ask for while it is called takes that lock.
+//!
+//! Nothing here writes an agent's session files: Core only reads them, and
+//! the resume command, the Markdown export and the subagent usage are made
+//! from those readings and the cache.
 
 use crate::backend::BackendLink;
 use crate::catalog::{record_key, split_record_key, CatalogAgent};
 use crate::events::{check_rate_limits, RateLimits, RateWindow, MAX_RATE_WINDOWS};
 use crate::{log, now_ms, Runtime};
+use lithe_agent_sessions::folder_category;
 use lithe_agent_sessions::pricing::{call_cost, PriceTable};
 use lithe_agent_sessions::stats::{
     call_speed, model_name, CallSelector, GroupBy, Overview, OverviewQuery, SpeedRanker, Summarizer,
 };
 use lithe_agent_sessions::{
-    discover, ByteRange, CallEntry, CallFilter, ScanChunk, ScanOutput, SearchQuery, SessionFilter,
-    SessionOrder, SessionParser, SessionSource, SessionStore, MAX_FILTER_DIRECTORIES,
-    MAX_READ_BYTES, MAX_SEARCH_HITS, MAX_SESSIONS_PAGE,
+    discover, ByteRange, CallEntry, CallFilter, ScanChunk, ScanOutput, SearchQuery, SessionEntry,
+    SessionFilter, SessionOrder, SessionParser, SessionSource, SessionStore,
+    MAX_FILTER_DIRECTORIES, MAX_READ_BYTES, MAX_SEARCH_HITS, MAX_SESSIONS_PAGE,
 };
 use lithe_lsp_engine::agent_host::AgentHostFailure;
 use lithe_plugin_agents::SessionSourceDeclaration;
@@ -81,6 +86,11 @@ const MAX_RATE_FILE_BYTES: u64 = 1024 * 1024;
 const RATE_FILE: &str = "rate-limits.json";
 
 const MILLISECONDS_PER_DAY: i64 = 86_400_000;
+
+mod export;
+mod resume;
+mod snippets;
+mod subagents;
 
 /// Where the cache is and what the session roots resolve against.
 #[derive(Debug, Clone)]
@@ -508,6 +518,7 @@ impl Records {
             }
         }
 
+        let mut declared: BTreeMap<&str, Option<CatalogAgent>> = BTreeMap::new();
         let sessions: Vec<Value> = entries
             .iter()
             .zip(titles)
@@ -517,11 +528,24 @@ impl Records {
                 if let Some(title) = title {
                     value["title"] = json!(title);
                 }
+                let agent = declared
+                    .entry(entry.agent.as_str())
+                    .or_insert_with(|| runtime.catalog.find_key(&entry.agent));
+                value["resumable"] = json!(agent
+                    .as_ref()
+                    .is_some_and(|agent| resume::resumable(agent, &entry.session_id)));
                 value
             })
             .collect();
         let mut answer = json!({ "sessions": sessions });
-        if let Some(counts) = counts {
+        if let Some(mut counts) = counts {
+            let home = self.config().map(|config| config.user_home);
+            for group in &mut counts.groups {
+                group.category = group
+                    .cwd
+                    .as_deref()
+                    .and_then(|cwd| folder_category(cwd, home.as_deref()));
+            }
             answer["total"] = json!(counts.total);
             answer["groups"] = serde_json::to_value(&counts.groups).unwrap_or_else(|_| json!([]));
             answer["groupsTruncated"] = json!(counts.groups_truncated);
@@ -530,7 +554,8 @@ impl Records {
     }
 
     /// `agentSessions.search`: where the readable agents' sessions contain
-    /// the words of a query. The host reads the hits it shows.
+    /// the words of a query, and with `snippets` a piece of each hit's text
+    /// with the words marked.
     pub fn search(&self, runtime: &Runtime, payload: Value) -> Result<Value, CoreError> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -542,6 +567,8 @@ impl Records {
             session_id: Option<String>,
             #[serde(default)]
             limit: Option<usize>,
+            #[serde(default)]
+            snippets: bool,
         }
         let request: SearchRequest = crate::decode(payload)?;
         let Some(agents) = allowed_agents(runtime, request.agents) else {
@@ -551,17 +578,28 @@ impl Records {
             let reader = self.lock_reader();
             let store = reader.as_ref().ok_or_else(not_configured)?;
             store.search(&SearchQuery {
-                text: request.text,
+                text: request.text.clone(),
                 agents,
                 session_id: request.session_id,
                 limit: request.limit.unwrap_or(50).clamp(1, MAX_SEARCH_HITS),
             })?
         };
+        let mut snippets = if request.snippets {
+            self.snippets(runtime, &hits, &request.text)
+        } else {
+            Vec::new()
+        };
+        snippets.resize(hits.len(), None);
         let hits: Vec<Value> = hits
             .iter()
-            .map(|hit| {
+            .zip(snippets)
+            .map(|(hit, snippet)| {
                 let mut value = serde_json::to_value(hit).unwrap_or_else(|_| json!({}));
                 add_agent_ids(&mut value, &hit.agent);
+                if let Some(snippet) = snippet {
+                    value["snippet"] = json!(snippet.text);
+                    value["snippetMatches"] = json!(snippet.matches);
+                }
                 value
             })
             .collect();
@@ -582,14 +620,7 @@ impl Records {
         }
         let request: ReadRequest = crate::decode(payload)?;
         let config = self.config().ok_or_else(not_configured)?;
-        let (plugin_id, agent_id) = split_record_key(&request.agent).ok_or_else(|| {
-            refusal(
-                ErrorCode::InvalidRequest,
-                "agentSessions.unknownAgent",
-                "No installed plugin declares this agent.",
-            )
-        })?;
-        let agent = readable_agent(runtime, plugin_id, agent_id)?;
+        let agent = readable_key(runtime, &request.agent)?;
         let sources = rooted_sources(&agent, &config);
         let source = source_index(&sources, Path::new(&request.path)).ok_or_else(|| {
             refusal(
@@ -688,8 +719,7 @@ impl Records {
         }
         let before = request.direction == "before";
         let config = self.config().ok_or_else(not_configured)?;
-        let (plugin_id, agent_id) = split_record_key(&request.agent).ok_or_else(invalid)?;
-        let agent = readable_agent(runtime, plugin_id, agent_id)?;
+        let agent = readable_key(runtime, &request.agent)?;
         let sources = rooted_sources(&agent, &config);
         let source = source_index(&sources, Path::new(&request.path)).ok_or_else(|| {
             refusal(
@@ -804,37 +834,8 @@ impl Records {
             }
             span = (span * 4).min(MAX_READ_BYTES);
         };
-        // Small batches keep a backend's encoded answer below its function limit.
         // Accept batches atomically, so no message can be skipped at a page boundary.
-        // A line that would push a nonempty batch past the threshold starts its own batch,
-        // so a long line is never combined with the short lines around it.
-        let mut groups = Vec::new();
-        let mut group_start = 0;
-        let mut line_start = 0;
-        let mut lines = 0;
-        let ends = bytes
-            .iter()
-            .enumerate()
-            .filter(|(_, byte)| **byte == b'\n')
-            .map(|(index, _)| index + 1)
-            .chain((whole_lines(&bytes) < bytes.len()).then_some(bytes.len()));
-        for end in ends {
-            if group_start < line_start && end - group_start > RECORD_BATCH_BYTES {
-                groups.push((group_start, line_start));
-                group_start = line_start;
-                lines = 0;
-            }
-            lines += 1;
-            if end - group_start >= RECORD_BATCH_BYTES || lines >= RECORD_BATCH_LINES {
-                groups.push((group_start, end));
-                group_start = end;
-                lines = 0;
-            }
-            line_start = end;
-        }
-        if group_start < bytes.len() {
-            groups.push((group_start, bytes.len()));
-        }
+        let mut groups = line_batches(&bytes);
         // Work from the cursor outwards. Splitting a group below keeps the cursor at
         // a real source-line boundary so the adjacent page can be read in either direction.
         if !before {
@@ -942,7 +943,7 @@ impl Records {
                 return Err(invalid());
             }
             // The catalog may have changed while the backend read the file.
-            readable_agent(runtime, plugin_id, agent_id)?;
+            readable_key(runtime, &request.agent)?;
             let restart = view.page(
                 target.ticket,
                 (low, high, before),
@@ -1382,11 +1383,24 @@ impl Records {
         let Ok(bytes) = serde_json::to_vec(&file) else {
             return;
         };
-        // Best effort: a lost snapshot comes back with the agent's next report.
+        // A lost snapshot comes back with the agent's next report, so a
+        // failure is logged and nothing else. A partial file left behind is
+        // overwritten by the next save.
         let path = config.cache_directory.join(RATE_FILE);
         let partial = config.cache_directory.join(format!("{RATE_FILE}.partial"));
-        if fs::write(&partial, bytes).is_ok() {
-            let _ = fs::rename(&partial, &path);
+        let saved = fs::write(&partial, bytes)
+            .map_err(|error| ("write", error))
+            .and_then(|()| fs::rename(&partial, &path).map_err(|error| ("rename", error)));
+        if let Err((stage, error)) = saved {
+            log(
+                "agent.records.rate_limits_save_failed",
+                [
+                    ("stage", json!(stage)),
+                    ("error", json!("The rate limits could not be saved")),
+                    ("error_code", json!(format!("{:?}", error.kind()))),
+                    ("error_domain", json!("io")),
+                ],
+            );
         }
     }
 }
@@ -1429,19 +1443,33 @@ struct AgentRequest {
     agent_id: String,
 }
 
+/// `agentSessions.unknownAgent`, always with [`ErrorCode::EntryNotFound`],
+/// whether the key is malformed or names an agent no plugin declares.
+fn unknown_agent() -> CoreError {
+    refusal(
+        ErrorCode::EntryNotFound,
+        "agentSessions.unknownAgent",
+        "No installed plugin declares this agent.",
+    )
+}
+
+/// The agent a record key `<pluginID>/<agentID>` names, when the user lets
+/// Lithe read its sessions.
+fn readable_key(runtime: &Runtime, key: &str) -> Result<CatalogAgent, CoreError> {
+    let (plugin_id, agent_id) = split_record_key(key).ok_or_else(unknown_agent)?;
+    readable_agent(runtime, plugin_id, agent_id)
+}
+
 /// The agent, when the user lets Lithe read its sessions.
 fn readable_agent(
     runtime: &Runtime,
     plugin_id: &str,
     agent_id: &str,
 ) -> Result<CatalogAgent, CoreError> {
-    let agent = runtime.catalog.find(plugin_id, agent_id).ok_or_else(|| {
-        refusal(
-            ErrorCode::EntryNotFound,
-            "agentSessions.unknownAgent",
-            "No installed plugin declares this agent.",
-        )
-    })?;
+    let agent = runtime
+        .catalog
+        .find(plugin_id, agent_id)
+        .ok_or_else(unknown_agent)?;
     if !agent.may_read_sessions {
         return Err(refusal(
             ErrorCode::PermissionDenied,
@@ -1662,6 +1690,62 @@ fn backend_for(
                 "The agent plugin's backend is not running.",
             )
         })
+}
+
+/// The byte ranges of `bytes` to read with one `read` call each, in order.
+/// Small batches keep a backend's encoded answer below its function limit. A
+/// line that would push a nonempty batch past the threshold starts its own
+/// batch, so a long line is never combined with the short lines around it.
+fn line_batches(bytes: &[u8]) -> Vec<(usize, usize)> {
+    let mut groups = Vec::new();
+    let mut group_start = 0;
+    let mut line_start = 0;
+    let mut lines = 0;
+    let ends = bytes
+        .iter()
+        .enumerate()
+        .filter(|(_, byte)| **byte == b'\n')
+        .map(|(index, _)| index + 1)
+        .chain((whole_lines(bytes) < bytes.len()).then_some(bytes.len()));
+    for end in ends {
+        if group_start < line_start && end - group_start > RECORD_BATCH_BYTES {
+            groups.push((group_start, line_start));
+            group_start = line_start;
+            lines = 0;
+        }
+        lines += 1;
+        if end - group_start >= RECORD_BATCH_BYTES || lines >= RECORD_BATCH_LINES {
+            groups.push((group_start, end));
+            group_start = end;
+            lines = 0;
+        }
+        line_start = end;
+    }
+    if group_start < bytes.len() {
+        groups.push((group_start, bytes.len()));
+    }
+    groups
+}
+
+/// The listed session `session_id` of the agent with record key `agent`.
+fn find_session(
+    store: &SessionStore,
+    agent: &str,
+    session_id: &str,
+) -> Result<SessionEntry, CoreError> {
+    let filter = SessionFilter {
+        agents: vec![agent.to_owned()],
+        session_id: Some(session_id.to_owned()),
+        limit: 1,
+        ..SessionFilter::default()
+    };
+    store.sessions(&filter)?.into_iter().next().ok_or_else(|| {
+        refusal(
+            ErrorCode::EntryNotFound,
+            "agentSessions.unknownSession",
+            "The session records hold no session with this ID.",
+        )
+    })
 }
 
 /// How many of `bytes`, which end inside a line, make whole lines: up to the
@@ -2004,11 +2088,15 @@ impl SessionParser for PluginParser<'_> {
                 "The file is not in a session directory of the agent.",
             ));
         };
+        // `threads` asks for the subagent threads the lines describe; older
+        // Cores reject them in the answer, so a backend sends them only when
+        // asked.
         let mut params = json!({
             "agentID": self.agent_id,
             "sourceID": route.source.id,
             "path": chunk.path.to_string_lossy(),
             "lines": chunk_lines(chunk.offset, chunk.bytes),
+            "threads": true,
         });
         if let Some(state) = chunk.state {
             params["state"] = state.clone();

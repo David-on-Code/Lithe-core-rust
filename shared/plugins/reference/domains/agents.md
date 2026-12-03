@@ -23,7 +23,7 @@
 | 形式 | 谁做什么 |
 | --- | --- |
 | `native` | Core 调用后端函数拿到命令行（只能是 `{executable: {kind: "tool", tool}, arguments}`，不能带环境变量），自己启动 CLI；CLI 的标准输出经 `lithe/host/agents/didOutput` 交给后端，后端用 `lithe/host/agents/report` 报告会话事件，用 `lithe/host/agents/write` 写 CLI 的标准输入；后端报告的 `configOptions`（模型、推理等级、模式）由用户在宿主里切换，经 `lithe/host/agents/didSetConfigOption` 交回后端；提示可以带用户选择、粘贴或拖入的文件、文件夹和图片：Core 像 ACP 客户端一样只传路径、不限大小，按文件开头字节把 Agent 在 `native.imageTypes` 里声明的类型当作图片，其余都当作文件链接，经 `lithe/host/agents/didPrompt` 的 `attachments` 交给后端；后端把图片按 CLI 自己的格式传给它，把文件链接以 `[@名称](file:///…)` 写进提示正文 |
-| `terminal` | 宿主在终端里用声明的参数运行 CLI，用的是 CLI 自己的交互界面 |
+| `terminal` | 宿主在终端里用声明的参数运行 CLI，用的是 CLI 自己的交互界面；可选的 `resumeArguments` 声明怎样继续一条已记录的会话（参数里的 `${sessionID}` 换成会话 ID） |
 | `acp` | 版本 0 只校验、列入审查和目录，不运行 Agent Client Protocol 客户端；只提供 ACP 的 Agent 应同时声明 `terminal` |
 | `update` | 用户确认命令行后，用声明的参数运行 CLI 的自更新命令 |
 
@@ -45,6 +45,12 @@ Core 区分三种输入：默认 `send` 在空闲且队列为空时开始新轮�
 - Core 缓存记录，负责列表、全文搜索和统计；缓存不存正文，可以删除重建。
 - `lithe/host/agents/usage` 按小时、天、Agent 或模型汇总用户已开启记录的 Agent 的用量，并带上最近的额度窗口。它只给数字和模型名，不含对话正文、标题、会话 ID 或工作目录，适合做跨 Agent 的统计和额度面板。
 - `agentSessions.calls` 按时间倒序分页列出 `scan` 报告的每一次调用，带所属 Agent 和调用本身（模型、令牌数等），以及 Core 算出的费用、缓存命中率和速度，供用量页的请求列表和详情使用；不含正文。
+- 在终端继续一条会话：插件在 `terminal.resumeArguments` 里声明恢复参数（如 `["--resume", "${sessionID}"]`），列表里的会话带 `resumable`。宿主调用 `agentSessions.resume` 拿到参数、工作目录和按 POSIX shell 或 PowerShell 转义好的可复制命令行，再用已有的终端形式运行；需要 `agents.run`。Core 只接受由字母、数字和 `.`、`_`、`:`、`-` 组成、不以 `-` 开头的会话 ID，会话文件里的 ID 不会变成 CLI 选项或 shell 语法。
+- `agentSessions.export` 把一条会话导出为 Markdown：用户消息、回复、每次工具调用一行和时间，不含思考和工具输出；`maxBytes` 限制大小，`keep` 选择保留开头还是结尾。标题、表头和省略提示等文字全部由宿主在必填的 `labels` 里按界面语言传入，Core 不带默认文字。换一个 Agent 继续时，宿主导出（保留结尾），用 `agents.start` 启动另一个 Agent，再用第一条 `agents.prompt` 把内容发过去。
+- 子代理明细：插件的 `scan` 在请求带 `threads: true` 时报告 `threads`（子代理的线程 ID、上级线程、类型、开始时间和任务所在的范围），调用用 `threadID` 指明所属线程。`agentSessions.subagents` 把两者合起来，给出每个子代理的调用和用量；插件什么都不报告时返回空列表。Core 不认识任何 Agent 的子代理格式。
+- 列表的 `counts` 给每个目录分组标出 `category`：磁盘或共享的根目录（`root`）、临时目录（`temporary`，macOS、Linux、Windows 的临时目录规则都适用）、主目录下以 `.` 开头的隐藏文件夹（`hidden`），供宿主把它们归到“其他文件夹”。
+- `agentSessions.search` 带 `snippets: true` 时，每个命中带 `snippet`（第一个命中词前 36 个字符到后 120 个字符，截断处加 `…`）和 `snippetMatches`（片段内命中词的 UTF-8 字节区间，多词、不分大小写、重叠合并），匹配规则与搜索索引一致；超过读取上限的命中不带片段，不报错。
+- 以上操作对 Agent 的会话文件都只读：Core 不删除、不移动、不改写它们。
 - 连续浏览正文用 `agentSessions.page`，按返回的字节边界向前或向后读取。恢复会话前先同步并固定 `readBytes`，历史与新的会话事件分别保存，避免把旧提示误当成新轮次。Core 向普通 `read` 函数传 `messageIDs: true` 时，插件可返回稳定的消息 `id` 来识别同一消息的镜像；省略或为 `false` 时不得返回 `id`，保证旧 Core 仍接受原来的结果。没有稳定标识的格式省略 `id`，不按文本去重。四语 SDK 的普通 JSON 函数处理器直接支持这个可选参数。参见 [读取样例](../../contract/v1/fixtures/agents/record-read.json)。
 
 ### 资源库：指令、技能、MCP 服务器与 Hooks
@@ -125,6 +131,7 @@ Core 替换 Agent 的任何一个文件之前，都先把它备份到资源库�
 | [`agents/terminal-agent.plugin.json`](../../contract/v1/fixtures/agents/terminal-agent.plugin.json) | 只有终端形式、不需要后端的 Agent |
 | [`manifest/invalid-manifests.json`](../../contract/v1/fixtures/manifest/invalid-manifests.json) | 以这两个清单为基础的拒绝用例 |
 | [`agents/native-session.json`](../../contract/v1/fixtures/agents/native-session.json) | 原生会话通知和每个会话的处理器依次收到的调用、启动或提示失败时报告的 `turnEnded`、`agents` 宿主方法的请求；四个 SDK 的测试都用它 |
+| [`folder-categories-v1.json`](../../../../rust/fixtures/agents/folder-categories-v1.json) | 会话目录分组 `category` 的用例：macOS、Linux 和 Windows 三种路径形式的根目录、临时目录和隐藏文件夹 |
 
 ---
 
@@ -149,7 +156,7 @@ A plugin can connect an agent command-line tool that the user installed and sign
 | Form | Who does what |
 | --- | --- |
 | `native` | Core calls a backend function for the command line (only `{executable: {kind: "tool", tool}, arguments}`, no environment variables) and starts the CLI itself. The CLI's standard output reaches the backend through `lithe/host/agents/didOutput`; the backend reports session events with `lithe/host/agents/report` and writes the CLI's standard input with `lithe/host/agents/write`. The user switches the `configOptions` the backend reports (model, reasoning level, mode) in the host, and the choice reaches the backend through `lithe/host/agents/didSetConfigOption`. A prompt can carry the files, folders and images the user picked, pasted or dropped: like an ACP client, Core hands paths, not bytes, with no size limit, describes a file of a type the agent declares in `native.imageTypes` as an image and every other attachment as a file link, and hands them to the backend in the `attachments` of `lithe/host/agents/didPrompt`; the backend passes images to the CLI in its own form and names file links in the prompt text as `[@name](file:///…)` |
-| `terminal` | The host runs the CLI with the declared arguments in a terminal: the CLI's own interactive interface |
+| `terminal` | The host runs the CLI with the declared arguments in a terminal: the CLI's own interactive interface. The optional `resumeArguments` declare how to continue a recorded session (`${sessionID}` in them becomes the session's ID) |
 | `acp` | Version 0 validates it and lists it in the review and the catalog, but runs no Agent Client Protocol client; an agent that offers only ACP should also declare `terminal` |
 | `update` | After the user confirms the command line, runs the CLI's self-update command with the declared arguments |
 
@@ -190,6 +197,12 @@ and the [shared Core/desktop fixture](../../../../rust/fixtures/agents/turn-inte
 - Core caches the records and answers lists, full-text search, and statistics. The cache stores no message text and can be deleted and rebuilt.
 - `lithe/host/agents/usage` sums the usage of the agents whose records the user enabled, by hour, day, agent, or model, with the latest quota windows. It carries only numbers and model names, never conversation text, titles, session IDs, or working directories, so it suits cross-agent statistics and quota panels.
 - `agentSessions.calls` pages through every call `scan` reported, most recent first, with its agent and the call itself (model, tokens and so on), plus the cost, cache hit rate and speed Core derives, for the request list and details of a usage page. It carries no message text.
+- To continue a session in the terminal, a plugin declares `terminal.resumeArguments` (for example `["--resume", "${sessionID}"]`), and listed sessions carry `resumable`. The host calls `agentSessions.resume` for the arguments, the working directory and a command line to copy, quoted for a POSIX shell or PowerShell, then runs them through its existing terminal form; it needs `agents.run`. Core accepts only session IDs of letters, digits, `.`, `_`, `:` and `-` that do not start with `-`, so an ID from a session file never becomes a CLI option or shell syntax.
+- `agentSessions.export` exports a session as Markdown: the user's messages, the replies, one line per tool call and their times, without thoughts or tool output. `maxBytes` bounds it and `keep` keeps the start or the end. The host passes every word it shows, such as headings, header names and the omission line, in the required `labels`, in the interface language; Core has no default text. To continue with another agent, a host exports (keeping the end), starts the other agent with `agents.start` and sends the text in its first `agents.prompt`.
+- Subagents: when the request has `threads: true`, the plugin's `scan` reports `threads` (each subagent's thread ID, parent thread, kind, start and the range of its task), and calls name their thread in `threadID`. `agentSessions.subagents` joins the two and gives each subagent's calls and usage; a plugin that reports neither gives an empty list. Core knows no agent's subagent format.
+- With `counts`, each directory group of the list carries `category`: the root of a disk or share (`root`), a temporary directory (`temporary`, by the rules of macOS, Linux and Windows alike) or a hidden folder starting with `.` below a home (`hidden`), so the host can fold them under "other folders".
+- With `snippets: true`, each hit of `agentSessions.search` carries `snippet` (36 characters before the first match to 120 after it, with `…` where cut) and `snippetMatches` (UTF-8 byte ranges of the matched words in the snippet, every word, ignoring case, overlaps merged), matched by the search index's own rules; a hit beyond the read bound has no snippet and nothing fails.
+- All of these only read the agent's session files: Core never deletes, moves or rewrites them.
 
 ### The library: instructions, skills, MCP servers and hooks
 
@@ -269,6 +282,7 @@ Before Core replaces any of an agent's files, it backs the file up under `backup
 | [`agents/terminal-agent.plugin.json`](../../contract/v1/fixtures/agents/terminal-agent.plugin.json) | A terminal-only agent without a backend |
 | [`manifest/invalid-manifests.json`](../../contract/v1/fixtures/manifest/invalid-manifests.json) | Rejection cases built on these two manifests |
 | [`agents/native-session.json`](../../contract/v1/fixtures/agents/native-session.json) | Native-session notifications with the calls each session's handler receives, the `turnEnded` reports of failed starts and prompts, and the `agents` host method requests; all four SDKs test against it |
+| [`folder-categories-v1.json`](../../../../rust/fixtures/agents/folder-categories-v1.json) | Cases of the `category` of a session directory group: roots, temporary directories and hidden folders in macOS, Linux and Windows path forms |
 
 ### 停止竞争和事件恢复
 

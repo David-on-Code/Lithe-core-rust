@@ -266,6 +266,14 @@ pub enum AgentsCommand {
     RecordsStats,
     /// Lists a page of recorded calls, most recent first (`agentSessions.calls`).
     RecordsCalls,
+    /// Builds the arguments and command line that continue a recorded session
+    /// in the agent's terminal form (`agentSessions.resume`).
+    RecordsResume,
+    /// Exports a recorded session as bounded Markdown (`agentSessions.export`).
+    RecordsExport,
+    /// Lists a recorded session's subagents with their calls and usage
+    /// (`agentSessions.subagents`).
+    RecordsSubagents,
     /// Opens the agent library directory (`agentLibrary.configure`).
     LibraryConfigure,
     /// Reads the library and what each agent's configuration holds (`agentLibrary.read`).
@@ -312,6 +320,9 @@ impl AgentsCommand {
             Self::RecordsPage => "agentSessions.page",
             Self::RecordsStats => "agentSessions.stats",
             Self::RecordsCalls => "agentSessions.calls",
+            Self::RecordsResume => "agentSessions.resume",
+            Self::RecordsExport => "agentSessions.export",
+            Self::RecordsSubagents => "agentSessions.subagents",
             Self::LibraryConfigure => "agentLibrary.configure",
             Self::LibraryRead => "agentLibrary.read",
             Self::LibrarySave => "agentLibrary.save",
@@ -1335,6 +1346,9 @@ impl CoreCommand {
             "agentSessions.page" => Some(Self::Agents(AgentsCommand::RecordsPage)),
             "agentSessions.stats" => Some(Self::Agents(AgentsCommand::RecordsStats)),
             "agentSessions.calls" => Some(Self::Agents(AgentsCommand::RecordsCalls)),
+            "agentSessions.resume" => Some(Self::Agents(AgentsCommand::RecordsResume)),
+            "agentSessions.export" => Some(Self::Agents(AgentsCommand::RecordsExport)),
+            "agentSessions.subagents" => Some(Self::Agents(AgentsCommand::RecordsSubagents)),
             "agentLibrary.configure" => Some(Self::Agents(AgentsCommand::LibraryConfigure)),
             "agentLibrary.read" => Some(Self::Agents(AgentsCommand::LibraryRead)),
             "agentLibrary.save" => Some(Self::Agents(AgentsCommand::LibrarySave)),

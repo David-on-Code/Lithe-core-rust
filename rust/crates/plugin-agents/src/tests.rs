@@ -507,3 +507,84 @@ fn providers_are_consistent_with_files_and_operations() {
     let unknown = with_providers(json!({ "read": "providers.read", "secrets": true }));
     assert!(serde_json::from_value::<AgentDeclaration>(unknown).is_err());
 }
+
+/// `terminal.resumeArguments` names the session once with the only template
+/// it takes; the review lists it with the placeholder, and Core substitutes
+/// only IDs that are safe as one argument.
+#[test]
+fn resume_arguments_name_the_session_and_reach_the_review() {
+    let mut value = sample();
+    value["terminal"]["resumeArguments"] =
+        json!(["--resume", "${sessionID}", "--session=${sessionID}"]);
+    let mut agents = [agent(value.clone())];
+    check(&mut agents, true).expect("resume arguments validate");
+    let terminal = programs(&agents[0])
+        .into_iter()
+        .find(|program| program["form"] == "terminal")
+        .expect("the terminal form is reviewed");
+    assert_eq!(
+        terminal["resumeArguments"],
+        json!(["--resume", "${sessionID}", "--session=${sessionID}"])
+    );
+    assert_eq!(
+        resume_arguments(&agents[0], "0a1b-2c:3d.e_f"),
+        Some(vec![
+            "--resume".to_string(),
+            "0a1b-2c:3d.e_f".to_string(),
+            "--session=0a1b-2c:3d.e_f".to_string()
+        ])
+    );
+    // An ID that a shell would split or expand, or a CLI would read as an
+    // option, is never put on a command line.
+    for unsafe_id in [
+        "",
+        "-rf",
+        "a b",
+        "a;b",
+        "$(id)",
+        "a'b",
+        "a\"b",
+        "a\nb",
+        "a%PATH%",
+        "a`b",
+        "é",
+        &"a".repeat(257),
+    ] {
+        assert_eq!(
+            resume_arguments(&agents[0], unsafe_id),
+            None,
+            "{unsafe_id:?}"
+        );
+    }
+
+    // Without the declaration nothing is resumable, and the review has no
+    // resume arguments.
+    let plain = [agent(sample())];
+    assert_eq!(resume_arguments(&plain[0], "s1"), None);
+    assert!(programs(&plain[0])
+        .iter()
+        .all(|program| program.get("resumeArguments").is_none()));
+
+    for (arguments, why) in [
+        (json!(["--resume"]), "no placeholder"),
+        (
+            json!(["--resume", "${sessionId}"]),
+            "a misspelt placeholder",
+        ),
+        (
+            json!(["--cwd", "${cwd}", "${sessionID}"]),
+            "another template",
+        ),
+        (json!(["${sessionID}", "a\u{0}b"]), "NUL"),
+        (json!(vec!["${sessionID}"; 65]), "too many arguments"),
+        (json!([]), "empty"),
+    ] {
+        let mut value = sample();
+        value["terminal"]["resumeArguments"] = arguments;
+        assert_eq!(
+            rejected_field(value, true),
+            "agents[0].terminal.resumeArguments",
+            "{why}"
+        );
+    }
+}
