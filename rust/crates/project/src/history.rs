@@ -370,6 +370,55 @@ struct StoredEntry {
 
 /// Records a snapshot unless the path is hidden, unchanged, or too large.
 pub fn record(request: HistoryRecordRequest) -> Result<Option<HistoryEntryResponse>, CoreError> {
+    record_with(request, &mut StorageCheck::default())
+}
+
+/// How a write that would cross the storage cap proves that eviction can reclaim the space.
+///
+/// A single record walks every stored entry each time. A batch defers eviction to its end, so
+/// after the first walk it keeps the bytes eviction cannot reclaim: batch writes add only
+/// snapshots, which are reclaimable, so that amount stays the same for the rest of the batch.
+#[derive(Default)]
+struct StorageCheck {
+    batch: bool,
+    unreclaimable: Option<u64>,
+}
+
+impl StorageCheck {
+    fn batch() -> Self {
+        Self {
+            batch: true,
+            unreclaimable: None,
+        }
+    }
+
+    fn ensure(&mut self, storage: &Path, limit: u64, usage: u64) -> Result<(), CoreError> {
+        let unreclaimable = match self.unreclaimable {
+            Some(value) => value,
+            None => {
+                let recoverable: u64 = all_entries(storage)
+                    .iter()
+                    .map(|entry| entry_allocated_bytes(storage, entry))
+                    .sum();
+                let value = usage.saturating_sub(recoverable);
+                if self.batch {
+                    self.unreclaimable = Some(value);
+                }
+                value
+            }
+        };
+        // Never sacrifice valid snapshots for bytes that eviction cannot reclaim.
+        if unreclaimable > limit {
+            return Err(unrecognized_storage());
+        }
+        Ok(())
+    }
+}
+
+fn record_with(
+    request: HistoryRecordRequest,
+    check: &mut StorageCheck,
+) -> Result<Option<HistoryEntryResponse>, CoreError> {
     let workspace = existing_root(&request.workspace_root)?;
     let relative_path = safe_relative_path(&request.path)?;
     if !is_valid_reason(&request.reason) {
@@ -458,12 +507,7 @@ pub fn record(request: HistoryRecordRequest) -> Result<Option<HistoryEntryRespon
     let added = allocated_bytes(content.len() as u64) + allocated_bytes(metadata.len() as u64);
     let usage = storage_usage(&storage);
     if usage.saturating_add(added) > limit {
-        ensure_reclaimable_usage(
-            &storage,
-            limit.saturating_sub(added),
-            usage,
-            &all_entries(&storage),
-        )?;
+        check.ensure(&storage, limit.saturating_sub(added), usage)?;
     }
     let snapshot_path = storage.join(&stored.content_path);
     if let Err(error) = fs::write(&snapshot_path, &content) {
@@ -589,7 +633,15 @@ pub fn plan_event_command(payload: serde_json::Value) -> Result<serde_json::Valu
 /// the files `resolve_vcs` reports for a Git operation, given as absolute paths. Paths outside
 /// the workspace and files that do not exist are left out. Each file is read from disk and
 /// recorded like `history.record`, so a file whose text already matches its latest snapshot
-/// is not stored twice. Expiry and the storage cap run once, after the batch.
+/// is not stored twice. Expired snapshots are pruned before the batch, so a file whose only
+/// snapshot has expired is recorded again rather than matched and then lost. The storage cap
+/// runs once, after the batch; the response lists only the snapshots it kept, with `truncated`
+/// set when the cap evicted any of them.
+///
+/// Above `MAX_BATCH_FILES` files the batch keeps the first ones in path order, whichever order
+/// the request and Git name them in. Before a Git operation, a directory at a path Git will
+/// write a file to is expanded to its visible files, and a file at a path Git will write a
+/// directory below is kept too, because Git removes both.
 pub fn snapshot_batch(
     request: HistorySnapshotBatchRequest,
     resolve_vcs: impl FnOnce(&HistorySnapshotVcs) -> Result<Vec<PathBuf>, CoreError>,
@@ -624,20 +676,30 @@ pub fn snapshot_batch(
             let Ok(relative) = absolute.strip_prefix(&workspace) else {
                 continue;
             };
+            let relative = slash_separated_path(relative, Platform::HOST);
+            if relative.is_empty() {
+                continue;
+            }
+            collect_vcs_blockers(&workspace, &relative, &rules, &mut files, &mut truncated);
             if absolute.is_file() {
-                insert_bounded(
-                    &mut files,
-                    slash_separated_path(relative, Platform::HOST),
-                    &mut truncated,
-                );
+                insert_bounded(&mut files, relative, &mut truncated);
+            } else if fs::symlink_metadata(&absolute).is_ok_and(|metadata| metadata.is_dir()) {
+                collect_directory_files(&workspace, &relative, &rules, &mut files, &mut truncated);
             }
         }
     }
+    let storage = storage_root(&request.storage_root)?;
+    {
+        let lock = storage_lock(&storage);
+        let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        prune_expired(&storage, &request.ignore_rules);
+    }
     let operation_id = new_identifier(unix_seconds());
     let mut entries = Vec::new();
+    let mut check = StorageCheck::batch();
     for path in files {
         // One unreadable file must not cost the snapshots of the rest of the batch.
-        if let Ok(Some(entry)) = record(HistoryRecordRequest {
+        let request = HistoryRecordRequest {
             workspace_root: request.workspace_root.clone(),
             storage_root: request.storage_root.clone(),
             path,
@@ -650,16 +712,18 @@ pub fn snapshot_batch(
             storage_limit_bytes: request.storage_limit_bytes,
             operation_id: Some(operation_id.clone()),
             actor: request.actor.clone(),
-        }) {
+        };
+        if let Ok(Some(entry)) = record_with(request, &mut check) {
             entries.push(entry);
         }
     }
     if !entries.is_empty() {
-        let storage = storage_root(&request.storage_root)?;
         let lock = storage_lock(&storage);
         let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        prune_expired(&storage, &request.ignore_rules);
         enforce_storage_limit(&storage, storage_limit(request.storage_limit_bytes))?;
+        let recorded = entries.len();
+        entries.retain(|entry| storage.join(&entry.content_path).is_file());
+        truncated |= entries.len() < recorded;
     }
     Ok(HistorySnapshotBatchResponse {
         operation_id,
@@ -780,10 +844,13 @@ fn collect_directory_files(
         .collect::<Vec<_>>();
     children.sort_by(|left, right| left.0.cmp(&right.0));
     for (name, kind) in children {
-        if *truncated {
-            return;
-        }
         let child = format!("{relative}/{name}");
+        // Every path below `child` sorts after it, so once the set is full of paths before
+        // `child` nothing below it can enter.
+        if files.len() >= MAX_BATCH_FILES && files.last().is_some_and(|last| child > *last) {
+            *truncated = true;
+            continue;
+        }
         if kind.is_dir() {
             if !rules.is_hidden(&child, true) {
                 collect_directory_files(workspace, &child, rules, files, truncated);
@@ -794,11 +861,52 @@ fn collect_directory_files(
     }
 }
 
+/// Keeps the first `MAX_BATCH_FILES` distinct paths in path order: a path that sorts before the
+/// last one kept replaces it.
 fn insert_bounded(files: &mut BTreeSet<String>, path: String, truncated: &mut bool) {
+    if files.contains(&path) {
+        return;
+    }
     if files.len() < MAX_BATCH_FILES {
         files.insert(path);
-    } else if !files.contains(&path) {
-        *truncated = true;
+        return;
+    }
+    *truncated = true;
+    if files.last().is_some_and(|last| path < *last) {
+        files.pop_last();
+        files.insert(path);
+    }
+}
+
+/// Adds the file Git removes to write `relative`: a regular file at one of its parent
+/// directories, which Git replaces with a directory. Links are not followed and the walk
+/// stops at the first parent that is missing or not a directory.
+fn collect_vcs_blockers(
+    workspace: &Path,
+    relative: &str,
+    rules: &VisibilityRules,
+    files: &mut BTreeSet<String>,
+    truncated: &mut bool,
+) {
+    let components = relative.split('/').collect::<Vec<_>>();
+    let mut parent = String::new();
+    for component in &components[..components.len().saturating_sub(1)] {
+        if !parent.is_empty() {
+            parent.push('/');
+        }
+        parent.push_str(component);
+        let Ok(metadata) = fs::symlink_metadata(workspace.join(&parent)) else {
+            return;
+        };
+        if metadata.is_file() {
+            if !rules.is_hidden(&parent, false) {
+                insert_bounded(files, parent, truncated);
+            }
+            return;
+        }
+        if !metadata.is_dir() {
+            return;
+        }
     }
 }
 
@@ -1308,12 +1416,16 @@ fn ensure_reclaimable_usage(
         .sum();
     // Never sacrifice valid snapshots for bytes that eviction cannot reclaim.
     if usage.saturating_sub(recoverable) > limit {
-        return Err(CoreError::new(
-            ErrorCode::Unknown,
-            "Local history contains unrecognized files exceeding its storage limit",
-        ));
+        return Err(unrecognized_storage());
     }
     Ok(())
+}
+
+fn unrecognized_storage() -> CoreError {
+    CoreError::new(
+        ErrorCode::Unknown,
+        "Local history contains unrecognized files exceeding its storage limit",
+    )
 }
 
 fn all_entries(storage: &Path) -> Vec<StoredEntry> {
@@ -2194,5 +2306,165 @@ mod tests {
         ))
         .unwrap()
         .is_some());
+    }
+
+    fn batch_request(
+        workspace: &Path,
+        storage: &Path,
+        paths: &[&str],
+    ) -> HistorySnapshotBatchRequest {
+        HistorySnapshotBatchRequest {
+            workspace_root: workspace.to_string_lossy().into_owned(),
+            storage_root: storage.to_string_lossy().into_owned(),
+            reason: "beforeDelete".into(),
+            paths: paths.iter().map(|path| path.to_string()).collect(),
+            vcs: None,
+            actor: None,
+            hidden_directory_names: Vec::new(),
+            hidden_file_patterns: Vec::new(),
+            ignore_rules: HistoryIgnoreRules::default(),
+            storage_limit_bytes: None,
+        }
+    }
+
+    fn no_vcs(_: &HistorySnapshotVcs) -> Result<Vec<PathBuf>, CoreError> {
+        Ok(Vec::new())
+    }
+
+    #[test]
+    fn batch_records_a_file_whose_only_snapshot_expired() {
+        let root = temporary_root("history-batch-expired");
+        let workspace = root.join("workspace");
+        let storage = root.join("storage");
+        fs::create_dir_all(&storage).unwrap();
+        let storage = storage.canonicalize().unwrap();
+        write_file(&workspace, "docs/a.txt", &"x".repeat(10));
+        write_file(&workspace, "docs/b.txt", "new\n");
+        // The only snapshot of a.txt matches the file but expired a day ago.
+        write_stored_entry(
+            &storage,
+            "docs/a.txt",
+            "saved",
+            unix_seconds() - RETENTION_SECONDS - 86_400,
+            10,
+        );
+        let batch = snapshot_batch(batch_request(&workspace, &storage, &["docs"]), no_vcs).unwrap();
+        let mut paths = batch
+            .entries
+            .iter()
+            .map(|entry| entry.relative_path.clone())
+            .collect::<Vec<_>>();
+        paths.sort();
+        assert_eq!(paths, ["docs/a.txt", "docs/b.txt"]);
+        assert_eq!(stored_paths(&storage), ["docs/a.txt", "docs/b.txt"]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn batch_lists_only_the_snapshots_the_storage_cap_keeps() {
+        let root = temporary_root("history-batch-evicted");
+        let workspace = root.join("workspace");
+        let storage = root.join("storage");
+        fs::create_dir_all(&storage).unwrap();
+        let storage = storage.canonicalize().unwrap();
+        for index in 0..12 {
+            let letter = char::from(b'a' + index);
+            write_file(
+                &workspace,
+                &format!("big/{letter}.txt"),
+                &letter.to_string().repeat(MAX_FILE_SIZE - 1024),
+            );
+        }
+        let mut request = batch_request(&workspace, &storage, &["big"]);
+        request.storage_limit_bytes = Some(MIN_CONFIGURED_STORAGE_BYTES);
+        let batch = snapshot_batch(request, no_vcs).unwrap();
+        assert!(batch.truncated);
+        assert!(
+            !batch.entries.is_empty() && batch.entries.len() < 12,
+            "{}",
+            batch.entries.len()
+        );
+        for entry in &batch.entries {
+            assert!(
+                storage.join(&entry.content_path).is_file(),
+                "{}",
+                entry.relative_path
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn batch_keeps_the_first_paths_in_path_order() {
+        let root = temporary_root("history-batch-order");
+        write_file(&root, "a/early.txt", "a\n");
+        write_file(&root, "z/late.txt", "z\n");
+        let rules = VisibilityRules::new(Vec::new(), Vec::new());
+        let full = || {
+            (0..MAX_BATCH_FILES)
+                .map(|index| format!("m/{index:04}.txt"))
+                .collect::<BTreeSet<_>>()
+        };
+        // Found after the set is full, a path that sorts first still replaces the last one.
+        let mut files = full();
+        let mut truncated = false;
+        collect_directory_files(&root, "a", &rules, &mut files, &mut truncated);
+        assert!(truncated);
+        assert_eq!(files.len(), MAX_BATCH_FILES);
+        assert!(files.contains("a/early.txt"));
+        assert!(!files.contains(&format!("m/{:04}.txt", MAX_BATCH_FILES - 1)));
+        // A path that sorts after every kept one changes nothing.
+        let mut files = full();
+        let mut truncated = false;
+        collect_directory_files(&root, "z", &rules, &mut files, &mut truncated);
+        assert!(truncated);
+        assert_eq!(files, full());
+        // Request order does not matter.
+        let mut forward = full();
+        let mut backward = full();
+        for path in ["n.txt", "b.txt"] {
+            insert_bounded(&mut forward, path.into(), &mut truncated);
+        }
+        for path in ["b.txt", "n.txt"] {
+            insert_bounded(&mut backward, path.into(), &mut truncated);
+        }
+        assert_eq!(forward, backward);
+        assert!(forward.contains("b.txt") && !forward.contains("n.txt"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn batch_keeps_the_files_git_removes_to_write_its_paths() {
+        let root = temporary_root("history-batch-blockers");
+        let workspace = root.join("workspace");
+        let storage = root.join("storage");
+        // Git writes a file at `notes`, removing the untracked folder there, and a file
+        // below `lib`, removing the file at `lib`.
+        write_file(&workspace, "notes/draft.txt", "draft\n");
+        write_file(&workspace, "lib", "old lib\n");
+        write_file(&workspace, "kept.txt", "kept\n");
+        let workspace = workspace.canonicalize().unwrap();
+        let mut request = batch_request(&workspace, &storage, &[]);
+        request.reason = "beforeVcsReset".into();
+        request.vcs = Some(HistorySnapshotVcs {
+            repository_root: workspace.to_string_lossy().into_owned(),
+            target: Some("HEAD".into()),
+            merge_base: false,
+            working_changes: false,
+        });
+        let incoming = [
+            workspace.join("notes"),
+            workspace.join("lib/mod.rs"),
+            workspace.join("kept.txt"),
+        ];
+        let batch = snapshot_batch(request, |_| Ok(incoming.to_vec())).unwrap();
+        let mut paths = batch
+            .entries
+            .iter()
+            .map(|entry| entry.relative_path.clone())
+            .collect::<Vec<_>>();
+        paths.sort();
+        assert_eq!(paths, ["kept.txt", "lib", "notes/draft.txt"]);
+        fs::remove_dir_all(root).unwrap();
     }
 }

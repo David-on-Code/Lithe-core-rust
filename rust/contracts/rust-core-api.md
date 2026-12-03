@@ -3920,13 +3920,18 @@ files `git diff --no-renames --name-only` reports: with `target`, between `HEAD.
 when `mergeBase` is true (an update brings in only the upstream's changes) or between `HEAD`
 and `target` otherwise (checkout, reset); with `workingChanges`, those with uncommitted
 changes against `HEAD`. A `target` that is empty or starts with `-` is `invalid_request`.
-Paths outside the workspace and files that do not exist are skipped, and the batch stops at
-1,000 files in path order. Each file is read from disk and recorded like `history.record`,
-including de-duplication, so a file whose text matches its latest snapshot is not stored
-again; one unreadable file does not fail the batch. Expiry and the storage cap run once
-afterwards. The answer is `{ operationId, entries, truncated }`; every entry it records
-carries the same `operationId`, which `history.entries` and `history.record` answers also
-include when set.
+Because Git removes what stands in the way of the paths it writes, a directory at a reported
+path contributes its visible regular files, and a regular file at a parent directory of a
+reported path is snapshotted too. Paths outside the workspace and files that do not exist are
+skipped. Above 1,000 files the batch keeps the first 1,000 in path order, whatever order the
+request and Git name them in. Expired snapshots are pruned first; then each file is read from
+disk and recorded like `history.record`, including de-duplication, so a file whose text
+matches its latest snapshot is not stored again; one unreadable file does not fail the batch.
+The storage cap runs once afterwards. The answer is `{ operationId, entries, truncated }`:
+`entries` lists only the snapshots still stored after the cap, and `truncated` is true when
+the 1,000-file limit left files out or the cap evicted a snapshot of the batch. Every entry it
+records carries the same `operationId`, which `history.entries` and `history.record` answers
+also include when set.
 
 `history.record` and `history.snapshotBatch` accept an optional `actor: { kind, id? }`, who
 caused the snapshot as the host knows it: `user` (the user's own action, such as Save, a Git
