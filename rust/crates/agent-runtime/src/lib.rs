@@ -138,6 +138,9 @@ impl Runtime {
             "agentProviders.read" => self.library.read_providers(self, payload),
             "agentProviders.apply" => self.library.apply_providers(self, payload),
             "agentProviders.restore" => self.library.restore_backup(self, payload),
+            "agentProviders.showModels" => self.library.show_models(self, payload),
+            "agentProviders.readModelSettings" => self.library.read_model_settings(self, payload),
+            "agentProviders.applyModelSettings" => self.library.apply_model_settings(self, payload),
             _ => Err(CoreError::new(
                 ErrorCode::NotSupported,
                 format!("Unknown agent command {command}."),

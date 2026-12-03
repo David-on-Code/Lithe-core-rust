@@ -141,7 +141,7 @@ pub static EVENTS: &[EventMetadata] = &[
         message: "A model or provider change was applied to an agent's configuration",
         fields: &[
             FieldMetadata { name: "agent", field_type: FieldType::Id, required: true, description: "Agent ID the plugin declares", reason: None },
-            FieldMetadata { name: "change", field_type: FieldType::Token, required: true, description: "Operation applied, such as addProvider or setModel", reason: None },
+            FieldMetadata { name: "change", field_type: FieldType::Token, required: true, description: "Operation applied, such as addProvider or setModel; showModels when the models Lithe's pickers show changed, applyModelSettings when a group of model settings was written back", reason: None },
             FieldMetadata { name: "changed", field_type: FieldType::Bool, required: true, description: "False when the agent's configuration already matched", reason: None },
             FieldMetadata { name: "duration", field_type: FieldType::Duration, required: true, description: "Milliseconds the command took, including plugin calls", reason: None },
             FieldMetadata { name: "plugin", field_type: FieldType::Id, required: true, description: "Validated plugin identity that declares the agent", reason: None },
@@ -157,7 +157,7 @@ pub static EVENTS: &[EventMetadata] = &[
         message: "A model or provider change to an agent's configuration was refused",
         fields: &[
             FieldMetadata { name: "agent", field_type: FieldType::Id, required: true, description: "Agent ID the plugin declares", reason: None },
-            FieldMetadata { name: "change", field_type: FieldType::Token, required: true, description: "Operation asked for, such as addProvider or setModel; invalid when it is not one", reason: None },
+            FieldMetadata { name: "change", field_type: FieldType::Token, required: true, description: "Operation asked for, such as addProvider or setModel, or showModels or applyModelSettings; invalid when it is not one", reason: None },
             FieldMetadata { name: "plugin", field_type: FieldType::Id, required: true, description: "Validated plugin identity that declares the agent", reason: None },
             FieldMetadata { name: "reason", field_type: FieldType::Token, required: true, description: "Stable refusal code such as agentProviders.unsupportedOperation; never names, URLs, paths or text", reason: None },
         ],

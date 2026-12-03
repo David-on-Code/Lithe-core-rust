@@ -292,6 +292,14 @@ pub enum AgentsCommand {
     ProvidersApply,
     /// Puts an agent's configuration back as Lithe backed it up (`agentProviders.restore`).
     ProvidersRestore,
+    /// Shows or hides listed models in Lithe's pickers (`agentProviders.showModels`).
+    ProvidersShowModels,
+    /// Reads an agent's model switches and selection as one group
+    /// (`agentProviders.readModelSettings`).
+    ProvidersReadModelSettings,
+    /// Applies an agent's model switches and selection as one group
+    /// (`agentProviders.applyModelSettings`).
+    ProvidersApplyModelSettings,
 }
 
 impl AgentsCommand {
@@ -332,6 +340,9 @@ impl AgentsCommand {
             Self::ProvidersRead => "agentProviders.read",
             Self::ProvidersApply => "agentProviders.apply",
             Self::ProvidersRestore => "agentProviders.restore",
+            Self::ProvidersShowModels => "agentProviders.showModels",
+            Self::ProvidersReadModelSettings => "agentProviders.readModelSettings",
+            Self::ProvidersApplyModelSettings => "agentProviders.applyModelSettings",
         }
     }
 }
@@ -1358,6 +1369,13 @@ impl CoreCommand {
             "agentProviders.read" => Some(Self::Agents(AgentsCommand::ProvidersRead)),
             "agentProviders.apply" => Some(Self::Agents(AgentsCommand::ProvidersApply)),
             "agentProviders.restore" => Some(Self::Agents(AgentsCommand::ProvidersRestore)),
+            "agentProviders.showModels" => Some(Self::Agents(AgentsCommand::ProvidersShowModels)),
+            "agentProviders.readModelSettings" => {
+                Some(Self::Agents(AgentsCommand::ProvidersReadModelSettings))
+            }
+            "agentProviders.applyModelSettings" => {
+                Some(Self::Agents(AgentsCommand::ProvidersApplyModelSettings))
+            }
             "plugins.declarative.validate" => {
                 Some(Self::Plugins(PluginsCommand::DeclarativeValidate))
             }

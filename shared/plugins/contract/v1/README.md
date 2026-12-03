@@ -34,7 +34,7 @@ This directory is the cross-platform source of truth:
 | `fixtures/run/` | Run sessions and console links: `tool-reference-launch` names its runtimes by tool-definition ID and declares output link matchers; `run-start.json` holds what `run.decodeStart` returns for each case, including the rejections, and `output-link-matchers.json` the golden matches and resolutions |
 | `fixtures/vcs/` | A version control provider |
 | `fixtures/keymap-import/` | Two independent shortcut import providers sharing one packaged backend |
-| `fixtures/agents/` | `agents.plugin.json`: an agent with native, terminal and update forms and a session source, served by its backend; `terminal-agent.plugin.json`: a terminal-only agent without a backend. Their rejections are in `fixtures/manifest/invalid-manifests.json`; `native-session.json` holds golden native-session notifications with the calls each session's handler receives, the reports of failed starts and prompts, and the `agents` host method requests |
+| `fixtures/agents/` | `agents.plugin.json`: an agent with native, terminal and update forms and a session source, served by its backend; `terminal-agent.plugin.json`: a terminal-only agent without a backend. Their rejections are in `fixtures/manifest/invalid-manifests.json`; `native-session.json` holds golden native-session notifications with the calls each session's handler receives, the reports of failed starts and prompts, and the `agents` host method requests; `record-read.json` holds session-source `read` requests and answers without and with the opt-in message IDs, tool-call details and commands; `model-catalog.json` holds the models a providers `read` answer lists, the picker view Core makes of them with the user's hidden models, and the changes `agentProviders.apply` refuses against them, with their codes |
 | `fixtures/project-generators/` | Project generators: template files (`templates/`), a scaffolding command, and an archive download; `project-generator-tool-field.plugin.json` with `templates/tool-field/` picks tool installations with `tool` fields; `project-plans.json` holds golden `project.*` form evaluations, generation plans, and name checks, and a case's optional `manifest` names the fixture it runs against (`project-generator.plugin.json` by default) |
 | `fixtures/toolchains/` | Production-shape fixtures for tool definitions and a packaged toolchain provider; they require `toolDefinitions` and `toolchainProviders`, which a host advertises only when it implements them |
 | `fixtures/package-trust/` | `publisher-bundled.plugin.json` and `signature-vectors.json`: public cross-platform vectors for the package publisher signature: the RFC 8032 test key, a fixed package with non-ASCII file names, its canonical payload, RFC 8032 deterministic signature, and content digest. Both platforms must build the same canonical payload and digest and accept the recorded signature; signers that add randomness, such as CryptoKit, check the signature by verification instead of byte comparison |
@@ -4655,7 +4655,7 @@ and keeps no name or icon of its own for any agent.
 | `files` | At most 8 `{id, roots}`: the files in the CLI's own format that hold its MCP servers, hooks, model and model providers. `id` is 1–64 bytes of lowercase ASCII letters, digits and `-`, not starting or ending with `-`, unique in the agent. Only the backend reads their format. |
 | `read` | Backend function that reports the MCP servers and hooks `files` hold. Required with `files`, unless `providers` is declared, and refused without them. |
 | `edit` | Backend function that applies one change to a staged copy of one of `files`. Needs `read`. Without it the agent's MCP servers and hooks are shown, never changed. |
-| `providers` | `{read, edit?, operations?, listKeptBy?}`: backend functions that report and change the CLI's model, model providers and profiles kept in `files` (see [Models and providers](#models-and-providers)). Needs `files`. `edit` and `operations` come together; `operations` lists each change `edit` makes at most once, from `addProvider`, `updateProvider`, `removeProvider`, `setProviderEnabled`, `setModel`, `setProvider` and `setProfile`. `listKeptBy` is `cli` (the default) when the CLI's configuration holds every custom provider, or `lithe` when it holds one active custom endpoint and Lithe keeps the list the user saved (see [Providers Lithe keeps](#providers-lithe-keeps)). |
+| `providers` | `{read, edit?, operations?, listKeptBy?}`: backend functions that report and change the CLI's model, model providers and profiles kept in `files`, and may list the models the agent offers (see [Models and providers](#models-and-providers)). Needs `files`. `edit` and `operations` come together; `operations` lists each change `edit` makes at most once, from `addProvider`, `updateProvider`, `removeProvider`, `setProviderEnabled`, `setModel`, `setEffort`, `setSpeed`, `setModelMenu`, `setProvider` and `setProfile`. `listKeptBy` is `cli` (the default) when the CLI's configuration holds every custom provider, or `lithe` when it holds one active custom endpoint and Lithe keeps the list the user saved (see [Providers Lithe keeps](#providers-lithe-keeps)). |
 
 - A configuration declares at least one of `instructions`, `skills` and
   `files`. A function ID is dot-separated lowerCamelCase segments.
@@ -5071,14 +5071,21 @@ seconds. Any other answer is `agentLibrary.invalidEdit`; a failed call is
 An agent whose plugin declares `configuration.providers` shows the model
 the CLI uses, the model providers it can reach, its profiles and who is
 signed in, and lets the user change the operations the plugin declares.
-Core knows no CLI, variable or file layout: every name comes from the
-plugin, and the host draws the views.
+The plugin may also list the models the agent offers, with the reasoning
+efforts and speeds each takes; the user then picks among them and chooses
+which of them Lithe's pickers show (see [Listed models](#listed-models)).
+Core knows no CLI, model, variable or file layout: every name comes from
+the plugin, and the host draws the views. Without a list from the plugin
+there is none: the host and Core keep no model names of their own.
 
 | Command | Payload | Result |
 | --- | --- | --- |
 | `agentProviders.read` | `{agent?}` | `{agents}` |
 | `agentProviders.apply` | `{agent, change}` | `{changed}` |
 | `agentProviders.restore` | `{agent, discardLaterChanges?}` | `{restored: true, unfollowed}` |
+| `agentProviders.showModels` | `{agent, show?, hide?}` | `{changed}` |
+| `agentProviders.readModelSettings` | `{agent}` | `{settings}` |
+| `agentProviders.applyModelSettings` | `{agent, settings}` | `{changed}` |
 
 `restore` puts back every file of the agent Lithe changed, for any agent
 that declares `configuration`, with or without `providers`; see
@@ -5115,7 +5122,19 @@ without `providers`):
     "profile": {"name": "fast", "source": {"layer": "user", "file": "main", "path": "/home/user/.alpha/config.json"}},
     "account": {"label": "Team plan"},
     "environmentNames": ["ALPHA_TIMEOUT"],
-    "targets": {"providers": "main", "model": "main", "provider": "main", "profile": "main"}
+    "models": [
+      {"id": "model-a", "name": "Model A", "provider": "builtin", "efforts": ["low", "medium", "high"],
+       "defaultEffort": "medium", "speeds": ["standard", "fast"], "defaultSpeed": "standard",
+       "contextWindow": 400000, "description": "The model for long tasks.", "shown": true},
+      {"id": "model-b", "name": "Model B", "provider": "gateway", "efforts": ["low", "medium"],
+       "speeds": ["standard"], "contextWindow": 128000, "shown": false}
+    ],
+    "efforts": [{"id": "low", "name": "Low"}, {"id": "medium", "name": "Medium"}, {"id": "high", "name": "High"}],
+    "speeds": [{"id": "standard", "name": "Standard"}, {"id": "fast", "name": "Fast"}],
+    "effort": {"id": "high", "source": {"layer": "user", "file": "main", "path": "/home/user/.alpha/config.json"}},
+    "speed": {"id": "standard", "source": {"layer": "default"}},
+    "modelMenu": ["model-a"],
+    "targets": {"providers": "main", "model": "main", "provider": "main", "profile": "main", "modelMenu": "main"}
   }]
 }
 ```
@@ -5137,6 +5156,10 @@ without `providers`):
   whichever command changed them: when it was kept, in milliseconds since
   the epoch, and whether a file now differs from what Lithe last wrote. It
   is the same `backup` that `agentLibrary.read` gives the agent.
+- `models` is always there, empty when the plugin lists none. Each listed
+  model gains `shown`: whether Lithe's pickers show it (see
+  [Listed models](#listed-models)). `efforts`, `speeds`, `effort`, `speed`
+  and `modelMenu` are there when the plugin reports them.
 - A failed read gives `readError` (`agentLibrary.backendUnavailable`,
   `agentProviders.readFailed` or `agentProviders.invalidSnapshot`) in place
   of the snapshot; the other agents still answer.
@@ -5150,9 +5173,15 @@ without `providers`):
 | `{op: "updateProvider", provider, key?, clearKey?}` | replaces the provider's `name`, `baseUrl`, `protocol`, `keyVariable` and, when given, `enabled`; a `key` replaces its key, `clearKey: true` removes it, neither keeps it | `providers` |
 | `{op: "removeProvider", id}` | removes the provider | `providers` |
 | `{op: "setProviderEnabled", id, enabled}` | turns the provider on or off (`agentProviders.noEnabledState` when its `enabled` was not reported) | `providers` |
-| `{op: "setModel", model}` | sets the model the CLI uses | `model` |
+| `{op: "setModel", model, effort?, speed?}` | sets the model the CLI uses; `effort` and `speed` set the reasoning effort and speed with it, for an agent that also declares `setEffort` and `setSpeed` (`agentProviders.unsupportedOperation` otherwise) | `model` |
+| `{op: "setEffort", effort}` | sets the reasoning effort the CLI uses | `model` |
+| `{op: "setSpeed", speed}` | sets the speed the CLI uses, such as a fast mode | `model` |
 | `{op: "setProvider", id}` | sets the provider the CLI uses | `provider` |
 | `{op: "setProfile", name}` | sets the profile the CLI uses (`agentProviders.unknownProfile`) | `profile` |
+
+`setModelMenu` is a change only Core makes, when the models Lithe shows
+change (see [Listed models](#listed-models)); `apply` refuses it as
+`agentProviders.invalidChange`.
 
 `provider` in a change is `{id, name, baseUrl?, protocol?, keyVariable?,
 enabled?, model?}`; the provider's header and query parameter names stay as
@@ -5180,10 +5209,12 @@ whether there is one. Core checks, in this order:
 3. Core calls `read`. `updateProvider`, `removeProvider`,
    `setProviderEnabled` and `setProvider` name a provider the agent has
    (`agentProviders.unknownProvider`); the first three refuse a `builtIn`
-   one (`agentProviders.builtInProvider`). `setModel`, `setProvider` and
-   `setProfile` refuse a current value whose `source.layer` is
-   `environment` (`agentProviders.overridden`): the file would change and
-   the CLI would still use the variable. With `listKeptBy: "lithe"`, the
+   one (`agentProviders.builtInProvider`). `setModel`, `setEffort`,
+   `setSpeed`, `setProvider` and `setProfile` refuse a current value whose
+   `source.layer` is `environment` (`agentProviders.overridden`): the file
+   would change and the CLI would still use the variable. `setModel`,
+   `setEffort` and `setSpeed` follow the plugin's list of models (see
+   [Listed models](#listed-models)). With `listKeptBy: "lithe"`, the
    provider changes check the saved list instead, as
    [Providers Lithe keeps](#providers-lithe-keeps) describes.
 4. The snapshot's `targets` names the file for the change
@@ -5191,7 +5222,8 @@ whether there is one. Core checks, in this order:
    exactly like a server or hook: Core calls `edit` on the copy, reads the
    copy back with `read`, and the change must show there
    (`agentProviders.editNotApplied`; a `key` shows as `keySet: true`,
-   `clearKey` as `keySet: false`); the file is replaced only if it still
+   `clearKey` as `keySet: false`, an effort or speed as `effort` or `speed`
+   in use); the file is replaced only if it still
    holds the bytes Core copied (`agentLibrary.fileChanged`), with the same
    `agentLibrary.brokenLink`, `agentLibrary.fileTooLarge`,
    `agentLibrary.unreadable` and `agentLibrary.writeFailed` refusals.
@@ -5200,6 +5232,84 @@ whether there is one. Core checks, in this order:
    is not changed (`agentProviders.backupFailed`).
 
 `apply` answers `changed: false` when the file already held the change.
+
+##### Listed models
+
+A plugin lists the models an agent offers in its `read` answer: `models`,
+with the `efforts` and `speeds` the CLI offers (see
+[Provider functions](#provider-functions)). Core keeps no model list of its
+own; an agent whose plugin lists none has an empty `models`, nothing to
+show or hide, and Core checks a `setModel` only for its form.
+
+**Picking.** With a list, the model, effort and speed a change sets must be
+listed: a `setModel` model the plugin does not list is
+`agentProviders.unknownModel`, and an effort or speed the agent does not
+offer in `efforts` or `speeds` is `agentProviders.unknownEffort` or
+`agentProviders.unknownSpeed`. When the plugin lists the model in use after
+the change, the effort and speed the change sets must be ones that model
+takes; a model that lists no efforts (or speeds) takes none, and Core
+refuses a `setEffort` (or `setSpeed`) for it. A `setModel` must also leave
+an effort and speed the new model takes: the current ones it keeps are
+checked against the new model too, except a value whose `source.layer` is
+`default`, which follows the model, and a kind the new model lists none
+of. Every one of these refusals is `agentProviders.unsupportedCombination`
+and happens before the plugin is called; to change both, a `setModel`
+carries the `effort` or `speed` the new model takes.
+
+**Showing.** Core keeps, for each agent, the listed models the user hid in
+Lithe's pickers, in `models.json` in the library directory (owner-only,
+no secrets): the IDs in the order they were hidden. `read` gives each
+listed model `shown`. A listed model the user has not hidden is shown, so
+every model is shown at first and a model the plugin adds later is shown.
+A hidden model the plugin stops listing is no longer in `models`, but its
+record is kept, and the model is hidden again when the plugin lists it
+again. An agent keeps at most 1024 records; a change that would keep more
+drops the oldest records of models the plugin no longer lists.
+
+`agentProviders.showModels {agent, show?, hide?}` runs only for a request
+whose origin is the user (`agentLibrary.userActionRequired`). `show` and
+`hide` are each at most 512 distinct model IDs, together at least one and
+no ID in both (`agentProviders.invalidChange`), each a model the plugin
+lists (`agentProviders.unknownModel`). Core checks them against the models
+the plugin listed when Core last read the agent, and reads the agent when
+it has not yet. It answers `{changed}`, `false` when every model already
+was as asked.
+
+The switches change Lithe's pickers. A plugin that declares
+`setModelMenu` also has the CLI's own model menu follow them: Core reads
+the agent, saves the switches, and when the shown models differ from the
+snapshot's `modelMenu`, calls `edit` with `{op: "setModelMenu", models}`,
+the shown models in the order the plugin lists them (possibly none), on a
+staged copy of the file `targets.modelMenu` names
+(`agentProviders.noTarget` without one), backed up first like any change.
+The re-read copy must report exactly those models as `modelMenu`
+(`agentProviders.editNotApplied`). When the edit fails, Core puts the
+switches back and answers the edit's refusal. A plugin without
+`setModelMenu` leaves the CLI's menu as it is.
+
+**Settings as one group.** `agentProviders.readModelSettings {agent}`
+answers `{settings: {hidden, model?, effort?, speed?}}`: every record of
+the agent's hidden models, including models the plugin no longer lists,
+and the model, effort and speed in use, as the plugin read them now.
+`agentProviders.applyModelSettings {agent, settings}`, only for a request
+whose origin is the user, takes the same shape back: `hidden` is required
+(at most 1024 distinct model IDs, which need not be listed now), the
+others optional. Core reads the agent and turns each of `model`, `effort`
+and `speed` that differs from the one in use into changes: one `setModel`
+carrying the effort and speed that change with it, or else a `setEffort`
+and a `setSpeed`. It checks every change as `apply` would before making the
+first, so a refused one changes nothing; then it makes them, replaces the
+hidden records with `hidden` and has the CLI's menu follow as above. It
+answers `{changed}`. A value left out stays as it is. A malformed
+`settings` is `agentProviders.invalidChange`, and a payload without
+`hidden` is `agents.invalidPayload`.
+
+```json
+{
+  "agent": "dev.example.agents/alpha",
+  "settings": {"hidden": ["model-b"], "model": "model-a", "effort": "high", "speed": "standard"}
+}
+```
 
 ##### Providers Lithe keeps
 
@@ -5267,8 +5377,29 @@ configuration `read`, and answers within 10 seconds exactly:
 - `account?`: `{label}`, who is signed in as the plugin labels it;
 - `environmentNames`: at most 64 names of other environment variables the
   CLI reads;
-- `targets`: `{providers?, model?, provider?, profile?}`, the declared file
-  `id` each kind of change goes to.
+- `models`: at most 512 `{id, name?, provider?, efforts?, defaultEffort?,
+  speeds?, defaultSpeed?, contextWindow?, description?}`, the models the
+  agent offers, IDs unique; empty when the plugin lists none. `id` is the
+  model as the CLI names it. `provider` is the `id` of an entry of
+  `providers` that serves it. `efforts` and `speeds` are the IDs of the
+  agent's `efforts` and `speeds` the model takes, each once, and none when
+  it takes no such setting; `defaultEffort` and `defaultSpeed` are among
+  them, the ones the CLI uses with the model when none is set.
+  `contextWindow` is how many tokens a prompt may hold, 1–1000000000.
+  `description` is at most 1024 characters without NUL. List the CLI's
+  normal speed among a model's `speeds` when the model runs at it;
+- `efforts`: at most 16 `{id, name?}`, the reasoning efforts the CLI
+  offers, lowest first, IDs unique;
+- `speeds`: at most 16 `{id, name?}`, the speeds the CLI offers, such as
+  a normal speed and a fast mode, IDs unique;
+- `effort?` and `speed?`: `{id, source?}`, the effort and speed in use;
+- `modelMenu?`: the IDs of the listed models the CLI's own model menu
+  shows now, each once. A plugin that declares `setModelMenu` reports it,
+  every listed model when the CLI's configuration keeps no menu of its
+  own;
+- `targets`: `{providers?, model?, provider?, profile?, modelMenu?}`, the
+  declared file `id` each kind of change goes to: `setModel`, `setEffort`
+  and `setSpeed` go to `model`.
 
 A `source` is `{layer, file?, path?, variable?, profile?}`: `layer` is
 `user`, `profile`, `default` or `environment`; `file` is a declared file's
@@ -5294,10 +5425,10 @@ an unknown field, is `agentProviders.invalidSnapshot`; a failed call is
 - **Names have limits.** A provider ID, header or query parameter name is
   1–128 bytes of ASCII letters, digits, `-`, `_` and `.`; an environment
   variable name is an ASCII letter or `_` followed by ASCII letters, digits
-  and `_`, at most 128 bytes; `protocol` and `cliVersion` are 1–64 bytes of
-  ASCII letters, digits, `-`, `_`, `.` and `+`; a display name, model,
-  profile name or account label is 1–128 characters without leading or
-  trailing spaces or control characters.
+  and `_`, at most 128 bytes; `protocol`, `cliVersion` and an effort or
+  speed `id` are 1–64 bytes of ASCII letters, digits, `-`, `_`, `.` and
+  `+`; a display name, model, profile name or account label is 1–128
+  characters without leading or trailing spaces or control characters.
 - **Plugins do not read credentials.** `read` and `edit` never open a CLI's
   credential files (such as `auth.json` or `.credentials.json`) or the
   system keychain, and never put a token, key or password in any field of
@@ -5318,7 +5449,11 @@ field for it, or, with `listKeptBy: "lithe"`, stored in the plugin's
 credentials and written when the provider is in use; `clearKey: true`
 removes it. With `listKeptBy: "lithe"`, `change` carries the extra fields
 [Providers Lithe keeps](#providers-lithe-keeps) lists. A plugin never puts
-a key in its answer, an error message or a log.
+a key in its answer, an error message or a log. `setModel` writes the
+`effort` and `speed` it carries with the model; `setModelMenu` makes the
+CLI's own model menu show exactly `models`, which the plugin may write as
+the CLI's allow list, as a list of hidden models, or by removing the CLI's
+restriction when `models` holds every listed model.
 
 #### Backups and restore
 

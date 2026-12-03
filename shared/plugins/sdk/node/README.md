@@ -686,10 +686,18 @@ way, with the same 10 seconds and the same `agents.configuration` permission:
   answers `{format: "litheAgentProviders", version: 0, ...}`: the model,
   provider and profile in use, the providers, profiles, account label, other
   environment variable names and the file `targets` of each kind of change.
+  It may list the models the agent offers (`models`, each with the efforts and
+  speeds it takes and its context window), the `efforts` and `speeds` the CLI
+  offers, the `effort` and `speed` in use and the CLI's own model menu
+  (`modelMenu`); Core checks a pick against them before calling `edit`.
 - `providers.edit` receives `{agentID, file: {id, staging, exists}, change}`,
   where `change.op` is one of the declared `operations`, changes only the
   file at `staging` and answers
   `{format: "litheAgentProvidersEdit", version: 0, changed}`.
+- `setModel` may carry `effort` and `speed`, beside `setEffort` and
+  `setSpeed`. A plugin that declares `setModelMenu` receives
+  `{op: "setModelMenu", models}` from Core, never from the host, with the
+  listed models Lithe shows, and writes them into the CLI's own menu.
 - Keys are write-only: a `change` may carry a `key` (or `clearKey`) for
   `edit` to write, and `read` reports only `keySet`, never the value; no
   answer, error or log carries a key. Headers and query parameters are

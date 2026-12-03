@@ -323,7 +323,7 @@ fn agents_are_reviewed_programs() {
                 "editable": true,
                 "instructions": ["${env:EXAMPLE_HOME}/INSTRUCTIONS.md", "${userHome}/.example/INSTRUCTIONS.md"],
                 "skills": ["${userHome}/.example/skills"],
-                "providers": {"operations": ["addProvider", "updateProvider", "removeProvider", "setModel", "setProvider"]}
+                "providers": {"operations": ["addProvider", "updateProvider", "removeProvider", "setModel", "setEffort", "setSpeed", "setModelMenu", "setProvider"]}
             }),
             json!({
                 "kind": "agentSessions",

@@ -535,7 +535,7 @@
         "change": {
           "type": "token",
           "required": true,
-          "description": "Operation applied, such as addProvider or setModel"
+          "description": "Operation applied, such as addProvider or setModel; showModels when the models Lithe's pickers show changed, applyModelSettings when a group of model settings was written back"
         },
         "changed": {
           "type": "bool",
@@ -570,7 +570,7 @@
         "change": {
           "type": "token",
           "required": true,
-          "description": "Operation asked for, such as addProvider or setModel; invalid when it is not one"
+          "description": "Operation asked for, such as addProvider or setModel, or showModels or applyModelSettings; invalid when it is not one"
         },
         "reason": {
           "type": "token",

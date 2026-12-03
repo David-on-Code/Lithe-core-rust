@@ -649,4 +649,5 @@ impl LibraryHarness {
 
 mod backups;
 mod keys;
+mod models;
 mod saved;

@@ -25,12 +25,22 @@
 //! - Names, text and lists have upper limits.
 //! - Only a request the user started changes anything, and only operations
 //!   the manifest declares.
+//!
+//! A plugin may also list the models an agent offers, with the reasoning
+//! efforts and speeds each takes. Core checks a change of model, effort or
+//! speed against that list, and keeps which listed models Lithe's pickers
+//! show (`models` module).
+
+mod models;
+
+pub(super) use models::Catalogs;
 
 use super::backups;
 use super::saved::{self, SavedProvider};
 use super::{
-    agent_paths, backend_unavailable, check_name, configurable_agent, files_param, path_text,
-    refusal, require_user, with_staged, AgentPaths, Check, Config, Library, FUNCTION_TIMEOUT,
+    agent_paths, backend_unavailable, check_description, check_name, configurable_agent,
+    files_param, path_text, refusal, require_user, with_staged, AgentPaths, Check, Config, Library,
+    FUNCTION_TIMEOUT,
 };
 use crate::backend::BackendLink;
 use crate::catalog::CatalogAgent;
@@ -56,6 +66,12 @@ const MAX_ID_BYTES: usize = 128;
 const MAX_TOKEN_BYTES: usize = 64;
 const MAX_URL_BYTES: usize = 2048;
 const MAX_PATH_BYTES: usize = 4096;
+/// Most models a plugin lists for one agent.
+const MAX_MODELS: usize = 512;
+/// Most reasoning efforts or speeds an agent offers.
+const MAX_LEVELS: usize = 16;
+/// Largest context window a listed model may state, in tokens.
+const MAX_CONTEXT_WINDOW: u64 = 1_000_000_000;
 /// Longest key a change may carry. Windows Credential Manager holds at most
 /// 2560 bytes per item, where a plugin may keep it; this leaves room.
 pub(super) const MAX_KEY_BYTES: usize = 1024;
@@ -212,7 +228,66 @@ struct Account {
     label: String,
 }
 
-/// The declared file a plugin changes for each kind of change.
+/// A level of a setting the CLI offers for its models: a reasoning effort,
+/// or a speed such as a fast mode. `id` is the value as the CLI writes it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Level {
+    id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+}
+
+/// The effort or speed in use.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CurrentLevel {
+    id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source: Option<Source>,
+}
+
+impl CurrentLevel {
+    /// Whether the CLI's own default sets it, so it follows the model.
+    fn is_default(&self) -> bool {
+        self.source
+            .as_ref()
+            .is_some_and(|source| source.layer == Layer::Default)
+    }
+}
+
+/// One model the agent offers. Its efforts and speeds are IDs of the
+/// agent's `efforts` and `speeds`; a model that lists none of a kind takes
+/// no setting of that kind.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ListedModel {
+    id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    /// The provider that serves it, an ID of the snapshot's `providers`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    efforts: Vec<String>,
+    /// The effort the CLI uses with the model when none is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    default_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    speeds: Vec<String>,
+    /// The speed the CLI uses with the model when none is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    default_speed: Option<String>,
+    /// How many tokens a prompt may hold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    context_window: Option<u64>,
+    /// A line about the model, as the plugin words it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+}
+
+/// The declared file a plugin changes for each kind of change. Changes of
+/// the model, effort and speed all go to `model`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ProviderTargets {
@@ -224,6 +299,9 @@ struct ProviderTargets {
     provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     profile: Option<String>,
+    /// The file that holds the CLI's own model menu.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model_menu: Option<String>,
 }
 
 /// The answer of a providers `read` function.
@@ -251,6 +329,23 @@ struct ProvidersSnapshot {
     /// Other environment variables the CLI reads, by name only.
     #[serde(default)]
     environment_names: Vec<String>,
+    /// The models the agent offers; empty when the plugin lists none.
+    #[serde(default)]
+    models: Vec<ListedModel>,
+    /// The reasoning efforts the CLI offers, lowest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    efforts: Vec<Level>,
+    /// The speeds the CLI offers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    speeds: Vec<Level>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    effort: Option<CurrentLevel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    speed: Option<CurrentLevel>,
+    /// The listed models the CLI's own model menu shows, from a plugin that
+    /// writes that menu.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model_menu: Option<Vec<String>>,
     #[serde(default)]
     targets: ProviderTargets,
 }
@@ -336,6 +431,45 @@ fn check_names(names: &[String], field: &str, valid: fn(&str) -> bool) -> Check 
         if !valid(name) || !seen.insert(name.as_str()) {
             return Err(format!("{field}[{index}]"));
         }
+    }
+    Ok(())
+}
+
+/// The efforts or speeds an agent offers: at most [`MAX_LEVELS`], IDs
+/// unique. Answers the IDs.
+fn check_levels<'a>(levels: &'a [Level], field: &str) -> Result<BTreeSet<&'a str>, String> {
+    if levels.len() > MAX_LEVELS {
+        return Err(field.to_string());
+    }
+    let mut ids = BTreeSet::new();
+    for (index, level) in levels.iter().enumerate() {
+        if !is_token(&level.id) || !ids.insert(level.id.as_str()) {
+            return Err(format!("{field}[{index}].id"));
+        }
+        if let Some(name) = &level.name {
+            check_name(name, &format!("{field}[{index}].name"))?;
+        }
+    }
+    Ok(ids)
+}
+
+/// The efforts or speeds one model takes: offered ones, each once, and a
+/// default among them.
+fn check_takes(
+    takes: &[String],
+    default: Option<&str>,
+    offered: &BTreeSet<&str>,
+    field: &str,
+    default_field: &str,
+) -> Check {
+    let mut seen = BTreeSet::new();
+    for (index, id) in takes.iter().enumerate() {
+        if !offered.contains(id.as_str()) || !seen.insert(id.as_str()) {
+            return Err(format!("{field}[{index}]"));
+        }
+    }
+    if default.is_some_and(|id| !seen.contains(id)) {
+        return Err(default_field.to_string());
     }
     Ok(())
 }
@@ -498,11 +632,13 @@ impl ProvidersSnapshot {
             "environmentNames",
             is_environment_name,
         )?;
+        self.check_models(&ids, file_ids)?;
         for (field, target) in [
             ("targets.providers", &self.targets.providers),
             ("targets.model", &self.targets.model),
             ("targets.provider", &self.targets.provider),
             ("targets.profile", &self.targets.profile),
+            ("targets.modelMenu", &self.targets.model_menu),
         ] {
             if target.as_deref().is_some_and(|id| !file_ids.contains(id)) {
                 return Err(field.into());
@@ -511,8 +647,165 @@ impl ProvidersSnapshot {
         Ok(())
     }
 
+    /// The listed models, the efforts and speeds the agent offers and the
+    /// ones in use, and the models the CLI's menu shows. `provider_ids` are
+    /// the providers the snapshot lists.
+    fn check_models(&self, provider_ids: &BTreeSet<&str>, file_ids: &BTreeSet<&str>) -> Check {
+        let efforts = check_levels(&self.efforts, "efforts")?;
+        let speeds = check_levels(&self.speeds, "speeds")?;
+        for (field, current) in [("effort", &self.effort), ("speed", &self.speed)] {
+            if let Some(current) = current {
+                if !is_token(&current.id) {
+                    return Err(format!("{field}.id"));
+                }
+                check_source(
+                    current.source.as_ref(),
+                    &format!("{field}.source"),
+                    file_ids,
+                )?;
+            }
+        }
+        if self.models.len() > MAX_MODELS {
+            return Err("models".into());
+        }
+        let mut ids = BTreeSet::new();
+        for (index, model) in self.models.iter().enumerate() {
+            let field = format!("models[{index}]");
+            check_name(&model.id, &format!("{field}.id"))?;
+            if !ids.insert(model.id.as_str()) {
+                return Err(format!("{field}.id"));
+            }
+            if let Some(name) = &model.name {
+                check_name(name, &format!("{field}.name"))?;
+            }
+            if model
+                .provider
+                .as_deref()
+                .is_some_and(|id| !provider_ids.contains(id))
+            {
+                return Err(format!("{field}.provider"));
+            }
+            check_takes(
+                &model.efforts,
+                model.default_effort.as_deref(),
+                &efforts,
+                &format!("{field}.efforts"),
+                &format!("{field}.defaultEffort"),
+            )?;
+            check_takes(
+                &model.speeds,
+                model.default_speed.as_deref(),
+                &speeds,
+                &format!("{field}.speeds"),
+                &format!("{field}.defaultSpeed"),
+            )?;
+            if model
+                .context_window
+                .is_some_and(|tokens| tokens == 0 || tokens > MAX_CONTEXT_WINDOW)
+            {
+                return Err(format!("{field}.contextWindow"));
+            }
+            check_description(
+                model.description.as_deref(),
+                &format!("{field}.description"),
+            )?;
+        }
+        if let Some(menu) = &self.model_menu {
+            if menu.len() > MAX_MODELS {
+                return Err("modelMenu".into());
+            }
+            let mut seen = BTreeSet::new();
+            for (index, id) in menu.iter().enumerate() {
+                if !ids.contains(id.as_str()) || !seen.insert(id.as_str()) {
+                    return Err(format!("modelMenu[{index}]"));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn find(&self, id: &str) -> Option<&Provider> {
         self.providers.iter().find(|provider| provider.id == id)
+    }
+
+    fn listed(&self, id: &str) -> Option<&ListedModel> {
+        self.models.iter().find(|model| model.id == id)
+    }
+
+    /// Refuses a model, effort or speed the listed models rule out. A model
+    /// the change sets is one the plugin lists, when it lists any. An effort
+    /// or speed the change sets is one the agent offers and, when the plugin
+    /// lists the model in use after the change, one that model takes. A new
+    /// model also takes the effort and speed the change keeps, unless the
+    /// CLI's default sets them or the model lists none of that kind.
+    fn check_selection(
+        &self,
+        model: Option<&str>,
+        effort: Option<&str>,
+        speed: Option<&str>,
+    ) -> Result<(), CoreError> {
+        if model.is_some_and(|id| !self.models.is_empty() && self.listed(id).is_none()) {
+            return Err(unknown_model());
+        }
+        let listed = model
+            .or(self.model.as_ref().map(|current| current.id.as_str()))
+            .and_then(|id| self.listed(id));
+        // One kind of level: the ID the change sets, the levels the agent
+        // offers, the level in use, the levels a listed model takes, and the
+        // refusal of an ID the agent does not offer.
+        struct Kind<'a> {
+            set: Option<&'a str>,
+            offered: &'a [Level],
+            current: Option<&'a CurrentLevel>,
+            taken_by: fn(&ListedModel) -> &[String],
+            unknown: fn() -> CoreError,
+        }
+        let kinds = [
+            Kind {
+                set: effort,
+                offered: &self.efforts,
+                current: self.effort.as_ref(),
+                taken_by: |model| &model.efforts,
+                unknown: unknown_effort,
+            },
+            Kind {
+                set: speed,
+                offered: &self.speeds,
+                current: self.speed.as_ref(),
+                taken_by: |model| &model.speeds,
+                unknown: unknown_speed,
+            },
+        ];
+        for Kind {
+            set,
+            offered,
+            current,
+            taken_by,
+            unknown,
+        } in kinds
+        {
+            let takes = listed.map(taken_by);
+            let takes_it = |id: &str| takes.is_none_or(|takes| takes.iter().any(|took| took == id));
+            match set {
+                Some(value) => {
+                    if !offered.iter().any(|level| level.id == value) {
+                        return Err(unknown());
+                    }
+                    if !takes_it(value) {
+                        return Err(unsupported_combination());
+                    }
+                }
+                None if model.is_some() => {
+                    let kept = current.filter(|current| !current.is_default());
+                    let some_taken = takes.is_some_and(|takes| !takes.is_empty());
+                    if kept.is_some_and(|kept| some_taken && !takes_it(&kept.id)) {
+                        return Err(unsupported_combination());
+                    }
+                }
+                None => {}
+            }
+        }
+        Ok(())
     }
 }
 
@@ -592,6 +885,25 @@ enum ProviderChange {
     },
     SetModel {
         model: String,
+        /// The effort to use with the model; only for an agent that
+        /// declares `setEffort`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<String>,
+        /// The speed to use with the model; only for an agent that declares
+        /// `setSpeed`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        speed: Option<String>,
+    },
+    SetEffort {
+        effort: String,
+    },
+    SetSpeed {
+        speed: String,
+    },
+    /// The listed models the CLI's own model menu shows. Core makes this
+    /// change when the models Lithe shows change; the host never does.
+    SetModelMenu {
+        models: Vec<String>,
     },
     SetProvider {
         id: String,
@@ -606,6 +918,7 @@ enum ProviderChange {
 enum Target {
     Providers,
     Model,
+    ModelMenu,
     Provider,
     Profile,
 }
@@ -617,7 +930,8 @@ impl ProviderChange {
             | Self::UpdateProvider { .. }
             | Self::RemoveProvider { .. }
             | Self::SetProviderEnabled { .. } => Target::Providers,
-            Self::SetModel { .. } => Target::Model,
+            Self::SetModel { .. } | Self::SetEffort { .. } | Self::SetSpeed { .. } => Target::Model,
+            Self::SetModelMenu { .. } => Target::ModelMenu,
             Self::SetProvider { .. } => Target::Provider,
             Self::SetProfile { .. } => Target::Profile,
         }
@@ -692,7 +1006,16 @@ impl ProviderChange {
                     Err("id".into())
                 }
             }
-            Self::SetModel { model } => check_name(model, "model"),
+            Self::SetModel {
+                model,
+                effort,
+                speed,
+            } => check_name(model, "model")
+                .and_then(|()| check_level_value(effort.as_deref(), "effort"))
+                .and_then(|()| check_level_value(speed.as_deref(), "speed")),
+            Self::SetEffort { effort } => check_level_value(Some(effort), "effort"),
+            Self::SetSpeed { speed } => check_level_value(Some(speed), "speed"),
+            Self::SetModelMenu { models } => check_model_ids(models, "models", MAX_MODELS),
             Self::SetProfile { name } => check_name(name, "name"),
         };
         fields.map_err(|field| invalid_change(&format!("The change's {field} is invalid.")))
@@ -752,9 +1075,30 @@ impl ProviderChange {
                     ));
                 }
             }
-            Self::SetModel { .. } => {
+            Self::SetModel {
+                model,
+                effort,
+                speed,
+            } => {
                 overridden(snapshot.model.as_ref().and_then(|m| m.source.as_ref()))?;
+                if effort.is_some() {
+                    overridden(snapshot.effort.as_ref().and_then(|e| e.source.as_ref()))?;
+                }
+                if speed.is_some() {
+                    overridden(snapshot.speed.as_ref().and_then(|s| s.source.as_ref()))?;
+                }
+                snapshot.check_selection(Some(model), effort.as_deref(), speed.as_deref())?;
             }
+            Self::SetEffort { effort } => {
+                overridden(snapshot.effort.as_ref().and_then(|e| e.source.as_ref()))?;
+                snapshot.check_selection(None, Some(effort), None)?;
+            }
+            Self::SetSpeed { speed } => {
+                overridden(snapshot.speed.as_ref().and_then(|s| s.source.as_ref()))?;
+                snapshot.check_selection(None, None, Some(speed))?;
+            }
+            // Core builds the menu from the listed models itself.
+            Self::SetModelMenu { .. } => {}
             Self::SetProvider { id } => {
                 if !saved.iter().any(|provider| provider.id == *id) {
                     snapshot.find(id).ok_or_else(unknown_provider)?;
@@ -893,11 +1237,53 @@ impl ProviderChange {
             Self::SetProviderEnabled { id, enabled } => snapshot
                 .find(id)
                 .is_some_and(|found| found.enabled == Some(*enabled)),
-            Self::SetModel { model } => snapshot.model.as_ref().is_some_and(|m| m.id == *model),
+            Self::SetModel {
+                model,
+                effort,
+                speed,
+            } => {
+                snapshot.model.as_ref().is_some_and(|m| m.id == *model)
+                    && level_shows(snapshot.effort.as_ref(), effort.as_deref())
+                    && level_shows(snapshot.speed.as_ref(), speed.as_deref())
+            }
+            Self::SetEffort { effort } => level_shows(snapshot.effort.as_ref(), Some(effort)),
+            Self::SetSpeed { speed } => level_shows(snapshot.speed.as_ref(), Some(speed)),
+            Self::SetModelMenu { models } => snapshot.model_menu.as_ref().is_some_and(|menu| {
+                menu.iter().collect::<BTreeSet<_>>() == models.iter().collect::<BTreeSet<_>>()
+            }),
             Self::SetProvider { id } => snapshot.provider.as_ref().is_some_and(|p| p.id == *id),
             Self::SetProfile { name } => snapshot.profile.as_ref().is_some_and(|p| p.name == *name),
         }
     }
+}
+
+/// Whether a re-read effort or speed is `wanted`; nothing wanted always
+/// shows.
+fn level_shows(current: Option<&CurrentLevel>, wanted: Option<&str>) -> bool {
+    wanted.is_none_or(|wanted| current.is_some_and(|current| current.id == wanted))
+}
+
+/// An effort or speed a change sets, as the CLI names it.
+fn check_level_value(value: Option<&str>, field: &str) -> Check {
+    if value.is_some_and(|value| !is_token(value)) {
+        return Err(field.to_string());
+    }
+    Ok(())
+}
+
+/// At most `max` distinct model IDs.
+fn check_model_ids(ids: &[String], field: &str, max: usize) -> Check {
+    if ids.len() > max {
+        return Err(field.to_string());
+    }
+    let mut seen = BTreeSet::new();
+    for (index, id) in ids.iter().enumerate() {
+        check_name(id, &format!("{field}[{index}]"))?;
+        if !seen.insert(id.as_str()) {
+            return Err(format!("{field}[{index}]"));
+        }
+    }
+    Ok(())
 }
 
 /// The provider the configuration currently uses, as the plugin listed it.
@@ -956,6 +1342,46 @@ fn invalid_change(message: &str) -> CoreError {
         ErrorCode::InvalidRequest,
         "agentProviders.invalidChange",
         message,
+    )
+}
+
+fn unsupported_operation() -> CoreError {
+    refusal(
+        ErrorCode::NotSupported,
+        "agentProviders.unsupportedOperation",
+        "The agent plugin does not declare this change.",
+    )
+}
+
+fn unknown_model() -> CoreError {
+    refusal(
+        ErrorCode::EntryNotFound,
+        "agentProviders.unknownModel",
+        "The agent plugin does not list this model.",
+    )
+}
+
+fn unknown_effort() -> CoreError {
+    refusal(
+        ErrorCode::EntryNotFound,
+        "agentProviders.unknownEffort",
+        "The agent offers no reasoning effort with this ID.",
+    )
+}
+
+fn unknown_speed() -> CoreError {
+    refusal(
+        ErrorCode::EntryNotFound,
+        "agentProviders.unknownSpeed",
+        "The agent offers no speed with this ID.",
+    )
+}
+
+fn unsupported_combination() -> CoreError {
+    refusal(
+        ErrorCode::InvalidRequest,
+        "agentProviders.unsupportedCombination",
+        "The model does not take this reasoning effort or speed.",
     )
 }
 
@@ -1079,6 +1505,13 @@ fn list_view(view: &mut Value, snapshot: &ProvidersSnapshot, saved: Option<&[Sav
     if let Some(active) = active {
         view["provider"]["id"] = json!(active.id);
         view["provider"]["name"] = json!(active.name);
+        if let Some(Value::Array(models)) = view.get_mut("models") {
+            for model in models.iter_mut() {
+                if model["provider"].as_str() == current_id {
+                    model["provider"] = json!(active.id);
+                }
+            }
+        }
     }
     let Some(saved) = saved else {
         return;
@@ -1096,6 +1529,90 @@ fn list_view(view: &mut Value, snapshot: &ProvidersSnapshot, saved: Option<&[Sav
     match view.get_mut("providers") {
         Some(Value::Array(providers)) => providers.extend(listed),
         _ => view["providers"] = json!(listed),
+    }
+}
+
+/// The operation of the change to the CLI's own model menu.
+const MODEL_MENU_OPERATION: &str = "setModelMenu";
+
+/// Whether the agent's plugin writes the CLI's own model menu.
+fn writes_model_menu(declared: &ProvidersDeclaration) -> bool {
+    declared.edit.is_some()
+        && declared
+            .operations
+            .iter()
+            .any(|op| op == MODEL_MENU_OPERATION)
+}
+
+/// Decodes a change of `op` the manifest declares and checks its own
+/// fields. A model change carries an effort or speed only for an agent that
+/// also declares `setEffort` or `setSpeed`.
+fn prepared_change(
+    declared: &ProvidersDeclaration,
+    op: &str,
+    change: Value,
+) -> Result<ProviderChange, CoreError> {
+    if op == "invalid" {
+        let host_operations: Vec<&str> = PROVIDER_OPERATIONS
+            .into_iter()
+            .filter(|op| *op != MODEL_MENU_OPERATION)
+            .collect();
+        return Err(invalid_change(&format!(
+            "A change's op is one of {}.",
+            host_operations.join(", ")
+        )));
+    }
+    let declares = |op: &str| declared.operations.iter().any(|declared| declared == op);
+    if declared.edit.is_none() || !declares(op) {
+        return Err(unsupported_operation());
+    }
+    let change: ProviderChange = serde_json::from_value(change)
+        .map_err(|_| invalid_change("The change does not have the fields its op takes."))?;
+    if let ProviderChange::SetModel { effort, speed, .. } = &change {
+        if (effort.is_some() && !declares("setEffort"))
+            || (speed.is_some() && !declares("setSpeed"))
+        {
+            return Err(unsupported_operation());
+        }
+    }
+    change.check(declared.list_kept_by)?;
+    Ok(change)
+}
+
+/// Logs the outcome of one command that changes an agent's models or
+/// providers; `change` is the operation or the command's own name.
+fn log_change(
+    agent: &CatalogAgent,
+    change: &str,
+    started: Instant,
+    outcome: &Result<bool, CoreError>,
+) {
+    match outcome {
+        Ok(changed) => log(
+            "agent.providers.change_applied",
+            [
+                ("plugin", json!(agent.plugin_id)),
+                ("agent", json!(agent.agent.id)),
+                ("change", json!(change)),
+                ("changed", json!(changed)),
+                ("duration_ms", json!(elapsed_ms(started))),
+            ],
+        ),
+        Err(error) => log(
+            "agent.providers.change_failed",
+            [
+                ("plugin", json!(agent.plugin_id)),
+                ("agent", json!(agent.agent.id)),
+                ("change", json!(change)),
+                (
+                    "reason",
+                    json!(error
+                        .details
+                        .as_deref()
+                        .unwrap_or("agentProviders.applyFailed")),
+                ),
+            ],
+        ),
     }
 }
 
@@ -1122,8 +1639,24 @@ struct ApplyRequest {
 }
 
 impl Library {
+    /// Reads the agent's snapshot through its plugin and remembers the models
+    /// it lists.
+    fn read_and_remember(
+        &self,
+        runtime: &Runtime,
+        agent: &CatalogAgent,
+        paths: &AgentPaths,
+    ) -> Result<ProvidersSnapshot, CoreError> {
+        let (configuration, declared) = declaration(agent).ok_or_else(not_declared)?;
+        let snapshot =
+            read_providers(&*runtime.link, agent, configuration, declared, &paths.files)?;
+        self.catalogs.remember(&agent.record_key(), &snapshot);
+        Ok(snapshot)
+    }
+
     /// `agentProviders.read`: each agent that declares providers (or the one
-    /// `agent` names) with its model, providers, profiles and account label.
+    /// `agent` names) with its model, providers, profiles, account label and
+    /// the models it offers, each with whether Lithe's pickers show it.
     pub fn read_providers(&self, runtime: &Runtime, payload: Value) -> Result<Value, CoreError> {
         let request: ReadRequest = crate::decode(payload)?;
         let started = Instant::now();
@@ -1134,12 +1667,17 @@ impl Library {
                 declaration(&agent).ok_or_else(not_declared)?;
                 vec![agent]
             }
-            None => runtime
-                .catalog
-                .configurable()
-                .into_iter()
-                .filter(|agent| declaration(agent).is_some())
-                .collect(),
+            None => {
+                let agents: Vec<CatalogAgent> = runtime
+                    .catalog
+                    .configurable()
+                    .into_iter()
+                    .filter(|agent| declaration(agent).is_some())
+                    .collect();
+                self.catalogs
+                    .retain(&agents.iter().map(CatalogAgent::record_key).collect());
+                agents
+            }
         };
         let mut failed = 0u64;
         let entries: Vec<Value> = agents
@@ -1167,17 +1705,23 @@ impl Library {
                 {
                     entry["backup"] = backup.answer();
                 }
-                let read =
-                    read_providers(&*runtime.link, agent, configuration, declared, &paths.files)
-                        .and_then(|snapshot| match declared.list_kept_by {
-                            ListKeptBy::Lithe => saved::load(&config, &agent.record_key())
-                                .map(|saved| (snapshot, Some(saved))),
-                            ListKeptBy::Cli => Ok((snapshot, None)),
-                        });
+                let key = agent.record_key();
+                let read = self
+                    .read_and_remember(runtime, agent, &paths)
+                    .and_then(|snapshot| match declared.list_kept_by {
+                        ListKeptBy::Lithe => {
+                            saved::load(&config, &key).map(|saved| (snapshot, Some(saved)))
+                        }
+                        ListKeptBy::Cli => Ok((snapshot, None)),
+                    })
+                    .and_then(|(snapshot, saved)| {
+                        models::hidden(&config, &key).map(|hidden| (snapshot, saved, hidden))
+                    });
                 match read {
-                    Ok((snapshot, saved)) => {
+                    Ok((snapshot, saved, hidden)) => {
                         let mut view = snapshot_view(&snapshot, &paths.files);
                         list_view(&mut view, &snapshot, saved.as_deref());
+                        models::shown_view(&mut view, &hidden);
                         if let (Value::Object(entry), Value::Object(view)) = (&mut entry, view) {
                             entry.extend(view);
                         }
@@ -1228,33 +1772,7 @@ impl Library {
             .unwrap_or("invalid")
             .to_string();
         let outcome = self.apply_providers_checked(runtime, &agent, &op, request.change);
-        match &outcome {
-            Ok(changed) => log(
-                "agent.providers.change_applied",
-                [
-                    ("plugin", json!(agent.plugin_id)),
-                    ("agent", json!(agent.agent.id)),
-                    ("change", json!(op)),
-                    ("changed", json!(changed)),
-                    ("duration_ms", json!(elapsed_ms(started))),
-                ],
-            ),
-            Err(error) => log(
-                "agent.providers.change_failed",
-                [
-                    ("plugin", json!(agent.plugin_id)),
-                    ("agent", json!(agent.agent.id)),
-                    ("change", json!(op)),
-                    (
-                        "reason",
-                        json!(error
-                            .details
-                            .as_deref()
-                            .unwrap_or("agentProviders.applyFailed")),
-                    ),
-                ],
-            ),
-        }
+        log_change(&agent, &op, started, &outcome);
         outcome.map(|changed| json!({ "changed": changed }))
     }
 
@@ -1266,28 +1784,18 @@ impl Library {
         change: Value,
     ) -> Result<bool, CoreError> {
         let (configuration, declared) = declaration(agent).ok_or_else(not_declared)?;
-        if op == "invalid" {
+        if op == MODEL_MENU_OPERATION {
             return Err(invalid_change(
-                "A change's op is one of addProvider, updateProvider, removeProvider, setProviderEnabled, setModel, setProvider or setProfile.",
+                "The CLI's model menu follows the models Lithe shows; change them with agentProviders.showModels.",
             ));
         }
-        if declared.edit.is_none() || !declared.operations.iter().any(|declared| declared == op) {
-            return Err(refusal(
-                ErrorCode::NotSupported,
-                "agentProviders.unsupportedOperation",
-                "The agent plugin does not declare this change.",
-            ));
-        }
-        let change: ProviderChange = serde_json::from_value(change)
-            .map_err(|_| invalid_change("The change does not have the fields its op takes."))?;
+        let change = prepared_change(declared, op, change)?;
         let kept_by = declared.list_kept_by;
-        change.check(kept_by)?;
 
         let config = self.config()?;
         let paths = agent_paths(&config, configuration);
-        let link = &*runtime.link;
         let agent_key = agent.record_key();
-        let snapshot = read_providers(link, agent, configuration, declared, &paths.files)?;
+        let snapshot = self.read_and_remember(runtime, agent, &paths)?;
         let saved_before = match kept_by {
             ListKeptBy::Lithe => Some(saved::load(&config, &agent_key)?),
             ListKeptBy::Cli => None,
@@ -1383,6 +1891,7 @@ impl Library {
         let target = match change.target() {
             Target::Providers => snapshot.targets.providers.as_deref(),
             Target::Model => snapshot.targets.model.as_deref(),
+            Target::ModelMenu => snapshot.targets.model_menu.as_deref(),
             Target::Provider => snapshot.targets.provider.as_deref(),
             Target::Profile => snapshot.targets.profile.as_deref(),
         };

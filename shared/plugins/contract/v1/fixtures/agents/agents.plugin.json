@@ -94,6 +94,9 @@
             "updateProvider",
             "removeProvider",
             "setModel",
+            "setEffort",
+            "setSpeed",
+            "setModelMenu",
             "setProvider"
           ]
         }
