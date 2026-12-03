@@ -1,0 +1,455 @@
+//! Which listed models Lithe's pickers show for each agent
+//! (`agentProviders.showModels`), and an agent's model settings as one group
+//! (`agentProviders.readModelSettings` and `agentProviders.applyModelSettings`).
+//!
+//! A plugin may list the models an agent offers in its providers `read`
+//! answer. Core keeps the models the user hid, in `models.json` in the
+//! library directory, owner-only: one entry per agent record key with the
+//! IDs hidden, in the order they were hidden. Every listed model the user did
+//! not hide is shown, so a model the plugin adds later is shown, and a hidden
+//! model the plugin stops listing keeps its record for when it comes back.
+//! A change drops the oldest records of models no longer listed once an
+//! agent has more than [`MAX_HIDDEN`]. The file lives as long as the library
+//! directory and holds no secret.
+//!
+//! A plugin that declares `setModelMenu` writes the shown models into the
+//! CLI's own model menu: Core saves the switches, then hands the plugin's
+//! `edit` the shown models through a staged copy, and puts the switches back
+//! when the edit fails. Without it, the switches change only Lithe's pickers.
+//!
+//! Core remembers the model IDs each agent's plugin last listed, in memory
+//! ([`Catalogs`]), so a switch the user flips is checked without asking the
+//! plugin again; a plugin that writes the menu is always read again.
+
+use super::super::{
+    agent_paths, check_name, configurable_agent, ensure_private_directory, read_bounded,
+    require_user, unreadable_file, write_failed, write_replacing, Config, Library,
+    MAX_LIBRARY_FILE_BYTES,
+};
+use super::{
+    check_level_value, check_model_ids, declaration, invalid_change, log_change, not_declared,
+    prepared_change, unknown_model, writes_model_menu, ProviderChange, ProvidersSnapshot,
+};
+use crate::catalog::CatalogAgent;
+use crate::Runtime;
+use lithe_protocol::CoreError;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Mutex, PoisonError};
+use std::time::Instant;
+
+const MODELS_FILE: &str = "models.json";
+/// Most hidden models Core keeps for one agent.
+const MAX_HIDDEN: usize = 1024;
+
+// ---------------------------------------------------------------------------
+// The switches Core keeps.
+
+/// One agent's switches.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AgentModels {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    hidden: Vec<String>,
+}
+
+/// The whole file.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ModelsFile {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    agents: BTreeMap<String, AgentModels>,
+}
+
+fn read_file(config: &Config) -> Result<ModelsFile, CoreError> {
+    let bytes = read_bounded(&config.directory.join(MODELS_FILE), MAX_LIBRARY_FILE_BYTES)
+        .map_err(|_| unreadable_file())?;
+    match bytes {
+        None => Ok(ModelsFile::default()),
+        Some(bytes) => serde_json::from_slice::<ModelsFile>(&bytes)
+            .ok()
+            .filter(|file| {
+                file.version == 0
+                    && file
+                        .agents
+                        .values()
+                        .all(|agent| check_model_ids(&agent.hidden, "hidden", MAX_HIDDEN).is_ok())
+            })
+            .ok_or_else(unreadable_file),
+    }
+}
+
+/// The models the user hid for the agent, in the order they were hidden.
+pub(super) fn hidden(config: &Config, agent_key: &str) -> Result<Vec<String>, CoreError> {
+    Ok(read_file(config)?
+        .agents
+        .remove(agent_key)
+        .map(|agent| agent.hidden)
+        .unwrap_or_default())
+}
+
+/// Replaces the agent's hidden models; an empty list removes its entry.
+fn store(config: &Config, agent_key: &str, hidden: &[String]) -> Result<(), CoreError> {
+    let mut file = read_file(config)?;
+    if hidden.is_empty() {
+        file.agents.remove(agent_key);
+    } else {
+        file.agents.insert(
+            agent_key.to_string(),
+            AgentModels {
+                hidden: hidden.to_vec(),
+            },
+        );
+    }
+    ensure_private_directory(&config.directory)?;
+    let bytes = serde_json::to_vec_pretty(&file).map_err(|_| write_failed())?;
+    write_replacing(&config.directory.join(MODELS_FILE), &bytes).map_err(|_| write_failed())
+}
+
+/// Keeps at most [`MAX_HIDDEN`] records, dropping the oldest of the models
+/// the plugin no longer lists first. `listed` holds at most `MAX_MODELS`
+/// IDs, fewer than `MAX_HIDDEN`, so this always fits.
+fn pruned(mut hidden: Vec<String>, listed: &BTreeSet<&str>) -> Vec<String> {
+    let mut excess = hidden.len().saturating_sub(MAX_HIDDEN);
+    hidden.retain(|id| {
+        let drop = excess > 0 && !listed.contains(id.as_str());
+        if drop {
+            excess -= 1;
+        }
+        !drop
+    });
+    hidden
+}
+
+/// Adds `shown` to each model of an `agentProviders.read` entry.
+pub(super) fn shown_view(view: &mut Value, hidden: &[String]) {
+    if let Some(Value::Array(models)) = view.get_mut("models") {
+        for model in models.iter_mut() {
+            let shown = model["id"]
+                .as_str()
+                .is_none_or(|id| !hidden.iter().any(|hidden| hidden == id));
+            model["shown"] = json!(shown);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The models each plugin last listed.
+
+/// The IDs of the models each agent's plugin last listed, by agent record
+/// key, from the last snapshot Core read for the agent itself (never from a
+/// staged copy). At most one list of at most `MAX_MODELS` IDs per agent the
+/// catalog has.
+#[derive(Default)]
+pub(in crate::library) struct Catalogs(Mutex<BTreeMap<String, Vec<String>>>);
+
+impl Catalogs {
+    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Vec<String>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Remembers the models a snapshot of the agent lists.
+    pub(super) fn remember(&self, agent_key: &str, snapshot: &ProvidersSnapshot) {
+        self.lock()
+            .insert(agent_key.to_string(), listed_ids(snapshot));
+    }
+
+    /// Forgets the agents not in `keys`, such as those of a removed plugin.
+    pub(super) fn retain(&self, keys: &BTreeSet<String>) {
+        self.lock().retain(|key, _| keys.contains(key));
+    }
+
+    fn get(&self, agent_key: &str) -> Option<Vec<String>> {
+        self.lock().get(agent_key).cloned()
+    }
+}
+
+fn listed_ids(snapshot: &ProvidersSnapshot) -> Vec<String> {
+    snapshot
+        .models
+        .iter()
+        .map(|model| model.id.clone())
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// The settings as one group.
+
+/// An agent's model settings as one group: the models Lithe's pickers hide,
+/// and the model, reasoning effort and speed the CLI uses. A model plan
+/// keeps one of these and applies it whole.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ModelSettings {
+    /// Every record the agent keeps, also of models no longer listed.
+    hidden: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    speed: Option<String>,
+}
+
+impl ModelSettings {
+    fn check(&self) -> Result<(), CoreError> {
+        check_model_ids(&self.hidden, "hidden", MAX_HIDDEN)
+            .and_then(|()| match &self.model {
+                Some(model) => check_name(model, "model"),
+                None => Ok(()),
+            })
+            .and_then(|()| check_level_value(self.effort.as_deref(), "effort"))
+            .and_then(|()| check_level_value(self.speed.as_deref(), "speed"))
+            .map_err(|field| invalid_change(&format!("The settings' {field} is invalid.")))
+    }
+
+    /// The changes that make the CLI use the settings' model, effort and
+    /// speed, in order: one `setModel` that carries the effort and speed
+    /// that change with it, or a `setEffort` and a `setSpeed`. A value the
+    /// settings leave out, or that is already in use, changes nothing.
+    fn selection_changes(&self, snapshot: &ProvidersSnapshot) -> Vec<(&'static str, Value)> {
+        let differs = |wanted: &Option<String>, now: Option<&str>| {
+            wanted.clone().filter(|wanted| Some(wanted.as_str()) != now)
+        };
+        let model = differs(&self.model, snapshot.model.as_ref().map(|m| m.id.as_str()));
+        let effort = differs(
+            &self.effort,
+            snapshot.effort.as_ref().map(|e| e.id.as_str()),
+        );
+        let speed = differs(&self.speed, snapshot.speed.as_ref().map(|s| s.id.as_str()));
+        if let Some(model) = model {
+            let change = ProviderChange::SetModel {
+                model,
+                effort,
+                speed,
+            };
+            return vec![("setModel", json!(change))];
+        }
+        let mut changes = Vec::new();
+        if let Some(effort) = effort {
+            changes.push(("setEffort", json!(ProviderChange::SetEffort { effort })));
+        }
+        if let Some(speed) = speed {
+            changes.push(("setSpeed", json!(ProviderChange::SetSpeed { speed })));
+        }
+        changes
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Commands.
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ShowRequest {
+    agent: String,
+    #[serde(default)]
+    show: Vec<String>,
+    #[serde(default)]
+    hide: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SettingsRequest {
+    agent: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ApplySettingsRequest {
+    agent: String,
+    settings: ModelSettings,
+}
+
+impl Library {
+    /// `agentProviders.showModels`: shows and hides listed models in Lithe's
+    /// pickers, and in the CLI's own menu when the plugin writes it.
+    pub fn show_models(&self, runtime: &Runtime, payload: Value) -> Result<Value, CoreError> {
+        require_user()?;
+        let request: ShowRequest = crate::decode(payload)?;
+        let started = Instant::now();
+        let agent = configurable_agent(runtime, &request.agent)?;
+        let outcome = self.show_models_checked(runtime, &agent, request.show, request.hide);
+        log_change(&agent, "showModels", started, &outcome);
+        outcome.map(|changed| json!({ "changed": changed }))
+    }
+
+    fn show_models_checked(
+        &self,
+        runtime: &Runtime,
+        agent: &CatalogAgent,
+        show: Vec<String>,
+        hide: Vec<String>,
+    ) -> Result<bool, CoreError> {
+        check_model_ids(&show, "show", super::MAX_MODELS)
+            .and_then(|()| check_model_ids(&hide, "hide", super::MAX_MODELS))
+            .map_err(|field| invalid_change(&format!("The change's {field} is invalid.")))?;
+        if show.is_empty() && hide.is_empty() {
+            return Err(invalid_change(
+                "A change shows or hides at least one model.",
+            ));
+        }
+        if show.iter().any(|id| hide.contains(id)) {
+            return Err(invalid_change("A change shows or hides a model, not both."));
+        }
+        self.change_hidden(runtime, agent, |listed, mut hidden| {
+            if show
+                .iter()
+                .chain(&hide)
+                .any(|id| !listed.contains(id.as_str()))
+            {
+                return Err(unknown_model());
+            }
+            hidden.retain(|id| !show.contains(id));
+            for id in hide {
+                if !hidden.contains(&id) {
+                    hidden.push(id);
+                }
+            }
+            Ok(pruned(hidden, listed))
+        })
+    }
+
+    /// Replaces the agent's hidden models with what `change` makes of them,
+    /// given the listed model IDs, and has the CLI's menu follow when the
+    /// plugin writes it. Answers whether anything changed.
+    fn change_hidden(
+        &self,
+        runtime: &Runtime,
+        agent: &CatalogAgent,
+        change: impl FnOnce(&BTreeSet<&str>, Vec<String>) -> Result<Vec<String>, CoreError>,
+    ) -> Result<bool, CoreError> {
+        let (configuration, declared) = declaration(agent).ok_or_else(not_declared)?;
+        let config = self.config()?;
+        let paths = agent_paths(&config, configuration);
+        let key = agent.record_key();
+        // The menu is written from the configuration as it is now.
+        let snapshot = if writes_model_menu(declared) {
+            Some(self.read_and_remember(runtime, agent, &paths)?)
+        } else {
+            None
+        };
+        let ids = match (&snapshot, self.catalogs.get(&key)) {
+            (Some(snapshot), _) => listed_ids(snapshot),
+            (None, Some(ids)) => ids,
+            (None, None) => listed_ids(&self.read_and_remember(runtime, agent, &paths)?),
+        };
+        let listed: BTreeSet<&str> = ids.iter().map(String::as_str).collect();
+        let (before, after) = {
+            let _writing = self.lock_writing();
+            let before = hidden(&config, &key)?;
+            let after = change(&listed, before.clone())?;
+            if after != before {
+                store(&config, &key, &after)?;
+            }
+            (before, after)
+        };
+        let saved = after != before;
+        let Some(snapshot) = snapshot else {
+            return Ok(saved);
+        };
+        let shown: Vec<String> = ids
+            .iter()
+            .filter(|id| !after.contains(id))
+            .cloned()
+            .collect();
+        let in_menu: Option<BTreeSet<&String>> = snapshot
+            .model_menu
+            .as_ref()
+            .map(|menu| menu.iter().collect());
+        if in_menu == Some(shown.iter().collect()) {
+            return Ok(saved);
+        }
+        let menu = ProviderChange::SetModelMenu { models: shown };
+        let edited = self.edit_providers(
+            runtime,
+            agent,
+            &config,
+            &paths,
+            &snapshot,
+            &menu,
+            json!(menu),
+            None,
+        );
+        if edited.is_err() && saved {
+            let _writing = self.lock_writing();
+            // The plugin's refusal is what the user needs to see; switches
+            // that cannot be put back read as the user just set them.
+            // log-exempt: Same failure already recorded: this put-back follows the menu edit failure returned below, which the command logs as agent.providers.change_failed and the request trace records; switches it cannot put back stay as the user set them, and Lithe's pickers show them.
+            let _ = store(&config, &key, &before);
+        }
+        edited.map(|changed| changed || saved)
+    }
+
+    /// `agentProviders.readModelSettings`: the agent's switches and the
+    /// model, effort and speed it uses, as one group.
+    pub fn read_model_settings(
+        &self,
+        runtime: &Runtime,
+        payload: Value,
+    ) -> Result<Value, CoreError> {
+        let request: SettingsRequest = crate::decode(payload)?;
+        let agent = configurable_agent(runtime, &request.agent)?;
+        let (configuration, _) = declaration(&agent).ok_or_else(not_declared)?;
+        let config = self.config()?;
+        let paths = agent_paths(&config, configuration);
+        let snapshot = self.read_and_remember(runtime, &agent, &paths)?;
+        let settings = ModelSettings {
+            hidden: hidden(&config, &agent.record_key())?,
+            model: snapshot.model.map(|model| model.id),
+            effort: snapshot.effort.map(|effort| effort.id),
+            speed: snapshot.speed.map(|speed| speed.id),
+        };
+        Ok(json!({ "settings": settings }))
+    }
+
+    /// `agentProviders.applyModelSettings`: makes the agent use the
+    /// settings' model, effort and speed, then replaces its switches.
+    pub fn apply_model_settings(
+        &self,
+        runtime: &Runtime,
+        payload: Value,
+    ) -> Result<Value, CoreError> {
+        require_user()?;
+        let request: ApplySettingsRequest = crate::decode(payload)?;
+        let started = Instant::now();
+        let agent = configurable_agent(runtime, &request.agent)?;
+        let outcome = self.apply_model_settings_checked(runtime, &agent, request.settings);
+        log_change(&agent, "applyModelSettings", started, &outcome);
+        outcome.map(|changed| json!({ "changed": changed }))
+    }
+
+    fn apply_model_settings_checked(
+        &self,
+        runtime: &Runtime,
+        agent: &CatalogAgent,
+        settings: ModelSettings,
+    ) -> Result<bool, CoreError> {
+        settings.check()?;
+        let (configuration, declared) = declaration(agent).ok_or_else(not_declared)?;
+        let config = self.config()?;
+        let paths = agent_paths(&config, configuration);
+        let snapshot = self.read_and_remember(runtime, agent, &paths)?;
+        // Every change is checked before the first is made, so a refused
+        // one leaves the configuration as it was.
+        let changes = settings.selection_changes(&snapshot);
+        for (op, change) in &changes {
+            prepared_change(declared, op, change.clone())?.check_against(
+                &snapshot,
+                declared.list_kept_by,
+                &[],
+            )?;
+        }
+        let mut changed = false;
+        for (op, change) in changes {
+            changed |= self.apply_providers_checked(runtime, agent, op, change)?;
+        }
+        let hidden = settings.hidden;
+        changed |= self.change_hidden(runtime, agent, |_, _| Ok(hidden))?;
+        Ok(changed)
+    }
+}

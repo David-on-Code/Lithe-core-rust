@@ -95,12 +95,15 @@ pub const MAX_CONFIGURATION_FILES: usize = 8;
 
 /// The changes a providers `edit` function can make, in the order the
 /// contract lists them. An agent declares the ones its CLI supports.
-pub const PROVIDER_OPERATIONS: [&str; 7] = [
+pub const PROVIDER_OPERATIONS: [&str; 10] = [
     "addProvider",
     "updateProvider",
     "removeProvider",
     "setProviderEnabled",
     "setModel",
+    "setEffort",
+    "setSpeed",
+    "setModelMenu",
     "setProvider",
     "setProfile",
 ];
@@ -172,14 +175,16 @@ pub struct ConfigurationDeclaration {
 }
 
 /// The model and model providers of an agent, read and changed by backend
-/// functions in the declared configuration files. Keys are write-only: a
+/// functions in the declared configuration files. `read` may also list the
+/// models the agent offers with the reasoning efforts and speeds each takes;
+/// Core keeps which of them Lithe's pickers show. Keys are write-only: a
 /// change may carry one to `edit`, and `read` reports only whether one is
 /// set, never a value.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProvidersDeclaration {
-    /// Backend function that reports the model, providers, profiles and
-    /// account label.
+    /// Backend function that reports the model, providers, profiles,
+    /// account label and the models the agent offers.
     pub read: String,
     /// Backend function that applies one change to a staged copy of one
     /// file.

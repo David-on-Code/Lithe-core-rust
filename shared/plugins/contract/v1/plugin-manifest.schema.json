@@ -554,7 +554,7 @@
           "$ref": "#/$defs/pluginFunctionID"
         },
         "providers": {
-          "description": "Added within agents 0. Backend functions that report and change the CLI's model, model providers and profiles kept in files. Needs files. Keys are write-only: a change may carry one to the edit function, and answers report only whether one is set (keySet), never a key, token, header or query value; endpoints have no user, password, query or fragment; plugins never read credential files or the keychain.",
+          "description": "Added within agents 0. Backend functions that report and change the CLI's model, model providers and profiles kept in files, and may list the models the agent offers with the reasoning efforts and speeds each takes. Needs files. Keys are write-only: a change may carry one to the edit function, and answers report only whether one is set (keySet), never a key, token, header or query value; endpoints have no user, password, query or fragment; plugins never read credential files or the keychain.",
           "type": "object",
           "additionalProperties": false,
           "required": ["read"],
@@ -572,12 +572,12 @@
               "$ref": "#/$defs/pluginFunctionID"
             },
             "operations": {
-              "description": "The changes edit makes; Core refuses any other with agentProviders.unsupportedOperation.",
+              "description": "The changes edit makes; Core refuses any other with agentProviders.unsupportedOperation. setModelMenu means the plugin writes the listed models Lithe shows into the CLI's own model menu; the host never sends it.",
               "type": "array",
               "minItems": 1,
               "uniqueItems": true,
               "items": {
-                "enum": ["addProvider", "updateProvider", "removeProvider", "setProviderEnabled", "setModel", "setProvider", "setProfile"]
+                "enum": ["addProvider", "updateProvider", "removeProvider", "setProviderEnabled", "setModel", "setEffort", "setSpeed", "setModelMenu", "setProvider", "setProfile"]
               }
             },
             "listKeptBy": {

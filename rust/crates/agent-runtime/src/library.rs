@@ -6,8 +6,11 @@
 //! `library.json` holds the servers, hooks and instruction sets,
 //! `skills/<name>/` holds one directory per skill, `state.json` records what
 //! Core last wrote to each agent's instruction file, `staging/` holds the
-//! copies plugins edit, and `backups/` the agents' files as they were before
-//! Lithe changed them (`backups` module).
+//! copies plugins edit, `backups/` the agents' files as they were before
+//! Lithe changed them (`backups` module), `saved-providers.json` the
+//! providers Lithe keeps for an agent whose CLI holds one endpoint, and
+//! `models.json` the models the user hid from Lithe's pickers
+//! (`providers` module).
 //!
 //! What an agent has is read from the agent's own files every time and never
 //! kept. An agent plugin declares where they are (`configuration` in the
@@ -120,6 +123,8 @@ pub(crate) struct Library {
     /// Held while a change checks and replaces a file, so two changes never
     /// interleave. Never held across a backend call.
     writing: Mutex<()>,
+    /// The models each agent's plugin last listed.
+    catalogs: providers::Catalogs,
 }
 
 // ---------------------------------------------------------------------------
