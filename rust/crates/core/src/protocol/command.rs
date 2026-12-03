@@ -761,6 +761,11 @@ pub enum HistoryCommand {
     Usage,
     /// Deletes every snapshot of one project (`history.clear`).
     Clear,
+    /// Snapshots the files an operation may overwrite or remove, as one batch
+    /// (`history.snapshotBatch`).
+    SnapshotBatch,
+    /// Lists a directory's history as change events (`history.directoryEvents`).
+    DirectoryEvents,
 }
 
 #[derive(Debug, Clone)]
@@ -1637,6 +1642,8 @@ impl CoreCommand {
             "history.ignorePreview" => Some(Self::History(HistoryCommand::IgnorePreview)),
             "history.usage" => Some(Self::History(HistoryCommand::Usage)),
             "history.clear" => Some(Self::History(HistoryCommand::Clear)),
+            "history.snapshotBatch" => Some(Self::History(HistoryCommand::SnapshotBatch)),
+            "history.directoryEvents" => Some(Self::History(HistoryCommand::DirectoryEvents)),
             "diff.compareTexts" => Some(Self::DiffCompareTexts),
             "execution.resolveEnvironment" => Some(Self::ExecutionResolveEnvironment),
             "execution.resolveSearchPath" => Some(Self::ExecutionResolveSearchPath),
