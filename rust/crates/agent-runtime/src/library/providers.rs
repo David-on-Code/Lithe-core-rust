@@ -1355,6 +1355,7 @@ impl Library {
             let _writing = self.lock_writing();
             // The plugin's refusal is what the user needs to see; a list
             // that cannot be put back reads as it was written.
+            // log-exempt: Same failure already recorded: this put-back follows the plugin edit failure returned below, which `apply` logs as agent.providers.change_failed and the request trace records; a list it cannot put back keeps the provider the user just saved, shown as saved.
             let _ = saved::store(&config, &agent_key, saved_before);
         }
         edited.map(|changed| changed || listed)

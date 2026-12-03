@@ -37,9 +37,9 @@
 //! happen.
 
 use super::{
-    agent_paths, configurable_agent, digest, ensure_private_directory, read_bounded, real_file,
-    refusal, require_user, write_replacing, Config, Library, INSTRUCTIONS_BACKUP_ID,
-    MAX_CONFIGURATION_FILE_BYTES, MAX_LIBRARY_FILE_BYTES,
+    agent_paths, configurable_agent, digest, ensure_private_directory, leftover_kept, read_bounded,
+    real_file, refusal, remove_leftover, require_user, write_replacing, Config, Leftover, Library,
+    INSTRUCTIONS_BACKUP_ID, MAX_CONFIGURATION_FILE_BYTES, MAX_LIBRARY_FILE_BYTES,
 };
 use crate::{log, Runtime};
 use lithe_protocol::{CoreError, ErrorCode};
@@ -174,7 +174,7 @@ fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
         file.sync_all()
     });
     if result.is_err() {
-        let _ = fs::remove_file(path);
+        remove_leftover(path, Leftover::Backup);
     }
     result
 }
@@ -209,8 +209,15 @@ fn keep_history(directory: &Path, file_id: &str, bytes: Option<&[u8]>) -> io::Re
 }
 
 fn prune_history(history: &Path) {
-    let Ok(entries) = fs::read_dir(history) else {
-        return;
+    let entries = match fs::read_dir(history) {
+        Ok(entries) => entries,
+        Err(error) => {
+            // The oldest entries stay until a later change prunes them.
+            if error.kind() != io::ErrorKind::NotFound {
+                leftover_kept(Leftover::Backup, &error);
+            }
+            return;
+        }
     };
     let mut names: Vec<_> = entries
         .filter_map(Result::ok)
@@ -222,7 +229,7 @@ fn prune_history(history: &Path) {
     }
     names.sort();
     for name in &names[..names.len() - MAX_HISTORY] {
-        let _ = fs::remove_file(history.join(name));
+        remove_leftover(&history.join(name), Leftover::Backup);
     }
 }
 
@@ -245,7 +252,9 @@ pub(super) fn take(
     let mut baseline = None;
     if !record.files.contains_key(file_id) {
         let path = directory.join(BASELINE_DIRECTORY).join(file_key(file_id));
-        let _ = fs::remove_file(&path);
+        // A baseline an earlier undo could not remove goes first; should it
+        // stay, writing the new one fails, and the backup with it.
+        remove_leftover(&path, Leftover::Backup);
         if let Some(bytes) = original {
             write_private(&path, bytes).map_err(|_| backup_failed())?;
             baseline = Some(path);
@@ -261,7 +270,7 @@ pub(super) fn take(
     }
     let undo_baseline = |baseline: &Option<PathBuf>| {
         if let Some(path) = baseline {
-            let _ = fs::remove_file(path);
+            remove_leftover(path, Leftover::Backup);
         }
     };
     let history = match keep_history(&directory, file_id, original) {
@@ -276,7 +285,7 @@ pub(super) fn take(
     }
     if store(&directory, &record).is_err() {
         undo_baseline(&baseline);
-        let _ = fs::remove_file(&history);
+        remove_leftover(&history, Leftover::Backup);
         return Err(backup_failed());
     }
     Ok(Taken {
@@ -289,11 +298,13 @@ pub(super) fn take(
 
 /// Takes back a backup whose file could not be written.
 pub(super) fn undo(taken: Taken) {
-    let _ = store(&taken.directory, &taken.previous.unwrap_or_default());
-    if let Some(path) = taken.baseline {
-        let _ = fs::remove_file(path);
+    if let Err(error) = store(&taken.directory, &taken.previous.unwrap_or_default()) {
+        leftover_kept(Leftover::BackupRecord, &error);
     }
-    let _ = fs::remove_file(taken.history);
+    if let Some(path) = taken.baseline {
+        remove_leftover(&path, Leftover::Backup);
+    }
+    remove_leftover(&taken.history, Leftover::Backup);
 }
 
 /// Whether the file at `path` differs from what Lithe last wrote.
@@ -395,11 +406,17 @@ pub(super) fn restore(
         };
         if put_back.is_err() {
             // Files already put back are no longer backed up; the rest are.
-            let _ = store(&directory, &remaining);
+            if let Err(error) = store(&directory, &remaining) {
+                leftover_kept(Leftover::BackupRecord, &error);
+            }
             return Err(RestoreRefusal::Failed);
         }
         remaining.files.remove(id);
-        let _ = fs::remove_file(directory.join(BASELINE_DIRECTORY).join(file_key(id)));
+        // A file that did not exist has no baseline to remove.
+        remove_leftover(
+            &directory.join(BASELINE_DIRECTORY).join(file_key(id)),
+            Leftover::Backup,
+        );
     }
     store(&directory, &remaining).map_err(|_| RestoreRefusal::Failed)?;
     Ok(targets.len())
@@ -440,13 +457,15 @@ impl Library {
     /// since the last restore, whichever command changed it. Any agent that
     /// declares configuration takes it, with or without providers. Refuses
     /// when a file changed after Lithe's last write, unless
-    /// `discardLaterChanges`.
+    /// `discardLaterChanges`. Putting the instruction file back stops the
+    /// agent following the library, answered as `unfollowed`.
     pub fn restore_backup(&self, runtime: &Runtime, payload: Value) -> Result<Value, CoreError> {
         require_user()?;
         let request: RestoreRequest = crate::decode(payload)?;
         let started = Instant::now();
         let agent = configurable_agent(runtime, &request.agent)?;
         let key = agent.record_key();
+        let mut unfollowed = false;
         let outcome = (|| {
             let config = self.config()?;
             let configuration = agent
@@ -467,12 +486,15 @@ impl Library {
                 request.discard_later_changes,
                 |restoring| {
                     // Lithe's text leaves the instruction file, so Core stops
-                    // claiming what the file holds before it is put back;
-                    // the restored text then needs `replace` to be written
-                    // over, like any text Lithe did not write.
+                    // claiming what the file holds before it is put back,
+                    // and the agent stops following the library: the next
+                    // save would otherwise write the block into the restored
+                    // file again and undo the restore.
                     match &instructions {
                         Some(id) if restoring.contains(&id.as_str()) => {
-                            Self::forget_written_instructions(&config, &key)
+                            Self::forget_written_instructions(&config, &key)?;
+                            unfollowed = self.stop_following(&config, &key)?;
+                            Ok(())
                         }
                         _ => Ok(()),
                     }
@@ -489,6 +511,7 @@ impl Library {
                     ("agent", json!(agent.agent.id)),
                     ("files", json!(files)),
                     ("discarded", json!(request.discard_later_changes)),
+                    ("unfollowed", json!(unfollowed)),
                     ("duration_ms", json!(duration_ms)),
                 ],
             ),
@@ -508,6 +531,6 @@ impl Library {
                 ],
             ),
         }
-        outcome.map(|_| json!({ "restored": true }))
+        outcome.map(|_| json!({ "restored": true, "unfollowed": unfollowed }))
     }
 }
