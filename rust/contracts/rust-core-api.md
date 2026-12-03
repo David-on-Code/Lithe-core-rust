@@ -3916,13 +3916,18 @@ them. It accepts `workspaceRoot`, `storageRoot`, a `reason` (`beforeDelete`,
 `paths` (files, or directories that contribute their visible regular files without following
 links), an optional `vcs: { repositoryRoot, target?, mergeBase?, workingChanges? }`, and the
 `history.record` visibility, `ignoreRules` and `storageLimitBytes` fields. `vcs` adds the
-files `git diff --no-renames --name-only` reports: with `target`, between `HEAD...target`
+files `git diff --no-renames --raw` reports: with `target`, between `HEAD...target`
 when `mergeBase` is true (an update brings in only the upstream's changes) or between `HEAD`
 and `target` otherwise (checkout, reset); with `workingChanges`, those with uncommitted
 changes against `HEAD`. A `target` that is empty or starts with `-` is `invalid_request`.
+An entry that only changes a submodule's commit (a gitlink on both sides, or on one side and
+nothing on the other) is left out, because these operations do not change the files of the
+submodule's working tree; a file that becomes a submodule, or the reverse, is kept.
 Because Git removes what stands in the way of the paths it writes, a directory at a reported
 path contributes its visible regular files, and a regular file at a parent directory of a
-reported path is snapshotted too. Paths outside the workspace and files that do not exist are
+reported path is snapshotted too. Links are not followed: a reported path that is a link, or
+is reached through a link at one of its parent directories, contributes nothing, because Git
+replaces the link and leaves the files it points to alone. Paths outside the workspace and files that do not exist are
 skipped. Above 1,000 files the batch keeps the first 1,000 in path order, whatever order the
 request and Git name them in. Expired snapshots are pruned first; then each file is read from
 disk and recorded like `history.record`, including de-duplication, so a file whose text

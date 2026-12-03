@@ -641,7 +641,9 @@ pub fn plan_event_command(payload: serde_json::Value) -> Result<serde_json::Valu
 /// Above `MAX_BATCH_FILES` files the batch keeps the first ones in path order, whichever order
 /// the request and Git name them in. Before a Git operation, a directory at a path Git will
 /// write a file to is expanded to its visible files, and a file at a path Git will write a
-/// directory below is kept too, because Git removes both.
+/// directory below is kept too, because Git removes both. A path Git names that is reached
+/// through a link, or is a link, is not followed: Git replaces the link and leaves the files it
+/// points to alone.
 pub fn snapshot_batch(
     request: HistorySnapshotBatchRequest,
     resolve_vcs: impl FnOnce(&HistorySnapshotVcs) -> Result<Vec<PathBuf>, CoreError>,
@@ -680,11 +682,26 @@ pub fn snapshot_batch(
             if relative.is_empty() {
                 continue;
             }
-            collect_vcs_blockers(&workspace, &relative, &rules, &mut files, &mut truncated);
-            if absolute.is_file() {
-                insert_bounded(&mut files, relative, &mut truncated);
-            } else if fs::symlink_metadata(&absolute).is_ok_and(|metadata| metadata.is_dir()) {
-                collect_directory_files(&workspace, &relative, &rules, &mut files, &mut truncated);
+            // A path reached through a link, a file or a missing folder is not where Git
+            // writes: Git replaces what stands in the way, the link or file the walk found.
+            if !collect_vcs_blockers(&workspace, &relative, &rules, &mut files, &mut truncated) {
+                continue;
+            }
+            // Not following a link at the path either: Git replaces the link, not its target.
+            match fs::symlink_metadata(&absolute) {
+                Ok(metadata) if metadata.is_file() => {
+                    insert_bounded(&mut files, relative, &mut truncated);
+                }
+                Ok(metadata) if metadata.is_dir() => {
+                    collect_directory_files(
+                        &workspace,
+                        &relative,
+                        &rules,
+                        &mut files,
+                        &mut truncated,
+                    );
+                }
+                _ => {}
             }
         }
     }
@@ -880,14 +897,16 @@ fn insert_bounded(files: &mut BTreeSet<String>, path: String, truncated: &mut bo
 
 /// Adds the file Git removes to write `relative`: a regular file at one of its parent
 /// directories, which Git replaces with a directory. Links are not followed and the walk
-/// stops at the first parent that is missing or not a directory.
+/// stops at the first parent that is missing or not a directory. Returns whether every parent
+/// is a real directory, so that what is at `relative` itself is what Git changes; through a
+/// link it would be another path's file, which Git leaves alone.
 fn collect_vcs_blockers(
     workspace: &Path,
     relative: &str,
     rules: &VisibilityRules,
     files: &mut BTreeSet<String>,
     truncated: &mut bool,
-) {
+) -> bool {
     let components = relative.split('/').collect::<Vec<_>>();
     let mut parent = String::new();
     for component in &components[..components.len().saturating_sub(1)] {
@@ -896,18 +915,19 @@ fn collect_vcs_blockers(
         }
         parent.push_str(component);
         let Ok(metadata) = fs::symlink_metadata(workspace.join(&parent)) else {
-            return;
+            return false;
         };
         if metadata.is_file() {
             if !rules.is_hidden(&parent, false) {
                 insert_bounded(files, parent, truncated);
             }
-            return;
+            return false;
         }
         if !metadata.is_dir() {
-            return;
+            return false;
         }
     }
+    true
 }
 
 /// A snapshot or batch identity: the capture time and a nanosecond nonce, in UUID layout.
@@ -2465,6 +2485,44 @@ mod tests {
             .collect::<Vec<_>>();
         paths.sort();
         assert_eq!(paths, ["kept.txt", "lib", "notes/draft.txt"]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn batch_does_not_follow_links_git_replaces() {
+        let root = temporary_root("history-batch-links");
+        let workspace = root.join("workspace");
+        let storage = root.join("storage");
+        write_file(&workspace, "real/notes/draft.txt", "draft\n");
+        write_file(&workspace, "real/file.txt", "file\n");
+        write_file(&workspace, "src/main.rs", "main\n");
+        std::os::unix::fs::symlink("real", workspace.join("link")).unwrap();
+        std::os::unix::fs::symlink("real/file.txt", workspace.join("file-link")).unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let mut request = batch_request(&workspace, &storage, &[]);
+        request.reason = "beforeVcsReset".into();
+        request.vcs = Some(HistorySnapshotVcs {
+            repository_root: workspace.to_string_lossy().into_owned(),
+            target: Some("HEAD".into()),
+            merge_base: false,
+            working_changes: false,
+        });
+        // Git writes a file at `link/notes` and replaces `file-link`: both are reached through or
+        // are links, so the files of `real` are left alone and not recorded under the links.
+        let incoming = [
+            workspace.join("link/notes"),
+            workspace.join("link/file.txt"),
+            workspace.join("file-link"),
+            workspace.join("src/main.rs"),
+        ];
+        let batch = snapshot_batch(request, |_| Ok(incoming.to_vec())).unwrap();
+        let paths = batch
+            .entries
+            .iter()
+            .map(|entry| entry.relative_path.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(paths, ["src/main.rs"]);
         fs::remove_dir_all(root).unwrap();
     }
 }

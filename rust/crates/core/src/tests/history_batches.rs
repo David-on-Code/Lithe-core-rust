@@ -300,3 +300,70 @@ fn directory_events_group_batches_and_mark_deleted_files() {
     let deleted = request(Value::Null, true);
     assert_eq!(deleted["events"].as_array().unwrap().len(), 1, "{deleted}");
 }
+
+/// Reads one line Git prints in dir.
+fn git_output(dir: &Path, arguments: &[&str]) -> String {
+    let result = data("git.command", json!({"root": dir, "arguments": arguments}));
+    assert_eq!(result["exitCode"], 0, "{arguments:?}: {result}");
+    result["output"].as_str().unwrap().trim().to_string()
+}
+
+#[test]
+fn snapshot_batches_leave_submodule_files_alone() {
+    let workspace = Workspace::new();
+    workspace.git(&["init", "-q", "-b", "main"]);
+    workspace.git(&["config", "user.name", "Lithe Fixture"]);
+    workspace.git(&["config", "user.email", "fixture@example.invalid"]);
+    workspace.git(&["config", "commit.gpgSign", "false"]);
+    workspace.git(&["config", "core.hooksPath", "disabled-fixture-hooks"]);
+    workspace.write(&json!({"src/main.rs": "one\n"}));
+    // An initialized submodule at deps/vendor: its own repository, recorded by the parent as a
+    // gitlink at one commit and then at the next.
+    let vendor = workspace.root.join("deps/vendor");
+    fs::create_dir_all(&vendor).unwrap();
+    let commit_vendor = |text: &str| {
+        fs::write(vendor.join("a.txt"), text).unwrap();
+        git_output(&vendor, &["add", "-A"]);
+        git_output(&vendor, &["commit", "-qm", text]);
+        git_output(&vendor, &["rev-parse", "HEAD"])
+    };
+    git_output(&vendor, &["init", "-q", "-b", "main"]);
+    for setting in [
+        ["user.name", "Lithe Fixture"],
+        ["user.email", "fixture@example.invalid"],
+        ["commit.gpgSign", "false"],
+        ["core.hooksPath", "disabled-fixture-hooks"],
+    ] {
+        git_output(&vendor, &["config", setting[0], setting[1]]);
+    }
+    let first = commit_vendor("first\n");
+    workspace.git(&["add", "src/main.rs"]);
+    workspace.git(&[
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        &format!("160000,{first},deps/vendor"),
+    ]);
+    workspace.git(&["commit", "-qm", "base"]);
+    let second = commit_vendor("second\n");
+    workspace.git(&[
+        "update-index",
+        "--cacheinfo",
+        &format!("160000,{second},deps/vendor"),
+    ]);
+    workspace.git(&["commit", "-qm", "vendor"]);
+    // A reset to base moves the submodule's commit back and overwrites the edit of main.rs.
+    fs::write(workspace.root.join("src/main.rs"), "edited\n").unwrap();
+    let storage = workspace.storage("submodule");
+    let result = batch(
+        &workspace,
+        &storage,
+        &json!({"reason": "beforeVcsReset",
+                "vcs": {"target": "HEAD~1", "mergeBase": false, "workingChanges": true}}),
+    );
+    assert_eq!(
+        json!(recorded_paths(&result)),
+        json!(["src/main.rs"]),
+        "{result}"
+    );
+}
