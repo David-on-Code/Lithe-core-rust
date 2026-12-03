@@ -682,11 +682,14 @@ and gives each call 10 seconds.
 - `read` receives `{agentID, files: [{id, path, exists}]}` and answers the
   `litheAgentConfiguration` snapshot: the MCP servers, hooks, hook events and
   self-installed skills the files hold, and which declared file takes the
-  changes of each category. Report environment variable and header names,
-  never their values.
+  changes of each category. For the server fields the agent declares in
+  [`configuration.mcpServers`](../../contract/v1/README.md#mcp-servers)
+  report what the files hold, the values of environment variables and
+  headers included; never log a value or put one in an error.
 - `edit` receives `{agentID, file: {id, staging, exists}, change}`, changes
   only the file at `staging` in the CLI's own format, keeps everything else
-  the file holds, and answers
+  the file holds (a server `put` carries only the declared fields, values
+  included), and answers
   `{format: "litheAgentConfigurationEdit", version: 0, changed}`. Core checks
   the staged copy and moves it into place; the backend never writes the real
   file.

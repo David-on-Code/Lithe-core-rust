@@ -280,6 +280,9 @@ pub enum AgentsCommand {
     LibraryRead,
     /// Saves the library if it is unchanged since it was read (`agentLibrary.save`).
     LibrarySave,
+    /// Reads the MCP servers a pasted text describes, without saving them
+    /// (`agentLibrary.parseServers`).
+    LibraryParseServers,
     /// Applies one library change to one agent's configuration (`agentLibrary.apply`).
     LibraryApply,
     /// Copies a skill into the library (`agentLibrary.importSkill`).
@@ -334,6 +337,7 @@ impl AgentsCommand {
             Self::LibraryConfigure => "agentLibrary.configure",
             Self::LibraryRead => "agentLibrary.read",
             Self::LibrarySave => "agentLibrary.save",
+            Self::LibraryParseServers => "agentLibrary.parseServers",
             Self::LibraryApply => "agentLibrary.apply",
             Self::LibraryImportSkill => "agentLibrary.importSkill",
             Self::LibraryRemoveSkill => "agentLibrary.removeSkill",
@@ -1363,6 +1367,7 @@ impl CoreCommand {
             "agentLibrary.configure" => Some(Self::Agents(AgentsCommand::LibraryConfigure)),
             "agentLibrary.read" => Some(Self::Agents(AgentsCommand::LibraryRead)),
             "agentLibrary.save" => Some(Self::Agents(AgentsCommand::LibrarySave)),
+            "agentLibrary.parseServers" => Some(Self::Agents(AgentsCommand::LibraryParseServers)),
             "agentLibrary.apply" => Some(Self::Agents(AgentsCommand::LibraryApply)),
             "agentLibrary.importSkill" => Some(Self::Agents(AgentsCommand::LibraryImportSkill)),
             "agentLibrary.removeSkill" => Some(Self::Agents(AgentsCommand::LibraryRemoveSkill)),

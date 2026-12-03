@@ -298,7 +298,13 @@ fn accepts_configuration_and_reports_it() {
     let entry = catalog_entry("dev.lithe.test.agents", &agents[0]);
     assert_eq!(
         entry["configuration"],
-        json!({ "instructions": true, "skills": true, "files": true, "editable": true })
+        json!({
+            "instructions": true,
+            "skills": true,
+            "files": true,
+            "editable": true,
+            "mcpServers": { "transports": ["stdio", "http", "sse"], "fields": [] }
+        })
     );
     assert!(entry["configuration"].get("read").is_none());
 
@@ -587,4 +593,89 @@ fn resume_arguments_name_the_session_and_reach_the_review() {
             "{why}"
         );
     }
+}
+
+#[test]
+fn mcp_server_support_defaults_to_every_transport_and_no_field() {
+    let mut agents = [agent(configured())];
+    check(&mut agents, true).expect("configuration validates");
+    let configuration = agents[0].configuration.as_ref().unwrap();
+    let support = configuration.mcp_server_support();
+    assert_eq!(support.transports, ["stdio", "http", "sse"]);
+    assert!(support.fields.is_empty());
+    assert_eq!(
+        catalog_entry("dev.lithe.test.agents", &agents[0])["configuration"]["mcpServers"],
+        json!({ "transports": ["stdio", "http", "sse"], "fields": [] })
+    );
+
+    let mut value = configured();
+    value["configuration"]["mcpServers"] = json!({
+        "transports": ["stdio", "http"],
+        "fields": ["environment", "enabled", "callTimeout"]
+    });
+    let mut agents = [agent(value)];
+    check(&mut agents, true).expect("MCP server support validates");
+    let support = agents[0]
+        .configuration
+        .as_ref()
+        .unwrap()
+        .mcp_server_support();
+    assert!(support.takes_transport("http"));
+    assert!(!support.takes_transport("sse"));
+    assert!(support.keeps("enabled"));
+    assert!(!support.keeps("headers"));
+    let programs = programs(&agents[0]);
+    let program = programs
+        .iter()
+        .find(|program| program["kind"] == "agentConfiguration")
+        .expect("configuration is in the install review");
+    assert_eq!(program["mcpServers"]["fields"][0], "environment");
+}
+
+#[test]
+fn mcp_server_support_is_known_distinct_and_read() {
+    let cases: [(&str, Value, &str); 5] = [
+        (
+            "no transport",
+            json!({ "transports": [] }),
+            "agents[0].configuration.mcpServers.transports",
+        ),
+        (
+            "an unknown transport",
+            json!({ "transports": ["websocket"] }),
+            "agents[0].configuration.mcpServers.transports[0]",
+        ),
+        (
+            "a repeated transport",
+            json!({ "transports": ["stdio", "stdio"] }),
+            "agents[0].configuration.mcpServers.transports[1]",
+        ),
+        (
+            "an unknown field",
+            json!({ "fields": ["environment", "secrets"] }),
+            "agents[0].configuration.mcpServers.fields[1]",
+        ),
+        (
+            "a repeated field",
+            json!({ "fields": ["headers", "headers"] }),
+            "agents[0].configuration.mcpServers.fields[1]",
+        ),
+    ];
+    for (name, servers, field) in cases {
+        let mut value = configured();
+        value["configuration"]["mcpServers"] = servers;
+        assert_eq!(rejected_field(value, true), field, "{name}");
+    }
+
+    // Without a read function no server is ever reported or written.
+    let mut value = configured();
+    let configuration = value["configuration"].as_object_mut().unwrap();
+    configuration.remove("files");
+    configuration.remove("read");
+    configuration.remove("edit");
+    configuration.insert("mcpServers".into(), json!({ "fields": ["headers"] }));
+    assert_eq!(
+        rejected_field(value, true),
+        "agents[0].configuration.mcpServers"
+    );
 }

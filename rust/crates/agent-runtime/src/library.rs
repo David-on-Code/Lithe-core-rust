@@ -3,7 +3,9 @@
 //!
 //! The library is Lithe's own data, in a directory of the platform's
 //! application data that the host names with `agentLibrary.configure`:
-//! `library.json` holds the servers, hooks and instruction sets,
+//! `library.json`, owner-only, holds the servers with the values of their
+//! environment variables and headers (`servers` module), the hooks and the
+//! instruction sets,
 //! `skills/<name>/` holds one directory per skill, `state.json` records what
 //! Core last wrote to each agent's instruction file, `staging/` holds the
 //! copies plugins edit, `backups/` the agents' files as they were before
@@ -42,13 +44,22 @@
 //! replaces nothing. A restore puts the agent's files back whichever kind of
 //! change wrote them.
 //!
+//! `agentLibrary.read` also answers, for the host to show without rules of
+//! its own, why a server cannot be put into an agent and which of its
+//! fields the agent does not keep, and the items agents hold that the
+//! library does not, grouped (`found` module). `agentLibrary.parseServers`
+//! reads servers out of JSON the user pasted (`paste` module).
+//!
 //! Logs carry plugin and agent IDs, categories, counts and codes, never
-//! names, commands, paths or text.
+//! names, commands, paths, text or a variable's value.
 
 mod backups;
+mod found;
 mod instructions;
+mod paste;
 mod providers;
 mod saved;
+mod servers;
 
 #[cfg(test)]
 pub(crate) use providers::is_endpoint_for_test;
@@ -56,11 +67,12 @@ pub(crate) use providers::is_endpoint_for_test;
 use crate::backend::BackendLink;
 use crate::catalog::CatalogAgent;
 use crate::{log, Runtime};
-use lithe_plugin_agents::{resolve_root, ConfigurationDeclaration};
+use lithe_plugin_agents::{resolve_root, ConfigurationDeclaration, McpServerSupport};
 use lithe_protocol::{CoreError, ErrorCode};
 use lithe_request_context::Source;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use servers::{AgentServer, Blocked, Plan, Server};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -129,31 +141,6 @@ pub(crate) struct Library {
 
 // ---------------------------------------------------------------------------
 // The library's data.
-
-/// How a client reaches an MCP server.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum Transport {
-    Stdio,
-    Http,
-    Sse,
-}
-
-/// An MCP server of the library. A server with environment variables or
-/// headers is not kept in version 0: their values are secrets Lithe does not
-/// store.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Server {
-    name: String,
-    transport: Transport,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    command: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    args: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    url: Option<String>,
-}
 
 /// A hook command as the agents run it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -332,42 +319,6 @@ enum Origin {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct AgentServer {
-    name: String,
-    transport: Transport,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    command: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    args: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    url: Option<String>,
-    /// Names of the environment variables the server is given; never values.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    environment_names: Vec<String>,
-    /// Names of the HTTP headers the server is sent; never values.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    header_names: Vec<String>,
-    origin: Origin,
-    /// What installed it when `origin` is `agent`, such as a CLI plugin.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    provider: Option<String>,
-}
-
-impl AgentServer {
-    /// Whether it is exactly `server`, with nothing Lithe does not keep.
-    fn is(&self, server: &Server) -> bool {
-        self.environment_names.is_empty()
-            && self.header_names.is_empty()
-            && self.name == server.name
-            && self.transport == server.transport
-            && self.command == server.command
-            && self.args == server.args
-            && self.url == server.url
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct AgentHook {
     event: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -517,38 +468,6 @@ fn is_skill_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
 }
 
-fn check_transport(
-    transport: Transport,
-    command: Option<&str>,
-    args: &[String],
-    url: Option<&str>,
-    field: &str,
-) -> Check {
-    check_optional_text(command, &format!("{field}.command"))?;
-    check_optional_text(url, &format!("{field}.url"))?;
-    if args.len() > MAX_ARGUMENTS {
-        return Err(format!("{field}.args"));
-    }
-    for (index, argument) in args.iter().enumerate() {
-        check_text(argument, &format!("{field}.args[{index}]"), false)?;
-    }
-    match transport {
-        Transport::Stdio => {
-            if command.is_none_or(|command| command.trim().is_empty()) || url.is_some() {
-                return Err(format!("{field}.command"));
-            }
-        }
-        Transport::Http | Transport::Sse => {
-            let web =
-                url.is_some_and(|url| url.starts_with("http://") || url.starts_with("https://"));
-            if !web || command.is_some() || !args.is_empty() {
-                return Err(format!("{field}.url"));
-            }
-        }
-    }
-    Ok(())
-}
-
 fn check_hook_fields(
     event: &str,
     matcher: Option<&str>,
@@ -567,20 +486,18 @@ fn check_hook_fields(
     Ok(())
 }
 
-impl Server {
-    fn check(&self, field: &str) -> Check {
-        check_name(&self.name, &format!("{field}.name"))?;
-        check_transport(
-            self.transport,
-            self.command.as_deref(),
-            &self.args,
-            self.url.as_deref(),
-            field,
-        )
-    }
-}
-
 impl LibraryData {
+    /// The library as `agentLibrary.read` answers it: what a save sends
+    /// back, with each variable's name and whether it has a value in place
+    /// of the value.
+    fn answer(&self) -> Value {
+        json!({
+            "mcpServers": self.mcp_servers.iter().map(Server::answer).collect::<Vec<_>>(),
+            "hooks": self.hooks,
+            "instructions": self.instructions,
+        })
+    }
+
     fn check(&self) -> Check {
         if self.mcp_servers.len() > MAX_SERVERS {
             return Err("mcpServers".into());
@@ -698,24 +615,7 @@ impl Snapshot {
             return Err("mcpServers".into());
         }
         for (index, server) in self.mcp_servers.iter().enumerate() {
-            let field = format!("mcpServers[{index}]");
-            check_name(&server.name, &format!("{field}.name"))?;
-            check_transport(
-                server.transport,
-                server.command.as_deref(),
-                &server.args,
-                server.url.as_deref(),
-                &field,
-            )?;
-            for (list, names) in [
-                ("environmentNames", &server.environment_names),
-                ("headerNames", &server.header_names),
-            ] {
-                if names.len() > MAX_VARIABLE_NAMES || !names.iter().all(|n| is_variable_name(n)) {
-                    return Err(format!("{field}.{list}"));
-                }
-            }
-            check_optional_name(server.provider.as_deref(), &format!("{field}.provider"))?;
+            server.check(&format!("mcpServers[{index}]"))?;
         }
         if self.hooks.len() > MAX_HOOKS {
             return Err("hooks".into());
@@ -825,9 +725,20 @@ fn sibling_temporary(target: &Path, purpose: &str) -> Option<PathBuf> {
 /// then renamed over it. `target` is never a link; callers resolve links
 /// first.
 fn write_replacing(target: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_new_file(target, bytes, fs::metadata(target).ok())
+}
+
+/// Replaces the file at `target` with `bytes` like [`write_replacing`], but
+/// owner-only whatever the old file allowed: the file holds secrets.
+fn write_owner_only(target: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_new_file(target, bytes, None)
+}
+
+/// Writes `bytes` to a new file next to `target` with the permissions of
+/// `existing`, owner-only without one, and renames it over `target`.
+fn write_new_file(target: &Path, bytes: &[u8], existing: Option<fs::Metadata>) -> io::Result<()> {
     let temporary = sibling_temporary(target, "write")
         .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
-    let existing = fs::metadata(target).ok();
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -1039,24 +950,53 @@ fn unquote(value: &str) -> String {
     value.to_string()
 }
 
-/// The description in the `SKILL.md` of `directory`, if it has one; `None`
-/// as the outer value when there is no readable `SKILL.md`.
-fn skill_description(directory: &Path) -> Option<Option<String>> {
+/// What Core reads of a skill directory's `SKILL.md`.
+struct SkillFile {
+    description: Option<String>,
+    /// SHA-256 of the file, which tells two copies of a skill apart; `None`
+    /// for a file too large to read.
+    digest: Option<String>,
+}
+
+/// The `SKILL.md` of `directory`; `None` when there is no readable one.
+fn skill_file(directory: &Path) -> Option<SkillFile> {
     let bytes = match read_bounded(&directory.join(SKILL_FILE), MAX_SKILL_FILE_BYTES) {
         Ok(Some(bytes)) => bytes,
         Ok(None) | Err(ReadFailure::Io) => return None,
         // A skill too large to read for its description is still a skill.
-        Err(ReadFailure::TooLarge) => return Some(None),
+        Err(ReadFailure::TooLarge) => {
+            return Some(SkillFile {
+                description: None,
+                digest: None,
+            })
+        }
     };
-    Some(front_matter(&String::from_utf8_lossy(&bytes)).1)
+    Some(SkillFile {
+        description: front_matter(&String::from_utf8_lossy(&bytes)).1,
+        digest: Some(digest(&bytes)),
+    })
+}
+
+/// The description in the `SKILL.md` of `directory`, if it has one; `None`
+/// as the outer value when there is no readable `SKILL.md`.
+fn skill_description(directory: &Path) -> Option<Option<String>> {
+    skill_file(directory).map(|file| file.description)
+}
+
+/// A skill of the library.
+struct LibrarySkill {
+    name: String,
+    description: Option<String>,
+    /// SHA-256 of its `SKILL.md`, as [`SkillFile::digest`].
+    digest: Option<String>,
 }
 
 /// The skills of the library, by name.
-fn library_skills(directory: &Path) -> Vec<(String, Option<String>)> {
+fn library_skills(directory: &Path) -> Vec<LibrarySkill> {
     let Ok(entries) = fs::read_dir(directory.join(SKILLS_DIRECTORY)) else {
         return Vec::new();
     };
-    let mut skills: Vec<(String, Option<String>)> = entries
+    let mut skills: Vec<LibrarySkill> = entries
         .filter_map(Result::ok)
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
         .filter_map(|entry| {
@@ -1064,11 +1004,16 @@ fn library_skills(directory: &Path) -> Vec<(String, Option<String>)> {
             if !is_skill_name(&name) {
                 return None;
             }
-            Some((name, skill_description(&entry.path())?))
+            let file = skill_file(&entry.path())?;
+            Some(LibrarySkill {
+                name,
+                description: file.description,
+                digest: file.digest,
+            })
         })
         .take(MAX_SKILLS)
         .collect();
-    skills.sort_by(|left, right| left.0.cmp(&right.0));
+    skills.sort_by(|left, right| left.name.cmp(&right.name));
     skills
 }
 
@@ -1096,6 +1041,8 @@ impl SkillKind {
 struct AgentSkill {
     name: String,
     description: Option<String>,
+    /// SHA-256 of its `SKILL.md`, as [`SkillFile::digest`].
+    digest: Option<String>,
     kind: SkillKind,
 }
 
@@ -1130,12 +1077,13 @@ fn agent_skills(root: &Path, library: &Path) -> Result<Vec<AgentSkill>, ReadFail
         } else {
             continue;
         };
-        let Some(description) = skill_description(&path) else {
+        let Some(file) = skill_file(&path) else {
             continue;
         };
         skills.push(AgentSkill {
             name,
-            description,
+            description: file.description,
+            digest: file.digest,
             kind,
         });
         if skills.len() == MAX_SKILLS {
@@ -1402,9 +1350,14 @@ fn read_snapshot(
             "The agent plugin returned an invalid configuration.",
         )
     };
-    let snapshot: Snapshot = serde_json::from_value(answer).map_err(|_| invalid())?;
+    // The answer may hold the values of environment variables and headers:
+    // a refusal never carries the decoder's message, which can quote one.
+    let mut snapshot: Snapshot = serde_json::from_value(answer).map_err(|_| invalid())?;
     let ids: BTreeSet<&str> = configuration.files.iter().map(|f| f.id.as_str()).collect();
     snapshot.check(&ids).map_err(|_| invalid())?;
+    for server in &mut snapshot.mcp_servers {
+        server.normalize();
+    }
     Ok(snapshot)
 }
 
@@ -1415,6 +1368,8 @@ struct AgentView {
     entry: Value,
     snapshot: Option<Snapshot>,
     skills: Option<Vec<AgentSkill>>,
+    /// What the agent's MCP servers take, as its plugin declares.
+    support: McpServerSupport,
 }
 
 // ---------------------------------------------------------------------------
@@ -1687,7 +1642,7 @@ impl Library {
                 "The agent library file is not a library Lithe reads.",
             )
         };
-        let mut file: LibraryFile = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+        let mut file = Self::parse_library(&bytes).ok_or_else(invalid)?;
         if file.version != 0
             || file.library.instructions.migrate_active().is_err()
             || file.library.check().is_err()
@@ -1697,16 +1652,38 @@ impl Library {
         Ok((file.library, digest(&bytes)))
     }
 
+    /// `library.json` as written, if it decodes. A file holding the
+    /// `renamedFrom` only a save may give is not one Core wrote.
+    fn parse_library(bytes: &[u8]) -> Option<LibraryFile> {
+        serde_json::from_slice::<LibraryFile>(bytes)
+            .ok()
+            .filter(|file| {
+                file.library
+                    .mcp_servers
+                    .iter()
+                    .all(|server| server.renamed_from.is_none())
+            })
+    }
+
     /// Replaces `library.json` with `library` and answers its new revision.
-    /// Callers hold the writing lock.
+    /// The file is owner-only, since it holds the values of servers'
+    /// environment variables and headers, and never larger than Core reads
+    /// back (`agentLibrary.libraryTooLarge`). Callers hold the writing lock.
     fn store_library(config: &Config, library: &LibraryData) -> Result<String, CoreError> {
-        ensure_private_directory(&config.directory)?;
         let file = LibraryFileOut {
             version: 0,
             library,
         };
         let bytes = serde_json::to_vec_pretty(&file).map_err(|_| write_failed())?;
-        write_replacing(&config.directory.join(LIBRARY_FILE), &bytes)
+        if bytes.len() as u64 > MAX_LIBRARY_FILE_BYTES {
+            return Err(refusal(
+                ErrorCode::InvalidRequest,
+                "agentLibrary.libraryTooLarge",
+                "The library would be larger than Lithe reads back.",
+            ));
+        }
+        ensure_private_directory(&config.directory)?;
+        write_owner_only(&config.directory.join(LIBRARY_FILE), &bytes)
             .map_err(|_| write_failed())?;
         Ok(digest(&bytes))
     }
@@ -1771,57 +1748,68 @@ impl Library {
                 .collect();
             Value::Object(map)
         };
-        let server_states: serde_json::Map<String, Value> = library
-            .mcp_servers
-            .iter()
-            .map(|server| {
-                let states = states_of(&|view| {
-                    let snapshot = view.snapshot.as_ref()?;
-                    Some(
-                        match snapshot.mcp_servers.iter().find(|s| s.name == server.name) {
-                            Some(found) if found.is(server) => "on",
-                            Some(_) => "conflict",
-                            None if snapshot.targets.mcp_servers.is_none() => "unsupported",
-                            None => "off",
-                        },
-                    )
-                });
-                (server.name.clone(), states)
-            })
-            .collect();
-        let hook_states: serde_json::Map<String, Value> = library
-            .hooks
-            .iter()
-            .map(|hook| {
-                let wanted = hook.hook();
-                let states = states_of(&|view| {
-                    let snapshot = view.snapshot.as_ref()?;
-                    Some(if snapshot.hooks.iter().any(|h| h.is(&wanted)) {
-                        "on"
-                    } else if snapshot.targets.hooks.is_none()
-                        || !snapshot.supports_event(&hook.event)
-                    {
-                        "unsupported"
-                    } else {
-                        "off"
-                    })
-                });
-                (hook.id.clone(), states)
-            })
-            .collect();
+        let mut server_states = serde_json::Map::new();
+        let mut server_details = serde_json::Map::new();
+        for server in &library.mcp_servers {
+            let mut states = serde_json::Map::new();
+            let mut details = serde_json::Map::new();
+            for view in &views {
+                let Some(snapshot) = &view.snapshot else {
+                    continue;
+                };
+                let (state, detail) = servers::state(server, &view.support, snapshot);
+                states.insert(view.key.clone(), json!(state));
+                if let Some(detail) = detail {
+                    details.insert(view.key.clone(), detail);
+                }
+            }
+            server_states.insert(server.name.clone(), Value::Object(states));
+            if !details.is_empty() {
+                server_details.insert(server.name.clone(), Value::Object(details));
+            }
+        }
+        let mut hook_states = serde_json::Map::new();
+        let mut hook_details = serde_json::Map::new();
+        for hook in &library.hooks {
+            let wanted = hook.hook();
+            let mut states = serde_json::Map::new();
+            let mut details = serde_json::Map::new();
+            for view in &views {
+                let Some(snapshot) = &view.snapshot else {
+                    continue;
+                };
+                let (state, reason) = if snapshot.hooks.iter().any(|h| h.is(&wanted)) {
+                    ("on", None)
+                } else if snapshot.targets.hooks.is_none() {
+                    ("unsupported", Some("agentLibrary.noTarget"))
+                } else if !snapshot.supports_event(&hook.event) {
+                    ("unsupported", Some("agentLibrary.unsupportedEvent"))
+                } else {
+                    ("off", None)
+                };
+                states.insert(view.key.clone(), json!(state));
+                if let Some(reason) = reason {
+                    details.insert(view.key.clone(), json!({ "reason": reason }));
+                }
+            }
+            hook_states.insert(hook.id.clone(), Value::Object(states));
+            if !details.is_empty() {
+                hook_details.insert(hook.id.clone(), Value::Object(details));
+            }
+        }
         let skill_rows: Vec<Value> = skills
             .iter()
-            .map(|(name, description)| {
+            .map(|kept| {
                 let states = states_of(&|view| {
                     let skills = view.skills.as_ref()?;
-                    Some(match skills.iter().find(|skill| skill.name == *name) {
+                    Some(match skills.iter().find(|skill| skill.name == kept.name) {
                         Some(skill) if skill.kind == SkillKind::Library => "on",
                         Some(_) => "conflict",
                         None => "off",
                     })
                 });
-                let mut row = json!({ "name": name, "agents": states });
-                if let Some(description) = description {
+                let mut row = json!({ "name": kept.name, "agents": states });
+                if let Some(description) = &kept.description {
                     row["description"] = json!(description);
                 }
                 row
@@ -1845,10 +1833,14 @@ impl Library {
             let servers = library
                 .mcp_servers
                 .iter()
-                .map(|server| Candidate {
-                    key: &server.name,
-                    texts: vec![&server.name],
-                    states: &server_states[&server.name],
+                .map(|server| {
+                    let mut texts = vec![server.name.as_str()];
+                    texts.extend(server.note.as_deref());
+                    Candidate {
+                        key: &server.name,
+                        texts,
+                        states: &server_states[&server.name],
+                    }
                 })
                 .collect();
             let hooks = library
@@ -1882,11 +1874,15 @@ impl Library {
                 "skills": matching(&request, skills),
             })
         });
+        let found = found::found(&library, &skills, &views);
         let mut answer = json!({
+            "directory": path_text(&config.directory),
             "revision": revision,
-            "library": library,
+            "library": library.answer(),
             "skills": skill_rows,
             "states": { "mcpServers": server_states, "hooks": hook_states },
+            "stateDetails": { "mcpServers": server_details, "hooks": hook_details },
+            "found": found,
             "agents": views.into_iter().map(|view| view.entry).collect::<Vec<_>>(),
         });
         if let Some(matches) = matches {
@@ -1925,9 +1921,13 @@ impl Library {
             entry,
             snapshot: None,
             skills: None,
+            support: configuration.mcp_server_support(),
         };
         if !agent.may_configure {
             return view;
+        }
+        if configuration.read.is_some() {
+            view.entry["mcpServerSupport"] = json!(view.support);
         }
         let paths = agent_paths(config, &configuration);
         // The same backup `agentProviders.read` reports: an agent without
@@ -1970,9 +1970,12 @@ impl Library {
                         .mcp_servers
                         .iter()
                         .map(|server| {
-                            let mut row = json!(server);
-                            row["inLibrary"] =
-                                json!(library.mcp_servers.iter().any(|kept| server.is(kept)));
+                            let mut row = server.answer();
+                            row["inLibrary"] = json!(servers::in_library(
+                                server,
+                                &library.mcp_servers,
+                                &view.support
+                            ));
                             row
                         })
                         .collect();
@@ -2018,46 +2021,89 @@ impl Library {
 
     /// `agentLibrary.save`: replaces the library if it is still at
     /// `revision`, then brings the instruction block of every agent that
-    /// follows the library up to date (`instructions` module).
+    /// follows the library up to date (`instructions` module). A variable
+    /// sent without a value keeps the value the library had for it
+    /// ([`Server::keep_values`]).
     pub fn save(&self, runtime: &Runtime, payload: Value) -> Result<Value, CoreError> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase", deny_unknown_fields)]
         struct SaveRequest {
             revision: String,
-            library: LibraryData,
+            library: Value,
         }
         require_user()?;
         let request: SaveRequest = crate::decode(payload)?;
+        // The library may hold the values of environment variables and
+        // headers: the refusal never carries the decoder's message, which
+        // can quote one.
+        let mut library: LibraryData = serde_json::from_value(request.library).map_err(|_| {
+            refusal(
+                ErrorCode::InvalidRequest,
+                "agents.invalidPayload",
+                "Invalid agent command payload: the library does not have the fields a library takes.",
+            )
+        })?;
         let config = self.config()?;
-        if let Err(field) = request.library.check() {
-            return Err(invalid_library(&field));
-        }
         let path = config.directory.join(LIBRARY_FILE);
         let revision = {
             let _writing = self.lock_writing();
             let current = match read_bounded(&path, MAX_LIBRARY_FILE_BYTES) {
-                Ok(Some(bytes)) => digest(&bytes),
-                Ok(None) => EMPTY_REVISION.to_string(),
+                Ok(Some(bytes)) => Some(bytes),
+                Ok(None) => None,
                 // An unreadable library is replaced only by a save that read it.
                 Err(_) => return Err(unreadable_file()),
             };
-            if current != request.revision {
+            let current_revision = current
+                .as_deref()
+                .map_or_else(|| EMPTY_REVISION.to_string(), digest);
+            if current_revision != request.revision {
                 return Err(revision_changed());
             }
-            Self::store_library(&config, &request.library)?
+            // A library Core cannot read keeps no values to carry over.
+            let kept = current
+                .as_deref()
+                .and_then(Self::parse_library)
+                .map(|file| file.library.mcp_servers)
+                .unwrap_or_default();
+            for server in &mut library.mcp_servers {
+                server.keep_values(&kept);
+            }
+            if let Err(field) = library.check() {
+                return Err(invalid_library(&field));
+            }
+            Self::store_library(&config, &library)?
         };
         log(
             "agent.library.updated",
             [
-                ("servers", json!(request.library.mcp_servers.len())),
-                ("hooks", json!(request.library.hooks.len())),
-                ("sets", json!(request.library.instructions.sets.len())),
+                ("servers", json!(library.mcp_servers.len())),
+                ("hooks", json!(library.hooks.len())),
+                ("sets", json!(library.instructions.sets.len())),
             ],
         );
         // Each agent is written under the writing lock of its own, so a
         // change elsewhere never waits for every agent's file.
-        let instructions = self.sync_instructions(runtime, &config, &request.library, None);
+        let instructions = self.sync_instructions(runtime, &config, &library, None);
         Ok(json!({ "revision": revision, "instructions": instructions }))
+    }
+
+    /// `agentLibrary.parseServers`: the MCP servers a text the user pasted
+    /// describes, in the shape a save takes, without saving them.
+    pub fn parse_servers(&self, payload: Value) -> Result<Value, CoreError> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct ParseRequest {
+            text: String,
+        }
+        // The text may hold values: the refusal never quotes the decoder.
+        let request: ParseRequest = serde_json::from_value(payload).map_err(|_| {
+            refusal(
+                ErrorCode::InvalidRequest,
+                "agents.invalidPayload",
+                "Invalid agent command payload: parseServers takes the text alone.",
+            )
+        })?;
+        paste::parse(&request.text)
     }
 
     /// `agentLibrary.apply`: one change to one agent's configuration.
@@ -2139,10 +2185,66 @@ impl Library {
             (Category::Instructions, Operation::Import) => {
                 self.import_instructions(runtime, &config, agent, &paths, change)
             }
+            (Category::McpServers, Operation::Import) => {
+                self.import_server(runtime, &config, agent, configuration, &paths, change)
+            }
             _ => Err(invalid_change(
-                "MCP servers and hooks take put and remove, skills link and unlink, instructions write and import.",
+                "MCP servers take put, remove and import, hooks put and remove, skills link and unlink, instructions write and import.",
             )),
         }
+    }
+
+    /// Takes the agent's MCP server `name` into the library, values
+    /// included: the agent's fittest copy of the name
+    /// ([`servers::import_rank`]), if the library is still at `revision` and
+    /// holds no server of the name. The agent's files are not changed.
+    fn import_server(
+        &self,
+        runtime: &Runtime,
+        config: &Config,
+        agent: &CatalogAgent,
+        configuration: &ConfigurationDeclaration,
+        paths: &AgentPaths,
+        change: &Change,
+    ) -> Result<Value, CoreError> {
+        let (Some(name), Some(revision)) = (change.name.as_deref(), change.revision.as_deref())
+        else {
+            return Err(invalid_change(
+                "Importing an MCP server names the server and the library revision.",
+            ));
+        };
+        let snapshot = read_snapshot(&*runtime.link, agent, configuration, &paths.files)?;
+        let copy = snapshot
+            .mcp_servers
+            .iter()
+            .filter(|copy| copy.name == name)
+            .min_by_key(|copy| servers::import_rank(copy))
+            .ok_or_else(not_in_agent)?;
+        let _writing = self.lock_writing();
+        let (mut library, current) = self.load(config)?;
+        if current != revision {
+            return Err(revision_changed());
+        }
+        if library.mcp_servers.iter().any(|server| server.name == name) {
+            return Err(refusal(
+                ErrorCode::InvalidRequest,
+                "agentLibrary.serverExists",
+                "The library already has an MCP server of this name.",
+            ));
+        }
+        if library.mcp_servers.len() >= MAX_SERVERS {
+            return Err(refusal(
+                ErrorCode::InvalidRequest,
+                "agentLibrary.libraryFull",
+                "The library holds as many items of this kind as it can.",
+            ));
+        }
+        library.mcp_servers.push(copy.library_server());
+        if let Err(field) = library.check() {
+            return Err(invalid_library(&field));
+        }
+        let revision = Self::store_library(config, &library)?;
+        Ok(json!({ "changed": true, "revision": revision }))
     }
 
     /// Changes an MCP server or hook through the plugin, on a staged copy.
@@ -2190,11 +2292,16 @@ impl Library {
                     .find(|server| server.name == name)
                     .cloned()
                     .ok_or_else(unknown_item)?;
-                let wanted = server.clone();
+                let support = configuration.mcp_server_support();
+                let written = Plan::of(&server, &support)
+                    .map_err(Blocked::refusal)?
+                    .change();
                 (
-                    json!({ "category": "mcpServers", "op": "put", "server": server }),
+                    json!({ "category": "mcpServers", "op": "put", "server": written }),
                     Box::new(move |snapshot: &Snapshot| {
-                        snapshot.mcp_servers.iter().any(|s| s.is(&wanted))
+                        Plan::of(&server, &support).is_ok_and(|plan| {
+                            snapshot.mcp_servers.iter().any(|copy| plan.holds(copy))
+                        })
                     }),
                 )
             }

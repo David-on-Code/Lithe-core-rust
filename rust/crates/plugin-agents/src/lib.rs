@@ -26,6 +26,9 @@
 //!   applies a change, and only through a staged copy it checks first.
 //!   `configuration.providers` names the backend functions that report and
 //!   change the CLI's model, model providers and profiles in those files.
+//!   `configuration.mcpServers` says which transports the CLI's MCP servers
+//!   connect with and which further fields it keeps, so Core writes no
+//!   field the CLI does not read.
 //!
 //! Note: the decision is recorded in .agents/notes/proposed/architecture/2026-11-25-agent-native-cli-and-local-session-records.md
 
@@ -108,6 +111,22 @@ pub const PROVIDER_OPERATIONS: [&str; 10] = [
     "setProfile",
 ];
 
+/// The transports an MCP server connects with, in the order the contract
+/// lists them. An agent that declares no `mcpServers.transports` takes all.
+pub const MCP_TRANSPORTS: [&str; 3] = ["stdio", "http", "sse"];
+
+/// The MCP server fields, beyond its name, transport, command, arguments and
+/// URL, that a CLI can keep, in the order the contract lists them. Core
+/// writes a field into an agent only when its plugin declares it.
+pub const MCP_SERVER_FIELDS: [&str; 6] = [
+    "environment",
+    "headers",
+    "enabled",
+    "disabledTools",
+    "startupTimeout",
+    "callTimeout",
+];
+
 /// Template variable of the user's home directory in a session root.
 const USER_HOME_VARIABLE: &str = "${userHome}";
 
@@ -172,6 +191,61 @@ pub struct ConfigurationDeclaration {
     /// providers and profiles kept in `files`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub providers: Option<ProvidersDeclaration>,
+    /// What the CLI's MCP servers can hold, as `read` reports them and
+    /// `edit` writes them; see [`ConfigurationDeclaration::mcp_server_support`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_servers: Option<McpServersDeclaration>,
+}
+
+impl ConfigurationDeclaration {
+    /// What the CLI's MCP servers can hold. Without a declaration they take
+    /// every transport and none of [`MCP_SERVER_FIELDS`], which is all a
+    /// plugin written before the declaration reads and writes.
+    pub fn mcp_server_support(&self) -> McpServerSupport {
+        let declared = self.mcp_servers.as_ref();
+        McpServerSupport {
+            transports: declared
+                .and_then(|declared| declared.transports.clone())
+                .unwrap_or_else(|| MCP_TRANSPORTS.iter().map(|t| t.to_string()).collect()),
+            fields: declared.map_or_else(Vec::new, |declared| declared.fields.clone()),
+        }
+    }
+}
+
+/// The transports and the fields of [`MCP_SERVER_FIELDS`] the CLI's MCP
+/// servers take, as the manifest declares them.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct McpServersDeclaration {
+    /// The transports of [`MCP_TRANSPORTS`] the CLI connects with, each once;
+    /// absent is all of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transports: Option<Vec<String>>,
+    /// The fields of [`MCP_SERVER_FIELDS`] the CLI keeps, each once.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<String>,
+}
+
+/// What an agent's MCP servers take, with the declaration's defaults
+/// applied.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct McpServerSupport {
+    /// The transports the CLI connects with.
+    pub transports: Vec<String>,
+    /// The fields of [`MCP_SERVER_FIELDS`] the CLI keeps.
+    pub fields: Vec<String>,
+}
+
+impl McpServerSupport {
+    /// Whether the CLI connects with `transport`.
+    pub fn takes_transport(&self, transport: &str) -> bool {
+        self.transports.iter().any(|known| known == transport)
+    }
+
+    /// Whether the CLI keeps `field`, one of [`MCP_SERVER_FIELDS`].
+    pub fn keeps(&self, field: &str) -> bool {
+        self.fields.iter().any(|known| known == field)
+    }
 }
 
 /// The model and model providers of an agent, read and changed by backend
@@ -729,6 +803,58 @@ fn check_configuration(configuration: &ConfigurationDeclaration, field: &str) ->
     if let Some(providers) = &configuration.providers {
         check_providers(providers, configuration, &format!("{field}.providers"))?;
     }
+    if let Some(servers) = &configuration.mcp_servers {
+        check_mcp_servers(servers, configuration, &format!("{field}.mcpServers"))?;
+    }
+    Ok(())
+}
+
+fn check_mcp_servers(
+    servers: &McpServersDeclaration,
+    configuration: &ConfigurationDeclaration,
+    field: &str,
+) -> Validation<()> {
+    if configuration.read.is_none() {
+        return Err(invalid(
+            field,
+            "MCP server support describes the servers the read function reports.",
+        ));
+    }
+    if let Some(transports) = &servers.transports {
+        if transports.is_empty() {
+            return Err(invalid(
+                format!("{field}.transports"),
+                "A CLI takes at least one transport; leave transports out for all of them.",
+            ));
+        }
+        check_distinct_of(
+            transports,
+            &MCP_TRANSPORTS,
+            &format!("{field}.transports"),
+            "A transport is stdio, http or sse, listed once.",
+        )?;
+    }
+    check_distinct_of(
+        &servers.fields,
+        &MCP_SERVER_FIELDS,
+        &format!("{field}.fields"),
+        "A field is one of the contract's MCP server fields, listed once.",
+    )
+}
+
+/// Checks that every value of `values` is one of `known`, each once.
+fn check_distinct_of(
+    values: &[String],
+    known: &[&str],
+    field: &str,
+    message: &str,
+) -> Validation<()> {
+    let mut seen = BTreeSet::new();
+    for (index, value) in values.iter().enumerate() {
+        if !known.contains(&value.as_str()) || !seen.insert(value.as_str()) {
+            return Err(invalid(format!("{field}[{index}]"), message));
+        }
+    }
     Ok(())
 }
 
@@ -970,6 +1096,9 @@ pub fn catalog_entry(plugin_id: &str, agent: &AgentDeclaration) -> Value {
         if let Some(providers) = &configuration.providers {
             entry["configuration"]["providers"] = json!({ "operations": providers.operations });
         }
+        if configuration.read.is_some() {
+            entry["configuration"]["mcpServers"] = json!(configuration.mcp_server_support());
+        }
     }
     if let Some(icon) = &agent.icon {
         entry["icon"] = json!(icon);
@@ -1060,6 +1189,9 @@ pub fn programs(agent: &AgentDeclaration) -> Vec<Value> {
         }
         if let Some(providers) = &configuration.providers {
             program["providers"] = json!({ "operations": providers.operations });
+        }
+        if let Some(servers) = &configuration.mcp_servers {
+            program["mcpServers"] = json!(servers);
         }
         programs.push(program);
     }

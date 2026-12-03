@@ -4640,6 +4640,7 @@ and keeps no name or icon of its own for any agent.
   "files": [{"id": "main", "roots": ["${userHome}/.sample/config.json"]}],
   "read": "configuration.read",
   "edit": "configuration.edit",
+  "mcpServers": {"transports": ["stdio", "http"], "fields": ["environment", "headers", "enabled", "disabledTools"]},
   "providers": {
     "read": "providers.read",
     "edit": "providers.edit",
@@ -4655,6 +4656,7 @@ and keeps no name or icon of its own for any agent.
 | `files` | At most 8 `{id, roots}`: the files in the CLI's own format that hold its MCP servers, hooks, model and model providers. `id` is 1–64 bytes of lowercase ASCII letters, digits and `-`, not starting or ending with `-`, unique in the agent. Only the backend reads their format. |
 | `read` | Backend function that reports the MCP servers and hooks `files` hold. Required with `files`, unless `providers` is declared, and refused without them. |
 | `edit` | Backend function that applies one change to a staged copy of one of `files`. Needs `read`. Without it the agent's MCP servers and hooks are shown, never changed. |
+| `mcpServers` | `{transports?, fields?}`: what the CLI's MCP servers can hold, as `read` reports them and `edit` writes them (see [MCP servers](#mcp-servers)). Needs `read`. `transports` lists the transports the CLI connects with, each of `stdio`, `http` and `sse` at most once and at least one; absent is all three. `fields` lists the server fields the CLI keeps beyond name, transport, command, arguments and URL, each at most once: `environment`, `headers`, `enabled`, `disabledTools`, `startupTimeout` and `callTimeout`; absent is none. Added within `agents` 0. |
 | `providers` | `{read, edit?, operations?, listKeptBy?}`: backend functions that report and change the CLI's model, model providers and profiles kept in `files`, and may list the models the agent offers (see [Models and providers](#models-and-providers)). Needs `files`. `edit` and `operations` come together; `operations` lists each change `edit` makes at most once, from `addProvider`, `updateProvider`, `removeProvider`, `setProviderEnabled`, `setModel`, `setEffort`, `setSpeed`, `setModelMenu`, `setProvider` and `setProfile`. `listKeptBy` is `cli` (the default) when the CLI's configuration holds every custom provider, or `lithe` when it holds one active custom endpoint and Lithe keeps the list the user saved (see [Providers Lithe keeps](#providers-lithe-keeps)). |
 
 - A configuration declares at least one of `instructions`, `skills` and
@@ -4689,8 +4691,10 @@ application data, never in the package or the installation, and both paths
 are absolute (`agentLibrary.invalidDirectory`). `environment` gives the
 values of the catalog's `sessionRootVariables`: at most 256, each name 1–256
 bytes and each value at most 32 KiB (`agentLibrary.invalidEnvironment`). In
-`directory`, created owner-only, Core keeps `library.json` (the servers,
-hooks and instruction sets), `skills/<name>/` (one directory per skill),
+`directory`, created owner-only, Core keeps `library.json` (the servers with
+the values of their environment variables and headers, the hooks and the
+instruction sets; always written owner-only), `skills/<name>/` (one
+directory per skill),
 `state.json` (a digest of what Core last put in each agent's instruction
 block), `staging/` (the copies plugins edit) and `backups/` (each agent's
 files as they were before Lithe changed them; see
@@ -4698,11 +4702,13 @@ files as they were before Lithe changed them; see
 
 The library is `{mcpServers, hooks, instructions}`:
 
-- `mcpServers`: at most 256 `{name, transport, command?, args?, url?}`,
-  names unique. A `stdio` server has a nonblank `command` and at most 64
-  `args`; an `http` or `sse` server has an `http://` or `https://` `url` and
-  neither. Version 0 keeps no environment variables or headers, whose values
-  are secrets.
+- `mcpServers`: at most 256 `{name, transport, command?, args?, url?,
+  environment?, headers?, note?, enabled?, pausedAgents?, disabledTools?,
+  startupTimeoutSeconds?, callTimeoutSeconds?, icon?}`, names unique. A
+  `stdio` server has a nonblank `command`, at most 64 `args` and may have
+  `environment`; an `http` or `sse` server has an `http://` or `https://`
+  `url`, neither `command` nor `args`, and may have `headers`.
+  [MCP servers](#mcp-servers) describes the other fields.
 - `hooks`: at most 256 `{id, event, matcher?, command, timeoutSeconds?}`.
   The host chooses `id` (1–64 bytes of lowercase ASCII letters, digits and
   `-`, unique); `event` is 1–64 ASCII letters, digits and `_`, as the CLIs
@@ -4742,15 +4748,17 @@ and its `agents` when not empty.
 | Command | Payload | Result |
 | --- | --- | --- |
 | `agentLibrary.configure` | `{directory, userHome, environment?}` | `{}` |
-| `agentLibrary.read` | `{query?, agent?, presence?, sort?}` | `{revision, library, skills, states, agents, matches?}` |
+| `agentLibrary.read` | `{query?, agent?, presence?, sort?}` | `{directory, revision, library, skills, states, stateDetails, found, agents, matches?}` |
 | `agentLibrary.save` | `{revision, library}` | `{revision, instructions}` |
-| `agentLibrary.apply` | `{agent, change}` | `{changed}`; `{changed, revision, instructions}` for an `import` |
+| `agentLibrary.parseServers` | `{text}` | `{servers, problems}` |
+| `agentLibrary.apply` | `{agent, change}` | `{changed}`; `{changed, revision, instructions}` for an instructions `import`, `{changed, revision}` for a server `import` |
 | `agentLibrary.importSkill` | `{agent, name}` or `{directory}` | `{name, files, skipped}` |
 | `agentLibrary.removeSkill` | `{name}` | `{unlinked}` |
 
 - `save`, `apply`, `importSkill` and `removeSkill` run only for a request
   whose origin is the user (`agentLibrary.userActionRequired`): a plugin
-  never changes the library or an agent's configuration.
+  never changes the library or an agent's configuration. `parseServers`
+  only reads the text it is given (see [Pasted servers](#pasted-servers)).
 - `revision` is the SHA-256 of `library.json` in lowercase hex, or `empty`
   before the first save. `save` replaces the library only while the file is
   still at `revision` (`agentLibrary.revisionChanged`) and never replaces a
@@ -4764,29 +4772,44 @@ and its `agents` when not empty.
   `instructions`, as [Instruction files](#instruction-files) describes. The
   library is saved whatever happens to an agent's file.
 
-`read` answers the library, `skills`, `states` and `agents`:
+`read` answers `directory`, the library directory as configured, so the
+host can show where the library is; the library, as `save` takes it back,
+with each variable of a server given as `{name, valueSet}` in place of its
+value; and `skills`, `states`, `stateDetails`, `found` and `agents`:
 
 - `skills`: the library's skills, `{name, description?, agents}`, sorted by
   name. `agents` maps each agent key to `on` (the agent's skills directory
   has a link of that name into the library), `conflict` (an entry of that
   name that is not) or `off`.
 - `states.mcpServers` maps each library server's name, and
-  `states.hooks` each library hook's `id`, to the same kind of map. A server
-  is `on` when the agent has a server of that name that is the same server
-  (transport, `command`, `args` and `url`) with no environment variables or
-  headers, `conflict` when its server of that name differs, `unsupported`
-  when the plugin names no file for servers, otherwise `off`. A hook is `on`
+  `states.hooks` each library hook's `id`, to the same kind of map. A
+  server's state is as [MCP servers](#mcp-servers) describes. A hook is `on`
   when the agent has a hook with the same `event`, `matcher` and `command`
   (an empty matcher is no matcher), `unsupported` when the plugin names no
   file for hooks or the agent runs no hooks for the event, otherwise `off`.
   An agent whose plugin is not granted, whose `read` failed or that declares
   no `files` is in neither map; one whose skills directory Lithe could not
   read, or that declares no `skills`, is in no skill's `agents`.
+- `stateDetails` is `{mcpServers, hooks}`, keyed like `states`, with an
+  entry only where there is something to say: `{reason?,
+  unsupportedFields?}`. `reason` is why the item cannot be put into the
+  agent, as the refusal of that `put` would say it: for a hook
+  `agentLibrary.noTarget` or `agentLibrary.unsupportedEvent`, for a server
+  those of [MCP servers](#mcp-servers), also for a `conflict` the library's
+  server cannot replace. `unsupportedFields` lists the fields the server uses
+  that the agent does not keep, as `configuration.mcpServers.fields` names
+  them, in that table's order.
+- `found`: what agents hold outside the library, one group per item (see
+  [Found items](#found-items)).
 - `agents`: one entry per agent that declares `configuration`, in catalog
   order: `{agent, pluginID, agentID, displayName, icon?, mayConfigure,
-  editable, backup?, instructions?, skills?, mcpServers?, hooks?,
-  hookEvents?, providedSkills?, targets?, readError?}`. An agent whose
-  plugin is not granted gives only the fields up to `editable`.
+  editable, mcpServerSupport?, backup?, instructions?, skills?,
+  mcpServers?, hooks?, hookEvents?, providedSkills?, targets?, readError?}`.
+  An agent whose plugin is not granted gives only the fields up to
+  `editable`.
+  - `mcpServerSupport`: `{transports, fields}`, the agent's
+    `configuration.mcpServers` with the defaults applied, for an agent that
+    declares `read`.
   - `backup`: `{savedAtMs, modifiedSince}` while Core keeps a backup of the
     agent's files, whichever command changed them, as
     [Backups and restore](#backups-and-restore) describes; the same that
@@ -4803,23 +4826,27 @@ and its `agents` when not empty.
     "agentLibrary.unreadable"}`. Entries without a readable `SKILL.md`,
     hidden entries and plain files are left out.
   - `mcpServers` and `hooks` are what `read` reported, each with
-    `inLibrary`, whether the library holds the same item; `hookEvents` and
-    `providedSkills` likewise; `targets` is `{mcpServers, hooks}`, whether
-    the plugin names a file for each.
+    `inLibrary`, whether the library holds the same item (for a server,
+    whether the library's server of its name writes exactly it into this
+    agent); a server's variables are `{name, valueSet}`, whether the plugin
+    reported a value, never the value, and names reported alone are
+    variables without one. `hookEvents` and `providedSkills` are as `read`
+    reported them; `targets` is `{mcpServers, hooks}`, whether the plugin
+    names a file for each.
   - `readError` is the code of a failed `read` (`agentLibrary.backendUnavailable`,
     `agentLibrary.readFailed` or `agentLibrary.invalidSnapshot`); the rest
     of the entry still answers.
 
 The filters of `read` are optional. Without any, the answer is exactly as
-above and has no `matches`. With any, `library`, `skills`, `states` and
-`agents` are still whole, because `save` replaces the whole library, and
+above and has no `matches`. With any, `library`, `skills`, `states`,
+`stateDetails`, `found` and `agents` are still whole, because `save` replaces the whole library, and
 `matches` is `{mcpServers, hooks, skills}`: the keys (server name, hook
 `id`, skill name) of the library items the filters keep, in the order
 `sort` gives, or in library order without `sort`.
 
 | Filter | Keeps |
 | --- | --- |
-| `query` | Items whose text contains it, ignoring case: a server's name; a hook's `id`, `event`, `matcher` and `command`; a skill's name and description. At most 256 characters without NUL. |
+| `query` | Items whose text contains it, ignoring case: a server's name and note; a hook's `id`, `event`, `matcher` and `command`; a skill's name and description. At most 256 characters without NUL. |
 | `agent` with `presence` | Items whose state for the agent key `agent` is `on` (`presence: "present"`) or anything else (`"missing"`: `off`, `conflict` or `unsupported`). An agent with no state for the item, such as one whose `read` failed, keeps nothing. The two come together. |
 | `sort` | `name` orders by name ignoring case; `agentCount` orders by how many agents have the item `on`, most first, then by name. |
 
@@ -4836,6 +4863,7 @@ already had what it asks for:
 | --- | --- |
 | `{category: "mcpServers", op: "put", name}` | puts the library server `name` into the agent |
 | `{category: "mcpServers", op: "remove", name}` | removes the agent's own server `name` |
+| `{category: "mcpServers", op: "import", name, revision}` | copies the agent's server `name`, values included, into the library at `revision` (see [MCP servers](#mcp-servers)); the agent's files stay as they are |
 | `{category: "hooks", op: "put", id}` | puts the library hook `id` into the agent |
 | `{category: "hooks", op: "remove", hook: {event, matcher?, command, timeoutSeconds?}}` | removes the agent's own hook that is this hook |
 | `{category: "skills", op: "link", name}` | links the library skill `name` into the agent's skills directory |
@@ -4853,7 +4881,9 @@ A server or hook changes through the plugin, on a copy:
    without `edit` is `agentLibrary.notEditable`). Removing an item the
    user's own configuration does not hold, including one the CLI installed
    itself, is `agentLibrary.notInAgent`; putting a hook for an event the
-   agent does not run is `agentLibrary.unsupportedEvent`.
+   agent does not run is `agentLibrary.unsupportedEvent`; putting a server
+   the agent cannot take is refused as [MCP servers](#mcp-servers)
+   describes.
 2. Core follows links in the file's path to the file itself (a link to
    nothing is `agentLibrary.brokenLink`), copies the file, or nothing when it
    does not exist, into an owner-only file in `staging/`, and calls `edit`
@@ -4901,6 +4931,181 @@ moves the copy into the library without replacing a skill
 agent whose plugin is granted, then the skill, and answers how many links it
 removed. A link in an agent whose plugin is not granted is left, and leads
 nowhere.
+
+#### MCP servers
+
+A library server's fields beyond `name`, `transport`, `command`, `args` and
+`url`:
+
+| Field | Meaning |
+| --- | --- |
+| `environment` | At most 64 `{name, value?}`, the environment variables of a `stdio` server. A name is 1–128 bytes of ASCII letters, digits, `_` and `-`, unique in the list; a value is at most 32 KiB without NUL. |
+| `headers` | At most 64 `{name, value?}`, the HTTP headers of an `http` or `sse` server: names as above, unique ignoring ASCII case; a value also has no line break. |
+| `note` | At most 1024 characters without NUL: the user's own note on the server. |
+| `enabled` | `false` switches the server off; absent is on. |
+| `pausedAgents` | At most 256 distinct agent keys, only while the server is off: the agents the host took the server out of when it switched it off, to put it back into when it switches it on. Core keeps them and does nothing else with them. |
+| `disabledTools` | At most 256 distinct names of the server's tools, each a name as for a server, that agents leave out. |
+| `startupTimeoutSeconds` | 1–86400: how long an agent waits for the server to start. |
+| `callTimeoutSeconds` | 1–86400: how long one call of the server's tools may take. |
+| `icon` | `{type, data}`: a picture for the server, `data` its bytes in standard Base64, 1 byte to 32 KiB decoded, and `type` `image/png`, `image/jpeg`, `image/gif` or `image/webp`, which the bytes must start as. Core fetches no icon. |
+
+`note`, `icon` and `pausedAgents` are the library's own and never reach an
+agent.
+
+The values of environment variables and headers are secrets, written and
+never read back:
+
+- `library.json` keeps them, and Core writes it owner-only.
+- `read` gives each variable as `{name, valueSet}`, in the library and in
+  each agent's servers, never its value.
+- In a `save`, a variable with `value` takes that value; one without (such
+  as the `{name, valueSet}` `read` gave) keeps the value the library has
+  for the variable of that name, ignoring ASCII case for a header, in the
+  server of the same name. A server the user renames gives the name it had
+  as `renamedFrom`, which keeps its values and is not kept itself. A
+  variable left out loses its value with it.
+- A `put` hands the values to the plugin's `edit`; the plugin's `read`
+  reports them back, so Core can tell whether the agent holds the library's
+  server and can import the agent's.
+- No answer but `parseServers`, no refusal and no log carries a value; a
+  payload that does not decode is refused (`agents.invalidPayload`) without
+  the decoder's text, which could quote one.
+
+What a `put` writes depends on what the agent's plugin declares in
+`configuration.mcpServers` (`mcpServerSupport` in `read`):
+
+- A server whose transport the agent does not connect with is never written
+  (`agentLibrary.transportUnsupported`).
+- A server with environment variables or headers is written only into an
+  agent that keeps them, since without them it would not start or not
+  authenticate (`agentLibrary.fieldUnsupported`), and only when each has a
+  value (`agentLibrary.valueMissing`).
+- A server switched off is written with `enabled: false` into an agent that
+  keeps `enabled`, and into no other (`agentLibrary.serverOff`): the host
+  takes it out of such an agent with `remove` and notes the agent in
+  `pausedAgents`.
+- `enabled` goes to every agent that keeps it, so a `put` also switches a
+  server back on there. `disabledTools` and the timeouts go to an agent that
+  keeps them and are left out otherwise.
+
+A server's state for an agent compares what a `put` would write with the
+agent's servers of that name: the same transport, `command`, `args`, `url`,
+variables and values (header names ignoring ASCII case), and the same of
+each further field the agent keeps (`disabledTools` in any order); a field
+the agent does not keep is not compared.
+
+| State | When |
+| --- | --- |
+| `on` | The agent has a server of that name that is what a `put` writes. |
+| `conflict` | The agent has a server of that name that differs. |
+| `unsupported` | The agent has none, and its plugin names no file for servers (`agentLibrary.noTarget`) or a `put` is refused as above. |
+| `off` | The agent has none and a `put` would write it. |
+
+`import` takes the agent's server `name` into the library: of the agent's
+servers of that name, the first whose every value the plugin reported and
+that is the user's own, else the first whose every value it reported, else
+the first of the user's own, else the first. It takes the server's
+transport, command, arguments, URL, variables with their values, switch,
+tools left out and timeouts. It is refused when the agent has no server of
+that name (`agentLibrary.notInAgent`), the library is no longer at
+`revision` (`agentLibrary.revisionChanged`), already has a server of that
+name (`agentLibrary.serverExists`) or holds 256 (`agentLibrary.libraryFull`),
+or the server breaks a rule of the library (`agentLibrary.invalidLibrary`,
+such as a timeout of 0). A variable whose value the plugin did not report is
+imported without one; the user gives it before a `put`. A missing `name` or
+`revision` is `agentLibrary.invalidChange`.
+
+#### Found items
+
+`found` in `read` is what agents hold outside the library, so the host shows
+each item once, whichever agents hold it: `{mcpServers, hooks, skills}`, each
+a list of groups in the order of their first copy, agents in catalog order
+and each agent's items in the order its entry lists them.
+
+| Category | A copy is found when | Grouped by | Two copies are the same when |
+| --- | --- | --- | --- |
+| `mcpServers` | the library has no server of its name that a `put` writes exactly as the copy is into its agent (`inLibrary: false`) | name | their transport, `command`, `args`, `url`, variables with their values (header names ignoring ASCII case), switch, `disabledTools` in any order and timeouts are |
+| `hooks` | no library hook has its `event`, `matcher` and `command` (`inLibrary: false`) | `event`, `matcher` (an empty one is none), `command` and `timeoutSeconds` | always: a group is one hook |
+| `skills` | it is an entry of the agent's skills directory that is not a link into the library (`own` or `link`), or a skill the CLI installed itself (`providedSkills`) | name | their `SKILL.md` bytes are; a skill the CLI installed is compared by its description, and is never the same as a directory |
+
+- A server group is `{name, copies, variants, inLibrary, importable,
+  importFrom?, valuesMissing?, reason?}`, each copy `{agent, index, variant,
+  differsFromLibrary?}`.
+- A hook group is `{event, matcher?, command, timeoutSeconds?, copies,
+  importable, reason?}`, each copy `{agent, index}`.
+- A skill group is `{name, copies, variants, inLibrary, importable,
+  importFrom?, reason?}`, each copy `{agent, source, index, variant,
+  differsFromLibrary?}`. The directory entries come before the skills CLIs
+  installed.
+- `index` is the copy's place in its agent's `mcpServers` or `hooks`, or,
+  by `source`, in its `skills.items` (`skills`) or `providedSkills`
+  (`providedSkills`). `variant` numbers the distinct copies of a group from
+  0 in the order they come, and `variants` counts them. Two copies that
+  differ only in a value are two variants; no group carries a value.
+- `inLibrary` says the library has an item of the group's name. Then every
+  copy has `differsFromLibrary`: always `true` for a server, since a copy
+  the same as the library's is not found, and for a skill whether its
+  `SKILL.md` differs from the library skill's.
+- `importable` says whether the library can take the group in, and `reason`
+  why not:
+
+  | Category | How | `reason` |
+  | --- | --- | --- |
+  | `mcpServers` | `apply` `import` from the agent `importFrom`, whose copy is the first by the order `import` takes copies in | `agentLibrary.serverExists`, `agentLibrary.libraryFull`, or `agentLibrary.invalidLibrary` when that copy breaks a rule of the library |
+  | `hooks` | the host adds the hook to the library in a `save` | `agentLibrary.libraryFull` |
+  | `skills` | `importSkill {agent, name}` from `importFrom`, the first agent whose own directory holds it | `agentLibrary.skillExists`, or `agentLibrary.notOwnSkill` when no copy is an agent's own directory |
+
+  `valuesMissing: true` says the server copy an import takes lacks a
+  variable's value.
+
+#### Pasted servers
+
+`parseServers` reads the MCP servers a text the user pasted describes and
+saves nothing. `text` is at most 256 KiB (`agentLibrary.textTooLarge`). It
+answers `{servers, problems}`: `servers` in the shape `save` takes, values
+included, without `name` when the text gives none, and `problems`, what it
+could not read.
+
+The text is JSON, which may hold `//` and `/* */` comments and trailing
+commas. A text that is not JSON is read once more between `{` and `}`, so a
+pasted `"name": {…}` member reads too. Servers are found in the first of
+these the text holds:
+
+1. an object whose `mcpServers`, `servers`, `context_servers` or `mcp`
+   member is an object of servers by name, or whose `mcp.servers` is;
+2. one server: an object with `command`, `url`, `serverUrl`, `httpUrl` or
+   `uri`, named by its `name` member when it has one;
+3. an array some item of which is a server, each item named by its `name`;
+4. an object some member of which is a server, each member a server by
+   name.
+
+| Field | Read from |
+| --- | --- |
+| `command`, `args` | `command` as a string, as an array of the command and its first arguments, or as `{path, args?, env?}`; then `args` |
+| `url` | `url`, `serverUrl`, `httpUrl` or `uri` |
+| `transport` | `type` or `transport`: `stdio` or `local`; `http`, `streamable-http`, `streamableHttp` or `streamable_http`; `sse`. Otherwise a command is `stdio`, a URL whose path ends in `/sse` is `sse` unless it came from `httpUrl`, and any other URL `http`. |
+| `environment` | `env` or `environment`: an object of names and values |
+| `headers` | `headers` or `http_headers` |
+| `enabled` | `enabled`, or the opposite of `disabled` |
+| `disabledTools` | `disabledTools`, `excludeTools` or `disabled_tools` |
+| `startupTimeoutSeconds` | `startupTimeoutSeconds` or `startup_timeout_sec` |
+| `callTimeoutSeconds` | `callTimeoutSeconds` or `tool_timeout_sec` |
+| `note` | `note` or `description` |
+
+A number or boolean where text belongs reads as its text; other members are
+ignored. Each server is checked as `save` checks it. A problem is
+`{reason, path?, field?, line?, column?}`, `path` being the JSON pointer of
+the entry:
+
+| `reason` | Meaning |
+| --- | --- |
+| `syntax`, `end` | The text is not JSON (`end`: it ends too early). `line` and `column`, from 1 and counting characters, say where in the text as pasted. Nothing else is read. |
+| `noServers` | The text holds none of the shapes above. |
+| `noCommandOrUrl` | The entry is not an object with a command or a URL. |
+| `invalidName` | The entry's name breaks the rule for names. |
+| `duplicateName` | An earlier entry has the name. |
+| `invalidField` | The entry's `field`, named as the library names it (such as `args[2]`, `url` or `environment`), cannot be read or breaks a rule. |
+| `tooMany` | The text holds more than 256 servers; only the first 256 are read. |
 
 #### Instruction files
 
@@ -5033,12 +5238,21 @@ for the file, with the same extension; `exists` says whether anything is at
 
 - `format: "litheAgentConfiguration"` and `version: 0`;
 - `mcpServers`: at most 256 `{name, transport, command?, args?, url?,
-  environmentNames?, headerNames?, origin, provider?}`, the servers the
-  files configure. `environmentNames` and `headerNames` are at most 64 names
-  each of ASCII letters, digits, `_` and `-`, never values. `origin` is
-  `user` for the user's own configuration, which `edit` changes, or `agent`
-  for what the CLI installed itself, such as through a CLI plugin, which
-  `provider` (1–128 characters) names and Lithe only shows;
+  environment?, headers?, environmentNames?, headerNames?, enabled?,
+  disabledTools?, startupTimeoutSeconds?, callTimeoutSeconds?, origin,
+  provider?}`, the servers the files configure. `environment` and `headers`
+  are at most 64 `{name, value?}` each, with the value the files hold; a
+  plugin that does not report values gives the names alone in
+  `environmentNames` and `headerNames` instead, never both lists for one
+  kind. Names are ASCII letters, digits, `_` and `-`. A plugin that
+  declares `environment` or `headers` in `configuration.mcpServers.fields`
+  reports their values, otherwise a server the library put never reads as
+  put. `enabled` is `false` for a server the CLI keeps switched off;
+  `disabledTools` (at most 256) and the timeouts are as the files hold
+  them. `origin` is `user` for the user's own configuration, which `edit`
+  changes, or `agent` for what the CLI installed itself, such as through a
+  CLI plugin, which `provider` (1–128 characters) names and Lithe only
+  shows;
 - `hooks`: at most 256 `{event, matcher?, command, timeoutSeconds?, origin,
   provider?}`;
 - `hookEvents`: at most 64 distinct events the CLI runs hooks for; empty
@@ -5054,11 +5268,16 @@ Any other answer is `agentLibrary.invalidSnapshot`; a failed call is
 
 `edit` receives `{agentID, file: {id, staging, exists}, change}`, with
 `change` one of `{category: "mcpServers", op: "put", server: {name,
-transport, command?, args?, url?}}`, `{category: "mcpServers", op:
-"remove", name}`, `{category: "hooks", op: "put", hook: {event, matcher?,
-command, timeoutSeconds?}}` and `{category: "hooks", op: "remove", hook}`.
-`put` makes the user's configuration hold exactly that server, replacing a
-server of the same name, or that hook; `remove` takes the item out. The
+transport, command?, args?, url?, environment?, headers?, enabled?,
+disabledTools?, startupTimeoutSeconds?, callTimeoutSeconds?}}`,
+`{category: "mcpServers", op: "remove", name}`, `{category: "hooks", op:
+"put", hook: {event, matcher?, command, timeoutSeconds?}}` and `{category:
+"hooks", op: "remove", hook}`. A server carries only the fields its plugin
+declares in `configuration.mcpServers.fields`, `environment` and `headers`
+as `{name, value}` with every value, and `enabled` whenever the plugin
+declares it. `put` makes the user's configuration hold exactly that server,
+replacing a server of the same name, or that hook; `remove` takes the item
+out. The backend never logs a value or puts one in an error. The
 backend changes only the file at `staging`, empty when `exists` is false, in
 the CLI's own format, keeping everything else the file holds, and answers
 `{format: "litheAgentConfigurationEdit", version: 0, changed}` within 10
@@ -5539,8 +5758,9 @@ in `agentLibrary.read` offers no restore there.
 - A request before `agentLibrary.configure` is `agentLibrary.notConfigured`.
   A `save` whose library breaks a rule above, or an `import` that would make
   the library break one, is `agentLibrary.invalidLibrary`, its message
-  naming the field. A backend that is not running is
-  `agentLibrary.backendUnavailable`.
+  naming the field, never a value. A `save` or `import` that would make
+  `library.json` larger than Core reads is `agentLibrary.libraryTooLarge`.
+  A backend that is not running is `agentLibrary.backendUnavailable`.
 - Changes never interleave: Core checks and replaces one file at a time,
   never while waiting for a backend.
 - Core logs plugin and agent IDs, categories, operations, counts, durations
@@ -5560,7 +5780,8 @@ in `agentLibrary.read` offers no restore there.
   later changes were discarded and whether the agent stopped following the
   library) or `agent.providers.restore_failed`
   (refusal code). None of them carries a model, provider, URL, variable
-  name, label, key or backup content.
+  name, label, key or backup content, nor the value of a server's
+  environment variable or header.
 
 ### Privacy and logging
 

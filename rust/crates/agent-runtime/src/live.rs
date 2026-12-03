@@ -1085,7 +1085,7 @@ fn sniffed_image_type(path: &Path) -> Option<&'static str> {
 }
 
 /// The type an image's first bytes name, if Core knows it.
-fn image_type(head: &[u8]) -> Option<&'static str> {
+pub(crate) fn image_type(head: &[u8]) -> Option<&'static str> {
     if head.starts_with(b"\x89PNG\r\n\x1a\n") {
         Some("image/png")
     } else if head.starts_with(&[0xFF, 0xD8, 0xFF]) {
