@@ -1062,8 +1062,8 @@ For `workspace.listDirectories`, `rust/fixtures/workspace/directory-listing-leav
 shows the difference between an unloaded child in its parent's listing and the empty
 `children` array returned when that same directory is listed directly.
 
-`workspace.projectTree.rows` accepts `{ nodes, selection?, top? }` and returns
-`{ rows, selection, selectionMoved, topRow, targets }`. `nodes` are the project tree
+`workspace.projectTree.rows` accepts `{ nodes, selection?, top?, compact? }` and returns
+`{ rows, selection, selectionMoved, topRow, targets, heads? }`. `nodes` are the project tree
 nodes the host loaded with `workspace.listDirectories`, in preorder, each
 `{ path, depth, open? }`: the first is the root `{ path: "", depth: 0 }`, and every
 other node is one name inside the nearest node above it at one less depth; `open`
@@ -1082,6 +1082,17 @@ first node that is not the root, a node that skips a depth or is not inside the 
 above it, a path listed twice, more than 2^20 nodes and the selection errors of
 `workspace.rowSelection.reduce` return `invalid_request`. See
 `rust/fixtures/workspace/project-tree-rows-v1.json`.
+
+With `compact: true`, nodes may also say `folder: true` (the node is a folder) and
+`listed: true` (the host listed its children), and a listed folder other than the
+root whose only loaded child is a folder shares that folder's row, as IntelliJ IDEA
+and VS Code compact folder chains. The chain's last folder is the row, and the
+response adds `heads`, one per row: the position of the chain's first folder (the
+row itself when it heads no chain). The head's `open` decides whether the row is
+open; the `open` of the folders after it is ignored. A selection or `top` on a
+folder of a chain goes to the chain's row, and `selectionMoved` says so. A folder
+not listed yet ends a chain, so hosts list the row's folder when its head opens.
+Without `compact`, `folder` and `listed` are ignored and `heads` is absent.
 
 `workspace.repositories.repositories` is ordered with the containing workspace
 repository first when present, then repositories under the opened workspace by
@@ -2092,7 +2103,7 @@ an unreferenced fragment. Requests over 100,000 commits, the largest Git Log a
 `rust/fixtures/git/graph-idea/` holds the pinned IntelliJ oracles.
 
 `git.changedFileGroups` groups the changed files of a commit, a stash or a shelf
-by folder; it never starts Git. The request is `{ "paths": string[] }`, the
+by folder; it never starts Git. The request is `{ "paths": string[], "nest"? }`, the
 repository-relative `/`-separated paths in the order Git listed them, at most
 200,000. The response is `{ "folders": [{ "path", "files" }] }`: every path lands
 in the folder it names before its last `/` (`""` for the top of the repository),
@@ -2102,6 +2113,15 @@ and file names compare by name, both in the project tree's natural order
 before the folders inside it and `v0.1.4.md` before `v0.1.12.md`; names the
 natural order cannot tell apart fall back to their raw text, then to request
 order. Hosts group once per loaded list and own expansion, rows and drawing.
+
+The optional `nest: { compact? }` asks for the folders as a tree: every folder
+above a changed file is listed too, with empty `files`, in the same order, and
+each folder adds `depth` (how many folder rows it is under, the top of the
+repository and the folders right under it being 0) and `label` (what its row
+shows, `""` for the top). With `compact: true`, a folder other than the top that
+holds no file and exactly one folder is left out and its row goes to that folder,
+whose `label` joins the chain's names with `/`, as IntelliJ IDEA and VS Code
+compact folder chains. Without `nest`, `depth` and `label` are absent.
 `rust/fixtures/git/changed-file-groups-v1.json` defines the rules.
 
 `git.worktreeCreationPreview` derives what the worktree creation dialog shows;
