@@ -498,7 +498,7 @@ or removing a command fails until the table changes in the same commit.
 | `agentSessions.search` | Search recorded agent session text |
 | `agentSessions.read` | Read one recorded range as messages and where the next page starts |
 | `agentSessions.page` | Read a bounded whole-line window before or after a recorded byte cursor, growing only for a long source line |
-| `agentSessions.stats` | Sum recorded agent usage with the latest rate limits; `groupBy: "hour"` returns sparse `{kind: "hour", startMs}` keys aligned to the fixed UTC offset or optional `hourAnchorMs` |
+| `agentSessions.stats` | Sum recorded agent usage with the latest rate limits. Optional `overview` returns totals, breakdown and time series in one snapshot; `groupBy: "hour"` returns sparse `{kind: "hour", startMs}` keys aligned to the fixed UTC offset or optional `hourAnchorMs` |
 | `agentSessions.calls` | List a page of recorded agent calls, most recent first, with their cost, cache hit rate and speed |
 | `agentLibrary.configure` | Open the agent library in the platform's application data |
 | `agentLibrary.read` | Read the library and what each configurable agent's instructions, skills, MCP servers and hooks hold, with the agent's `backup: {savedAtMs, modifiedSince}` while Core keeps one; optional `query`, `agent` with `presence`, and `sort` add the keys of the matching items as `matches` |
@@ -1093,8 +1093,11 @@ the folder inside them, so a chain takes one level whatever its length. The head
 ignored. A selection or `top` on a
 folder of a chain goes to the chain's row, and `selectionMoved` says so. A folder
 not listed yet ends a chain, so hosts list the row's folder when its head opens.
-Without `compact`, `folder` and `listed` are ignored and `heads` and `depths` are
-absent.
+A folder with `alone: true` keeps a row of its own: it shares its row with no
+folder above or inside it, so hosts set it on folders whose row shows something
+of their own, such as a module root or a marked source root, as IntelliJ IDEA
+keeps them out of compact chains. Without `compact`, `folder`, `listed` and
+`alone` are ignored and `heads` and `depths` are absent.
 
 `workspace.repositories.repositories` is ordered with the containing workspace
 repository first when present, then repositories under the opened workspace by

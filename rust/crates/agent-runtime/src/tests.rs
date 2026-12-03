@@ -3323,3 +3323,75 @@ fn records_page_contract_examples_match_the_runtime() {
         );
     }
 }
+
+#[test]
+fn overview_matches_the_shared_calendar_and_legacy_totals() {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../fixtures/ai/agent-usage-overview-v1.json"
+    ))
+    .expect("overview fixture");
+    let harness = Harness::new("overview-calendar", ALL_GRANTS);
+    write_session_file(
+        &harness,
+        fixture["callStartMs"].as_i64().expect("call time"),
+    );
+    harness.run(
+        "agentSessions.sync",
+        json!({ "pluginID": PLUGIN, "agentID": AGENT }),
+    );
+    let query = &fixture["query"];
+    let total = harness.run(
+        "agentSessions.stats",
+        json!({"groupBy":"all","detail":true}),
+    );
+    let groups = harness.run(
+        "agentSessions.stats",
+        json!({"groupBy":"model","detail":true}),
+    );
+    for _ in 0..2 {
+        let result = harness.run("agentSessions.stats", query.clone());
+        assert_eq!(result["summaries"], total["summaries"]);
+        assert_eq!(result["groups"], groups["summaries"]);
+        assert_eq!(result["series"][0]["key"]["date"], fixture["date"]);
+        assert_eq!(result["series"][0]["speed"], total["summaries"][0]["speed"]);
+        assert_eq!(result["rateLimits"], total["rateLimits"]);
+    }
+    for (field, value, expected) in [
+        ("splitBy", Value::Null, "agentSessions.invalidSplit"),
+        (
+            "detail",
+            json!(false),
+            "agentSessions.invalidOverviewDetail",
+        ),
+        (
+            "groupBy",
+            json!("all"),
+            "agentSessions.invalidOverviewGroup",
+        ),
+        (
+            "overview",
+            json!({"todayMs":0,"initialOffset":-86400}),
+            "agentSessions.invalidCalendar",
+        ),
+        (
+            "overview",
+            json!({"todayMs":0,"initialOffset":0,"offsets":vec![json!({"atMs":0,"seconds":0});4097]}),
+            "agentSessions.invalidCalendar",
+        ),
+        (
+            "overview",
+            json!({"todayMs":0,"initialOffset":0,"offsets":[{"atMs":1,"seconds":1},{"atMs":1,"seconds":2}]}),
+            "agentSessions.invalidCalendar",
+        ),
+    ] {
+        let mut invalid = query.clone();
+        invalid[field] = value;
+        assert_eq!(harness.refused("agentSessions.stats", invalid), expected);
+    }
+    let mut denied = query.clone();
+    denied["agents"] = json!([]);
+    let result = harness.run("agentSessions.stats", denied);
+    for key in ["summaries", "groups", "series"] {
+        assert_eq!(result[key], json!([]));
+    }
+}
