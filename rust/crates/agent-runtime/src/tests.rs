@@ -2505,9 +2505,11 @@ fn chunk_lines_keep_byte_offsets_and_text_lines_drop_line_breaks() {
     assert!(crate::records::text_lines_for_test(b"").is_empty());
 }
 
+mod files;
 mod library;
 mod providers;
 mod sessions;
+mod usage;
 
 #[test]
 fn turn_interaction_follows_the_shared_application_fixture() {
