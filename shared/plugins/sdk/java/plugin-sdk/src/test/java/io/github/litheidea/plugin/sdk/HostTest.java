@@ -657,6 +657,53 @@ class HostTest {
     }
 
     @Test
+    void recentProjectsImportSendsBoundedEntriesAndReadsAddedAndRemoved() {
+        Backend backend = Backend.create(null, null);
+        TestHost host = session(backend);
+        Host.Workspace workspace = backend.host().workspace();
+        Set<Object> taken = new HashSet<>();
+        int before = host.messages().size();
+
+        for (Object[] bad : new Object[][]{{"", 0L}, {new String(new char[4097]).replace('\0', 'p'), 0L}, {"/projects/a\0b", 0L}, {"/projects/atlas", -1L}}) {
+            PluginSdkError error = assertThrows(PluginSdkError.class,
+                    () -> new Host.RecentProjectEntry((String) bad[0], (Long) bad[1]));
+            assertEquals("sdk.host.invalidParams", error.code());
+        }
+        assertEquals("sdk.host.invalidParams", code(workspace.importRecentProjects(Arrays.asList())));
+        List<Host.RecentProjectEntry> tooMany = new ArrayList<>();
+        for (int index = 0; index < 1025; index++) {
+            tooMany.add(new Host.RecentProjectEntry("/projects/" + index, index));
+        }
+        assertEquals("sdk.host.invalidParams", code(workspace.importRecentProjects(tooMany)));
+        assertEquals(before, host.messages().size());
+
+        List<Host.RecentProjectEntry> entries = Arrays.asList(
+                new Host.RecentProjectEntry("/projects/atlas", 1785683892804L),
+                new Host.RecentProjectEntry("/projects/notebook", 1785650905947L));
+        CompletableFuture<Host.RecentProjectsImport> asking = workspace.importRecentProjects(entries);
+        Map<String, Object> request = nextRequest(host, Protocol.HOST_WORKSPACE_RECENT_PROJECTS_IMPORT, taken);
+        List<Object> wire = new ArrayList<>();
+        for (Host.RecentProjectEntry entry : entries) {
+            wire.add(map("path", entry.path(), "lastOpenedAt", entry.lastOpenedAt()));
+        }
+        assertEquals(map("entries", wire), request.get("params"));
+        host.send(map("id", request.get("id"), "result",
+                map("added", Arrays.asList("/projects/atlas"), "removed", Arrays.asList("/projects/gone"))));
+        Host.RecentProjectsImport answer = value(asking);
+        assertEquals(Arrays.asList("/projects/atlas"), answer.added());
+        assertEquals(Arrays.asList("/projects/gone"), answer.removed());
+
+        for (Object result : Arrays.asList(map(), map("added", Arrays.asList()),
+                map("added", Arrays.asList(1L), "removed", Arrays.asList()))) {
+            CompletableFuture<Host.RecentProjectsImport> again = workspace.importRecentProjects(entries);
+            Map<String, Object> againRequest = nextRequest(host, Protocol.HOST_WORKSPACE_RECENT_PROJECTS_IMPORT, taken);
+            host.send(map("id", againRequest.get("id"), "result", result));
+            assertEquals("sdk.host.invalidResult", code(again), String.valueOf(result));
+        }
+        host.close();
+    }
+
+    @Test
     void processRootsReadsALocalContextAndAsksTheHostOnlyForARemoteOne() {
         Backend backend = Backend.create(null, null);
         TestHost host = session(backend);

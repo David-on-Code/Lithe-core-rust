@@ -926,6 +926,82 @@ fn host_path_root_ids_core_refuses_fail_locally_and_the_answer_holds_host_paths(
 }
 
 #[test]
+fn recent_projects_import_sends_bounded_entries_and_reads_added_and_removed() {
+    use lithe_plugin_sdk::{RecentProjectEntry, RecentProjectsImport};
+    let backend = Backend::new("test-backend");
+    let host = backend.handle().host();
+    let mut session = Session::start(backend);
+
+    // The constructor refuses what Core would refuse, before any request.
+    for bad in [
+        RecentProjectEntry::new("", 0),
+        RecentProjectEntry::new("p".repeat(4097), 0),
+        RecentProjectEntry::new("/projects/a\0b", 0),
+        RecentProjectEntry::new("/projects/atlas", -1),
+    ] {
+        assert_eq!(code(bad), "sdk.host.invalidParams");
+    }
+    assert_eq!(
+        code(host.workspace().import_recent_projects(&[])),
+        "sdk.host.invalidParams"
+    );
+    let too_many: Vec<RecentProjectEntry> = (0..1025)
+        .map(|i| RecentProjectEntry::new(format!("/projects/{i}"), i).unwrap())
+        .collect();
+    assert_eq!(
+        code(host.workspace().import_recent_projects(&too_many)),
+        "sdk.host.invalidParams"
+    );
+    session.host.assert_quiet();
+
+    // The fixture's forward case round-trips through the typed call.
+    let case = cases(&fixture(), "hostRequests")
+        .into_iter()
+        .find(|case| {
+            case["method"] == "lithe/host/workspace/recentProjects.importEntries"
+                && case["expected"]["forward"] == "workspace"
+        })
+        .expect("the fixture has a forward case");
+    let entries: Vec<RecentProjectEntry> = case["params"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| {
+            RecentProjectEntry::new(
+                entry["path"].as_str().unwrap(),
+                entry["lastOpenedAt"].as_i64().unwrap(),
+            )
+            .unwrap()
+        })
+        .collect();
+    let asking = {
+        let (host, entries) = (host.clone(), entries.clone());
+        background(move || host.workspace().import_recent_projects(&entries))
+    };
+    let request = session.take("lithe/host/workspace/recentProjects.importEntries");
+    assert_eq!(&request["params"], &case["params"]);
+    session.reply(
+        &request,
+        json!({ "added": ["/projects/atlas"], "removed": ["/projects/gone"] }),
+    );
+    let answer: RecentProjectsImport = done(&asking).unwrap();
+    assert_eq!(answer.added(), ["/projects/atlas"]);
+    assert_eq!(answer.removed(), ["/projects/gone"]);
+
+    // An answer without both path lists is refused.
+    for answer in [json!({}), json!({ "added": [] }), json!({ "added": [1], "removed": [] })] {
+        let asking = {
+            let (host, entries) = (host.clone(), entries.clone());
+            background(move || host.workspace().import_recent_projects(&entries))
+        };
+        let request = session.take("lithe/host/workspace/recentProjects.importEntries");
+        session.reply(&request, answer.clone());
+        assert_eq!(code(done(&asking)), "sdk.host.invalidResult", "{answer}");
+    }
+    session.close();
+}
+
+#[test]
 fn process_roots_reads_a_local_context_and_asks_the_host_only_for_a_remote_one() {
     let backend = Backend::new("test-backend");
     let host = backend.handle().host();

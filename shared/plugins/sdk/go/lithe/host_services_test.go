@@ -914,6 +914,55 @@ func TestHostPathRootIDsCoreRefusesFailLocallyAndTheAnswerHoldsHostPaths(t *test
 	s.close()
 }
 
+func TestRecentProjectsImportSendsBoundedEntriesAndReadsAddedAndRemoved(t *testing.T) {
+	backend := lithe.NewBackend("test-backend")
+	workspace := backend.Handle().Host().Workspace()
+	s := startSession(t, backend, []any{0})
+
+	for _, bad := range []lithe.RecentProjectEntry{
+		{Path: "", LastOpenedAt: 0},
+		{Path: strings.Repeat("p", 4097), LastOpenedAt: 0},
+		{Path: "/projects/a\x00b", LastOpenedAt: 0},
+		{Path: "/projects/atlas", LastOpenedAt: -1},
+	} {
+		if _, err := workspace.ImportRecentProjects([]lithe.RecentProjectEntry{bad}); code(err) != "sdk.host.invalidParams" {
+			t.Errorf("%+v: %v", bad, err)
+		}
+	}
+	if _, err := workspace.ImportRecentProjects(nil); code(err) != "sdk.host.invalidParams" {
+		t.Errorf("empty entries: %v", err)
+	}
+	tooMany := make([]lithe.RecentProjectEntry, 1025)
+	for i := range tooMany {
+		tooMany[i] = lithe.RecentProjectEntry{Path: fmt.Sprintf("/projects/%d", i), LastOpenedAt: int64(i)}
+	}
+	if _, err := workspace.ImportRecentProjects(tooMany); code(err) != "sdk.host.invalidParams" {
+		t.Errorf("1025 entries: %v", err)
+	}
+	s.assertQuiet()
+
+	entries := []lithe.RecentProjectEntry{
+		{Path: "/projects/atlas", LastOpenedAt: 1785683892804},
+		{Path: "/projects/notebook", LastOpenedAt: 1785650905947},
+	}
+	asking := background(func() (lithe.RecentProjectsImport, error) { return workspace.ImportRecentProjects(entries) })
+	request := s.take("lithe/host/workspace/recentProjects.importEntries")
+	eq(t, request["params"], encode(t, map[string]any{"entries": entries}))
+	s.reply(request, map[string]any{"added": []any{"/projects/atlas"}, "removed": []any{"/projects/gone"}})
+	result := done(t, asking)
+	must(t, result.err)
+	eq(t, result.value, `{"added":["/projects/atlas"],"removed":["/projects/gone"]}`)
+
+	for _, answer := range []string{`{}`, `{"added": []}`, `{"added": [1], "removed": []}`} {
+		asking := background(func() (lithe.RecentProjectsImport, error) { return workspace.ImportRecentProjects(entries) })
+		s.reply(s.take("lithe/host/workspace/recentProjects.importEntries"), j(t, answer))
+		if err := done(t, asking).err; code(err) != "sdk.host.invalidResult" {
+			t.Errorf("%s: %v", answer, err)
+		}
+	}
+	s.close()
+}
+
 func TestProcessRootsReadsALocalContextAndAsksTheHostOnlyForARemoteOne(t *testing.T) {
 	backend := lithe.NewBackend("test-backend")
 	workspace := backend.Handle().Host().Workspace()

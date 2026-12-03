@@ -934,6 +934,46 @@ func (w *Workspace) GetHostPaths(context WorkspaceContext, rootIDs ...string) ([
 	return hostFolders(result)
 }
 
+// RecentProjectEntry is one dated project entry of
+// [Workspace.ImportRecentProjects]: a local path on the machine that runs
+// Lithe and when the source tool last opened it, in Unix milliseconds.
+type RecentProjectEntry struct {
+	Path         string `json:"path"`
+	LastOpenedAt int64  `json:"lastOpenedAt"`
+}
+
+// RecentProjectsImport is the answer of [Workspace.ImportRecentProjects]:
+// the paths newly retained and the paths no longer retained after the merge
+// and the host's capacity.
+type RecentProjectsImport struct {
+	Added   []string `json:"added"`
+	Removed []string `json:"removed"`
+}
+
+// ImportRecentProjects merges 1-1024 dated entries into the host's recent
+// projects list, the list the welcome screen shows. A path already listed
+// keeps the newer of the two times; the host orders, caps, persists and
+// publishes the list. It needs the workspace.recentProjects.import
+// permission, a method grant of its own, so check
+// Supports("lithe/host/workspace/recentProjects.importEntries") first. The
+// plugin normalizes its source tool's records itself; the entries are local
+// paths on this machine.
+func (w *Workspace) ImportRecentProjects(entries []RecentProjectEntry) (RecentProjectsImport, error) {
+	if len(entries) == 0 || len(entries) > 1024 {
+		return RecentProjectsImport{}, newSdkError("sdk.host.invalidParams", "entries is 1-1024 recent project entries.")
+	}
+	for _, entry := range entries {
+		if entry.Path == "" || len(entry.Path) > 4096 || strings.ContainsRune(entry.Path, 0) || entry.LastOpenedAt < 0 {
+			return RecentProjectsImport{}, newSdkError("sdk.host.invalidParams", "A recent project entry is a 1-4096 byte path without NUL and a non-negative millisecond time.")
+		}
+	}
+	result, err := w.host.request(methodRecentProjectsImport, map[string]any{"entries": entries})
+	if err != nil {
+		return RecentProjectsImport{}, err
+	}
+	return recentProjectsImport(result)
+}
+
 // ProcessRoot is a root of a context as a process started for it names its
 // working directory: Path for a local context, HostPath for a remote one.
 // The other one is empty.
@@ -1006,6 +1046,31 @@ func hostFolders(result any) ([]HostFolder, error) {
 
 func invalidHostPaths() *SdkError {
 	return newSdkError("sdk.host.invalidResult", "The host answered getHostPaths without folders of a root ID and an absolute host path.")
+}
+
+// recentProjectsImport reads { added, removed } path lists of an import answer.
+func recentProjectsImport(result any) (RecentProjectsImport, error) {
+	paths := func(key string) ([]string, bool) {
+		items, ok := field(result, key).([]any)
+		if !ok {
+			return nil, false
+		}
+		list := make([]string, len(items))
+		for i, item := range items {
+			path, ok := item.(string)
+			if !ok {
+				return nil, false
+			}
+			list[i] = path
+		}
+		return list, true
+	}
+	added, okAdded := paths("added")
+	removed, okRemoved := paths("removed")
+	if !okAdded || !okRemoved {
+		return RecentProjectsImport{}, newSdkError("sdk.host.invalidResult", "The host answered recentProjects.importEntries without added and removed path lists.")
+	}
+	return RecentProjectsImport{Added: added, Removed: removed}, nil
 }
 
 // localFolders reads [{ rootID, path }] of a local context's folders.

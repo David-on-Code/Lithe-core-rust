@@ -166,6 +166,65 @@ public final class Host {
     }
 
     /**
+     * One dated project entry of {@link Workspace#importRecentProjects}: a
+     * local path on the machine that runs Lithe and when the source tool last
+     * opened it, in Unix milliseconds.
+     */
+    public static final class RecentProjectEntry {
+        private final String path;
+        private final long lastOpenedAt;
+
+        /** A non-empty path of at most 4096 UTF-8 bytes without NUL, and a non-negative time. */
+        public RecentProjectEntry(String path, long lastOpenedAt) {
+            if (path == null || path.isEmpty()
+                    || path.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > 4096
+                    || path.indexOf('\0') >= 0 || lastOpenedAt < 0) {
+                throw new PluginSdkError("sdk.host.invalidParams",
+                        "A recent project entry is a 1-4096 byte path without NUL and a non-negative millisecond time.");
+            }
+            this.path = path;
+            this.lastOpenedAt = lastOpenedAt;
+        }
+
+        public String path() {
+            return path;
+        }
+
+        public long lastOpenedAt() {
+            return lastOpenedAt;
+        }
+
+        Map<String, Object> toMap() {
+            Map<String, Object> value = new LinkedHashMap<>();
+            value.put("path", path);
+            value.put("lastOpenedAt", lastOpenedAt);
+            return value;
+        }
+    }
+
+    /**
+     * The answer of {@link Workspace#importRecentProjects}: the paths newly
+     * retained and the paths no longer retained after the merge and the cap.
+     */
+    public static final class RecentProjectsImport {
+        private final List<String> added;
+        private final List<String> removed;
+
+        RecentProjectsImport(List<String> added, List<String> removed) {
+            this.added = added;
+            this.removed = removed;
+        }
+
+        public List<String> added() {
+            return added;
+        }
+
+        public List<String> removed() {
+            return removed;
+        }
+    }
+
+    /**
      * A root of a context as a process started for it names its working
      * directory, from {@link Workspace#processRoots}: {@link #path()} for a
      * {@code local} context, {@link #hostPath()} for a {@code remote} one. The
@@ -474,6 +533,32 @@ public final class Host {
                 return failed(error);
             }
             return channel.request(Protocol.HOST_WORKSPACE_GET_HOST_PATHS, message, scope).thenApply(Host::hostFolders);
+        }
+
+        /**
+         * Merges 1-1024 dated entries into the host's recent projects list,
+         * the list the welcome screen shows; a listed path keeps the newer of
+         * the two times, and the host orders, caps, persists and publishes the
+         * list. It needs the {@code workspace.recentProjects.import}
+         * permission, a method grant of its own. The plugin normalizes its
+         * source tool's records itself; the entries are local paths on this
+         * machine.
+         */
+        public CompletableFuture<RecentProjectsImport> importRecentProjects(List<RecentProjectEntry> entries) {
+            if (entries == null || entries.isEmpty() || entries.size() > 1024) {
+                return failed(new PluginSdkError("sdk.host.invalidParams", "entries is 1-1024 recent project entries."));
+            }
+            List<Object> wire = new ArrayList<>(entries.size());
+            for (RecentProjectEntry entry : entries) {
+                if (entry == null) {
+                    return failed(new PluginSdkError("sdk.host.invalidParams", "entries is 1-1024 recent project entries."));
+                }
+                wire.add(entry.toMap());
+            }
+            Map<String, Object> params = new LinkedHashMap<>();
+            params.put("entries", wire);
+            return channel.request(Protocol.HOST_WORKSPACE_RECENT_PROJECTS_IMPORT, params, scope)
+                    .thenApply(Host::recentProjectsImport);
         }
 
         /**
@@ -944,6 +1029,32 @@ public final class Host {
     private static PluginSdkError invalidHostPaths() {
         return new PluginSdkError("sdk.host.invalidResult",
                 "The host answered getHostPaths without folders of a root ID and an absolute host path.");
+    }
+
+    /** {@code { added, removed }} path lists of an import answer. */
+    private static RecentProjectsImport recentProjectsImport(Object result) {
+        Object added = result instanceof Map ? ((Map<?, ?>) result).get("added") : null;
+        Object removed = result instanceof Map ? ((Map<?, ?>) result).get("removed") : null;
+        if (!(added instanceof List) || !(removed instanceof List)) {
+            throw invalidRecentProjectsImport();
+        }
+        return new RecentProjectsImport(stringList((List<?>) added), stringList((List<?>) removed));
+    }
+
+    private static List<String> stringList(List<?> items) {
+        List<String> answer = new ArrayList<>(items.size());
+        for (Object item : items) {
+            if (!(item instanceof String)) {
+                throw invalidRecentProjectsImport();
+            }
+            answer.add((String) item);
+        }
+        return Collections.unmodifiableList(answer);
+    }
+
+    private static PluginSdkError invalidRecentProjectsImport() {
+        return new PluginSdkError("sdk.host.invalidResult",
+                "The host answered recentProjects.importEntries without added and removed path lists.");
     }
 
     /** {@code [{ rootID, path }]} of a {@code local} context's folders. */

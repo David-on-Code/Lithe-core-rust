@@ -163,6 +163,48 @@ test('host paths: root IDs Core refuses fail locally, and the answer holds HostP
   await host.close();
 });
 
+test('recent projects import: bounded entries fail locally, and the answer holds added and removed', async () => {
+  const { backend, host } = await session();
+  const taken = new Set();
+  const method = 'lithe/host/workspace/recentProjects.importEntries';
+  const entries = [
+    { path: '/projects/atlas', lastOpenedAt: 1785683892804 },
+    { path: '/projects/notebook', lastOpenedAt: 1785650905947 },
+  ];
+
+  for (const bad of [
+    [],
+    [{ path: '', lastOpenedAt: 0 }],
+    [{ path: 'p'.repeat(LIMITS.maxRecentProjectPathBytes + 1), lastOpenedAt: 0 }],
+    [{ path: '/projects/a\0b', lastOpenedAt: 0 }],
+    [{ path: '/projects/atlas', lastOpenedAt: -1 }],
+    [{ path: '/projects/atlas', lastOpenedAt: 1.5 }],
+    [{ path: '/projects/atlas' }],
+    Array.from({ length: LIMITS.maxRecentProjectImportEntries + 1 }, (_, i) => ({ path: `/projects/${i}`, lastOpenedAt: i })),
+  ]) {
+    const before = host.messages.length;
+    await assert.rejects(
+      backend.host.workspace.importRecentProjects(bad),
+      (error) => error.code === 'sdk.host.invalidParams',
+      JSON.stringify(bad).slice(0, 80),
+    );
+    assert.equal(host.messages.length, before);
+  }
+
+  const asking = backend.host.workspace.importRecentProjects(entries);
+  const request = await nextRequest(host, method, taken);
+  assert.deepEqual(request.params, { entries });
+  host.send({ id: request.id, result: { added: ['/projects/atlas'], removed: ['/projects/gone'] } });
+  assert.deepEqual(await asking, { added: ['/projects/atlas'], removed: ['/projects/gone'] });
+
+  for (const result of [{}, { added: [] }, { added: [1], removed: [] }]) {
+    const asking = backend.host.workspace.importRecentProjects(entries);
+    host.send({ id: (await nextRequest(host, method, taken)).id, result });
+    await assert.rejects(asking, (error) => error.code === 'sdk.host.invalidResult', JSON.stringify(result));
+  }
+  await host.close();
+});
+
 test('processRoots reads a local context and asks the host only for a remote one', async () => {
   const { backend, host } = await session();
   const before = host.messages.length;

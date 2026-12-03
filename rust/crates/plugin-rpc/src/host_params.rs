@@ -63,6 +63,7 @@ pub(crate) fn check_host_params(
             "parentOperationID",
         ],
         HostParams::KeymapSnapshot { chunk: false } => &["snapshotID", "providerID"],
+        HostParams::RecentProjectsImport => &["entries"],
         HostParams::KeymapSnapshot { chunk: true } => &[
             "snapshotID",
             "providerID",
@@ -326,6 +327,44 @@ pub(crate) fn check_host_params(
             if !opaque_id("snapshotID") || !provider || !valid_chunk {
                 return Err(invalid(
                     "Snapshot source parameters are malformed or exceed their bounds.",
+                ));
+            }
+        }
+        HostParams::RecentProjectsImport => {
+            let entries = params
+                .get("entries")
+                .and_then(Value::as_array)
+                .filter(|entries| {
+                    !entries.is_empty() && entries.len() <= MAX_RECENT_PROJECT_IMPORT_ENTRIES
+                });
+            let valid_entry = |entry: &Value| {
+                let object = entry.as_object()?;
+                // Exactly the two fields the reducer records; an unknown field
+                // is a malformed entry, not a silently ignored option.
+                if object.len() != 2
+                    || !object.contains_key("path")
+                    || !object.contains_key("lastOpenedAt")
+                {
+                    return None;
+                }
+                let path = object.get("path")?.as_str()?;
+                if path.is_empty()
+                    || path.len() > MAX_RECENT_PROJECT_PATH_BYTES
+                    || path.contains('\0')
+                {
+                    return None;
+                }
+                let time = object.get("lastOpenedAt")?.as_i64()?;
+                if time < 0 {
+                    return None;
+                }
+                Some(())
+            };
+            if !entries
+                .is_some_and(|entries| entries.iter().all(|entry| valid_entry(entry).is_some()))
+            {
+                return Err(invalid(
+                    "`entries` is 1-1024 objects of a 1-4096 byte path without NUL and a non-negative millisecond time.",
                 ));
             }
         }

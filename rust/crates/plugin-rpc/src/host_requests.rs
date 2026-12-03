@@ -53,6 +53,9 @@ pub(crate) enum HostParams {
     BuildConfiguration { watch: bool },
     /// Snapshot source listing or one bounded chunk from a selected source.
     KeymapSnapshot { chunk: bool },
+    /// `{ entries }`: 1-1024 dated recent-project entries to merge into the
+    /// host's recent projects list (plan API-05).
+    RecentProjectsImport,
     /// `{ context, serverID, method, params?, timeoutMilliseconds? }`: one
     /// request to the plugin's own language server (plan API-25).
     LanguageServerRequest,
@@ -239,6 +242,12 @@ pub(crate) const HOST_METHODS: &[HostMethod] = &[
         service: "workspace",
         permission: Some("workspace.directoryMarks"),
         params: HostParams::Workflow,
+    },
+    HostMethod {
+        method: WORKSPACE_RECENT_PROJECTS_IMPORT,
+        service: "workspace",
+        permission: Some("workspace.recentProjects.import"),
+        params: HostParams::RecentProjectsImport,
     },
     HostMethod {
         method: "lithe/host/network/request",

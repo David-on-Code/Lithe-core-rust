@@ -99,6 +99,23 @@ export interface LocalFolder {
   path: string;
 }
 
+/**
+ * One dated project entry of `workspace.importRecentProjects`: a local path
+ * on the machine that runs Lithe and when the source tool last opened it, in
+ * Unix milliseconds.
+ */
+export interface RecentProjectEntry {
+  path: string;
+  lastOpenedAt: number;
+}
+
+/** The answer of `workspace.importRecentProjects`: paths newly retained and
+ * paths no longer retained after the merge and the host's capacity. */
+export interface RecentProjectsImport {
+  added: string[];
+  removed: string[];
+}
+
 /** One open workspace in one window. */
 export interface WorkspaceContext extends ContextReference {
   name: string;
@@ -290,6 +307,16 @@ export interface Host {
       params?: { rootIDs?: string[] },
       options?: HostRequestOptions,
     ): Promise<{ folders: HostFolder[] }>;
+    /**
+     * Merges 1-1024 dated entries into the host's recent projects list, the
+     * list the welcome screen shows; a listed path keeps the newer time.
+     * Permission `workspace.recentProjects.import`, a method grant of its own.
+     * The plugin normalizes its source tool's records itself.
+     */
+    importRecentProjects(
+      entries: RecentProjectEntry[],
+      options?: HostRequestOptions,
+    ): Promise<RecentProjectsImport>;
     /**
      * The path a process uses for each root of a full context: `path` of a
      * `local` context, without asking the host, or `hostPath` from
@@ -1174,6 +1201,8 @@ export const LIMITS: Readonly<{
   maxCredentialSecretBytes: number;
   maxPendingHostRequests: number;
   maxHostPathRoots: number;
+  maxRecentProjectImportEntries: number;
+  maxRecentProjectPathBytes: number;
   relayDefaultTimeoutMilliseconds: number;
   relayMaxTimeoutMilliseconds: number;
   maxParentOperationIdBytes: number;

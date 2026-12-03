@@ -40,6 +40,7 @@ const (
 	methodGetContext                 = "lithe/host/workspace/getContext"
 	methodGetFolders                 = "lithe/host/workspace/getFolders"
 	methodGetHostPaths               = "lithe/host/workspace/getHostPaths"
+	methodRecentProjectsImport       = "lithe/host/workspace/recentProjects.importEntries"
 	methodReadDirectory              = "lithe/host/workspace/readDirectory"
 	methodStat                       = "lithe/host/workspace/stat"
 	methodReadFile                   = "lithe/host/workspace/readFile"

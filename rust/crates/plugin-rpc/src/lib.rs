@@ -148,6 +148,7 @@ pub const HOST_PERMISSIONS: &[&str] = &[
     "clipboard.write",
     "workspace.reveal",
     "workspace.directoryMarks",
+    "workspace.recentProjects.import",
     "network.request",
     "workspace.files.read",
     "workspace.files.watch",
@@ -230,6 +231,21 @@ const WORKSPACE_GET_FOLDERS: &str = "lithe/host/workspace/getFolders";
 /// part of the `workspace` service, so a host that does not serve it leaves
 /// it out of the session and adding it widened no existing grant.
 const WORKSPACE_GET_HOST_PATHS: &str = "lithe/host/workspace/getHostPaths";
+
+/// Dated recent-project entries a backend merges into the host's recent
+/// projects list (plan API-05). `workspace.recentProjects.import` admits it
+/// as a grant of its own, so a host that does not serve it leaves it out of
+/// the session and adding it widened no existing grant.
+pub const WORKSPACE_RECENT_PROJECTS_IMPORT: &str =
+    "lithe/host/workspace/recentProjects.importEntries";
+
+/// Most entries one `recentProjects.importEntries` request may carry, the
+/// same bound the recent-projects reducer enforces.
+pub(crate) const MAX_RECENT_PROJECT_IMPORT_ENTRIES: usize = 1024;
+
+/// Longest project path one imported entry may name, in UTF-8 bytes, the
+/// same bound the recent-projects reducer enforces.
+pub(crate) const MAX_RECENT_PROJECT_PATH_BYTES: usize = 4096;
 
 /// Most root IDs one `getHostPaths` request may name.
 const MAX_HOST_PATH_ROOTS: usize = 256;
@@ -912,6 +928,59 @@ mod tests {
             .as_array()
             .unwrap()
             .contains(&json!(WORKSPACE_GET_HOST_PATHS)));
+    }
+
+    /// Recent projects import is a method grant of its own (plan API-05):
+    /// the aggregate workspace grant never admits it, and the entries keep
+    /// the reducer's bounds.
+    #[test]
+    fn recent_projects_import_is_a_method_grant_with_bounded_entries() {
+        assert_eq!(
+            methods_for_permission("workspace.recentProjects.import"),
+            [WORKSPACE_RECENT_PROJECTS_IMPORT]
+        );
+        assert!(is_host_grant(WORKSPACE_RECENT_PROJECTS_IMPORT));
+        let granted = BTreeSet::from([WORKSPACE_RECENT_PROJECTS_IMPORT.to_string()]);
+        let entry = |path: String, time: i64| json!({ "path": path, "lastOpenedAt": time });
+        let request = |entries: Vec<Value>| {
+            host_request(
+                WORKSPACE_RECENT_PROJECTS_IMPORT,
+                Some(&json!({ "entries": entries })),
+                Some(0),
+                &granted,
+            )
+        };
+        assert_eq!(
+            request(vec![entry("/projects/atlas".into(), 0)]),
+            Ok(HostRoute::Forward(HOST_SERVICE_WORKSPACE))
+        );
+        // The bounds are inclusive: 1024 entries, and a 4096-byte path. The
+        // 1 MiB host-request byte limit applies on top of both.
+        let longest = "p".repeat(MAX_RECENT_PROJECT_PATH_BYTES);
+        let full: Vec<Value> = (0..MAX_RECENT_PROJECT_IMPORT_ENTRIES)
+            .map(|i| entry(format!("/projects/{i}"), i as i64))
+            .collect();
+        assert!(request(full.clone()).is_ok());
+        let mut over = full;
+        over.push(entry("/projects/one-more".into(), 0));
+        assert_eq!(over.len(), MAX_RECENT_PROJECT_IMPORT_ENTRIES + 1);
+        assert_eq!(request(over).unwrap_err().code, codes::HOST_INVALID_PARAMS);
+        assert!(request(vec![entry(longest.clone(), 0)]).is_ok());
+        assert_eq!(
+            request(vec![entry(longest + "x", 0)]).unwrap_err().code,
+            codes::HOST_INVALID_PARAMS
+        );
+        // A session granted only the workspace service never learns the method.
+        let capabilities =
+            capabilities_answer(0, &BTreeSet::from([HOST_SERVICE_WORKSPACE.to_string()]));
+        assert!(!capabilities
+            .to_string()
+            .contains(WORKSPACE_RECENT_PROJECTS_IMPORT));
+        let capabilities = capabilities_answer(0, &granted);
+        assert!(capabilities["services"][HOST_SERVICE_WORKSPACE]["methods"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(WORKSPACE_RECENT_PROJECTS_IMPORT)));
     }
 
     /// Saving and file changes are method grants of their own (plan

@@ -289,6 +289,18 @@ export function createHost(channel, callSignal, parentOperationId) {
       getFolders: async (context, options) =>
         request(HOST_METHODS.workspaceGetFolders, { context: contextReference(context) }, options),
       getHostPaths,
+      /**
+       * Merges 1-1024 dated `{ path, lastOpenedAt }` entries into the host's
+       * recent projects list; answers `{ added, removed }` path lists. A
+       * listed path keeps the newer time. Permission
+       * `workspace.recentProjects.import`, a method grant of its own.
+       */
+      importRecentProjects: async (entries, options) => {
+        checkRecentProjectEntries(entries);
+        return recentProjectsImport(
+          await request(HOST_METHODS.workspaceRecentProjectsImport, { entries }, options),
+        );
+      },
       processRoots: async (context, options) => {
         const kind = context?.authority?.kind;
         if (kind === 'local') return { folders: localFolders(context.folders) };
@@ -508,6 +520,41 @@ function localFolders(folders) {
     throw new PluginSdkError('sdk.host.invalidContext', "A local context's folders each carry a rootID and a path.");
   }
   return folders.map(({ rootID, path }) => ({ rootID, path }));
+}
+
+/** 1-1024 entries of a 1-4096 byte path without NUL and a non-negative millisecond time. */
+function checkRecentProjectEntries(entries) {
+  const valid =
+    Array.isArray(entries) &&
+    entries.length > 0 &&
+    entries.length <= LIMITS.maxRecentProjectImportEntries &&
+    entries.every(
+      (entry) =>
+        typeof entry?.path === 'string' &&
+        entry.path.length > 0 &&
+        Buffer.byteLength(entry.path) <= LIMITS.maxRecentProjectPathBytes &&
+        !entry.path.includes('\0') &&
+        Number.isInteger(entry?.lastOpenedAt) &&
+        entry.lastOpenedAt >= 0,
+    );
+  if (!valid) {
+    throw new PluginSdkError(
+      'sdk.host.invalidParams',
+      'entries is 1-1024 objects of a 1-4096 byte path without NUL and a non-negative millisecond time.',
+    );
+  }
+}
+
+/** `{ added, removed }` path lists of an import answer. */
+function recentProjectsImport(result) {
+  const paths = (value) => Array.isArray(value) && value.every((path) => typeof path === 'string');
+  if (!paths(result?.added) || !paths(result?.removed)) {
+    throw new PluginSdkError(
+      'sdk.host.invalidResult',
+      'The host answered recentProjects.importEntries without added and removed path lists.',
+    );
+  }
+  return { added: [...result.added], removed: [...result.removed] };
 }
 
 function checkCredentialKey(key) {

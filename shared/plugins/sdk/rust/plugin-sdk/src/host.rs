@@ -940,6 +940,31 @@ impl Workspace {
         }
     }
 
+    /// Merges dated project entries into the host's recent projects list,
+    /// the list the welcome screen shows: `{ added, removed }`. Permission
+    /// `workspace.recentProjects.import`, a method grant of its own. A path
+    /// already listed keeps the newer of the two times; the host orders and
+    /// caps the retained list and publishes it to every window. The entries
+    /// are local paths on the machine that runs Lithe; the plugin normalizes
+    /// its source tool's records itself.
+    pub fn import_recent_projects(
+        &self,
+        entries: &[RecentProjectEntry],
+    ) -> Result<RecentProjectsImport, SdkError> {
+        if entries.is_empty() || entries.len() > MAX_RECENT_PROJECT_IMPORT_ENTRIES {
+            return Err(SdkError::new(
+                "sdk.host.invalidParams",
+                "entries is 1-1024 recent project entries.",
+            ));
+        }
+        let entries: Vec<Value> = entries.iter().map(RecentProjectEntry::to_value).collect();
+        recent_projects_import(
+            &self
+                .host
+                .request(methods::WORKSPACE_RECENT_PROJECTS_IMPORT, json!({ "entries": entries }))?,
+        )
+    }
+
     /// `params`: `resource, cursor?, limit?`.
     pub fn read_directory(
         &self,
@@ -1122,6 +1147,89 @@ fn host_folders(result: &Value) -> Result<Vec<HostFolder>, SdkError> {
             }
         })
         .collect()
+}
+
+/// Most entries one [`Workspace::import_recent_projects`] call may carry.
+const MAX_RECENT_PROJECT_IMPORT_ENTRIES: usize = 1024;
+
+/// Longest path one imported entry may name, in UTF-8 bytes.
+const MAX_RECENT_PROJECT_PATH_BYTES: usize = 4096;
+
+/// One dated project entry of [`Workspace::import_recent_projects`]: a local
+/// path on the machine that runs Lithe and when the source tool last opened
+/// it, in Unix milliseconds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecentProjectEntry {
+    path: String,
+    last_opened_at: i64,
+}
+
+impl RecentProjectEntry {
+    /// A non-empty path of at most 4096 UTF-8 bytes without NUL, and a
+    /// non-negative millisecond time.
+    pub fn new(path: impl Into<String>, last_opened_at: i64) -> Result<Self, SdkError> {
+        let path = path.into();
+        if path.is_empty()
+            || path.len() > MAX_RECENT_PROJECT_PATH_BYTES
+            || path.contains('\0')
+            || last_opened_at < 0
+        {
+            return Err(SdkError::new(
+                "sdk.host.invalidParams",
+                "A recent project entry is a 1-4096 byte path without NUL and a non-negative millisecond time.",
+            ));
+        }
+        Ok(Self { path, last_opened_at })
+    }
+
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    pub fn last_opened_at(&self) -> i64 {
+        self.last_opened_at
+    }
+
+    fn to_value(&self) -> Value {
+        json!({ "path": self.path, "lastOpenedAt": self.last_opened_at })
+    }
+}
+
+/// The answer of [`Workspace::import_recent_projects`]: the paths newly
+/// retained and the paths no longer retained after the merge and the cap.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecentProjectsImport {
+    added: Vec<String>,
+    removed: Vec<String>,
+}
+
+impl RecentProjectsImport {
+    pub fn added(&self) -> &[String] {
+        &self.added
+    }
+
+    pub fn removed(&self) -> &[String] {
+        &self.removed
+    }
+}
+
+/// `{ added, removed }` of an import answer; both are lists of paths.
+fn recent_projects_import(result: &Value) -> Result<RecentProjectsImport, SdkError> {
+    let invalid = || {
+        SdkError::new(
+            "sdk.host.invalidResult",
+            "The host answered recentProjects.importEntries without added and removed path lists.",
+        )
+    };
+    let paths = |key: &str| -> Result<Vec<String>, SdkError> {
+        result[key]
+            .as_array()
+            .ok_or_else(invalid)?
+            .iter()
+            .map(|path| path.as_str().map(str::to_string).ok_or_else(invalid))
+            .collect()
+    };
+    Ok(RecentProjectsImport { added: paths("added")?, removed: paths("removed")? })
 }
 
 /// `[{ rootID, path }]` of a `local` context's folders.
