@@ -1113,14 +1113,6 @@ struct ReadRequest {
     agent: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RestoreRequest {
-    agent: String,
-    #[serde(default)]
-    discard_later_changes: bool,
-}
-
 /// No `Debug`: `change` may carry a key.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -1168,11 +1160,12 @@ impl Library {
                 }
                 let paths = agent_paths(&config, configuration);
                 entry["files"] = json!(files_param(&paths.files));
-                if let Some(backup) = backups::status(&config, &agent.record_key(), &paths.files) {
-                    entry["backup"] = json!({
-                        "savedAtMs": backup.saved_at_ms,
-                        "modifiedSince": backup.modified_since,
-                    });
+                // The agent's whole backup, as `agentLibrary.read` reports
+                // it: a library change may have written the same files.
+                if let Some(backup) =
+                    backups::status(&config, &agent.record_key(), &paths.backed_up())
+                {
+                    entry["backup"] = backup.answer();
                 }
                 let read =
                     read_providers(&*runtime.link, agent, configuration, declared, &paths.files)
@@ -1449,64 +1442,16 @@ impl Library {
             }
         };
         let agent_key = agent.record_key();
+        // The same ID a library change uses for this file, so the file keeps
+        // one baseline whichever kind of change came first.
+        let backup_id = paths.backup_id(&target_path, &target_id);
         self.edit_staged(
             config,
             &target_path,
-            Some((&agent_key, &target_id)),
+            (&agent_key, &backup_id),
             edit_file,
             shows_change,
         )
-    }
-
-    /// `agentProviders.restore`: puts the agent's files back as they were
-    /// before Lithe's first change since the last restore. Refuses when a
-    /// file changed after Lithe's last write, unless `discardLaterChanges`.
-    pub fn restore_providers(&self, runtime: &Runtime, payload: Value) -> Result<Value, CoreError> {
-        require_user()?;
-        let request: RestoreRequest = crate::decode(payload)?;
-        let started = Instant::now();
-        let agent = configurable_agent(runtime, &request.agent)?;
-        let outcome = (|| {
-            let (configuration, _) = declaration(&agent).ok_or_else(not_declared)?;
-            let config = self.config()?;
-            let paths = agent_paths(&config, configuration);
-            let _writing = self.lock_writing();
-            backups::restore(
-                &config,
-                &agent.record_key(),
-                &paths.files,
-                request.discard_later_changes,
-            )
-            .map_err(|refused| backups::restore_error(&refused))
-        })();
-        match &outcome {
-            Ok(files) => log(
-                "agent.providers.restore_applied",
-                [
-                    ("plugin", json!(agent.plugin_id)),
-                    ("agent", json!(agent.agent.id)),
-                    ("files", json!(files)),
-                    ("discarded", json!(request.discard_later_changes)),
-                    ("duration_ms", json!(elapsed_ms(started))),
-                ],
-            ),
-            Err(error) => log(
-                "agent.providers.restore_failed",
-                [
-                    ("plugin", json!(agent.plugin_id)),
-                    ("agent", json!(agent.agent.id)),
-                    (
-                        "reason",
-                        json!(error
-                            .details
-                            .as_deref()
-                            .unwrap_or("agentProviders.restoreFailed")),
-                    ),
-                    ("duration_ms", json!(elapsed_ms(started))),
-                ],
-            ),
-        }
-        outcome.map(|_| json!({ "restored": true }))
     }
 }
 

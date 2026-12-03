@@ -1,0 +1,407 @@
+//! Backups Core keeps before the library replaces an agent's files (MCP
+//! servers, hooks and the instruction file), the one baseline a file keeps
+//! when providers changes reach it too, and `agentProviders.restore` for an
+//! agent with or without providers.
+
+use super::*;
+
+/// The configuration plugin with providers on the same declared file as its
+/// MCP servers and hooks, as a CLI that keeps both in one file has.
+fn shared_file_manifest() -> Value {
+    let mut manifest = configuration_manifest();
+    manifest["agents"][0]["configuration"]["providers"] = json!({
+        "read": "providers.read",
+        "edit": "providers.edit",
+        "operations": ["setModel"]
+    });
+    manifest
+}
+
+/// A minimal `providers.read`: the model kept in the `main` file, which the
+/// configuration plugin's servers and hooks share.
+pub(super) fn model_read(params: &Value) -> Result<Value, AgentCallFailure> {
+    let file = params["files"]
+        .as_array()
+        .and_then(|files| files.iter().find(|file| file["id"] == "main"))
+        .ok_or_else(|| failure("plugin.params.invalid"))?;
+    let config = read_file(Path::new(file["path"].as_str().unwrap()));
+    let model = match config["model"].as_str() {
+        Some(model) => json!({ "id": model, "source": { "layer": "user", "file": "main" } }),
+        None => json!({ "id": "sample-default", "source": { "layer": "default" } }),
+    };
+    Ok(json!({
+        "format": "litheAgentProviders",
+        "version": 0,
+        "model": model,
+        "providers": [],
+        "targets": { "model": "main" }
+    }))
+}
+
+/// A minimal `providers.edit` that only sets the model, keeping everything
+/// else the staged copy holds.
+pub(super) fn model_edit(params: &Value) -> Result<Value, AgentCallFailure> {
+    if params["change"]["op"] != "setModel" {
+        return Err(failure("plugin.params.invalid"));
+    }
+    let staging = PathBuf::from(params["file"]["staging"].as_str().unwrap());
+    let mut config = read_file(&staging);
+    let before = config.clone();
+    config["model"] = params["change"]["model"].clone();
+    let changed = config != before;
+    if changed {
+        fs::write(&staging, serde_json::to_vec(&config).unwrap()).unwrap();
+    }
+    Ok(json!({ "format": "litheAgentProvidersEdit", "version": 0, "changed": changed }))
+}
+
+/// A library with one server, one hook and instructions on for the agent.
+fn full_library(rule: &str) -> Value {
+    json!({
+        "mcpServers": [{ "name": "docs", "transport": "stdio", "command": "docs-mcp", "args": ["--stdio"] }],
+        "hooks": [{ "id": "check-on-stop", "event": "Stop", "command": "sample-check" }],
+        "instructions": {
+            "sets": [{ "id": "default", "name": "Default", "text": rule }],
+            "active": "default",
+            "agents": { AGENT_KEY: { "enabled": true } }
+        }
+    })
+}
+
+/// The original configuration file, formatted so only a byte-for-byte
+/// restore gives it back.
+const ORIGINAL_CONFIG: &[u8] = b"{\"keep\": 1}\n";
+
+impl LibraryTest {
+    fn instructions_file(&self) -> PathBuf {
+        self.home.join(".sample").join("INSTRUCTIONS.md")
+    }
+
+    fn agent(&self) -> Value {
+        self.read()["agents"][0].clone()
+    }
+
+    fn backup(&self) -> Option<Value> {
+        self.agent().get("backup").cloned()
+    }
+
+    /// The single agent directory under `backups/`.
+    fn backup_directory(&self) -> PathBuf {
+        let mut entries: Vec<PathBuf> = fs::read_dir(self.library.join("backups"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(entries.len(), 1, "one directory per agent");
+        entries.pop().unwrap()
+    }
+
+    /// The baselines kept, sorted by content.
+    fn baselines(&self) -> Vec<Vec<u8>> {
+        let mut baselines: Vec<Vec<u8>> = fs::read_dir(self.backup_directory().join("baseline"))
+            .unwrap()
+            .map(|entry| fs::read(entry.unwrap().path()).unwrap())
+            .collect();
+        baselines.sort();
+        baselines
+    }
+
+    /// The digest `state.json` keeps of what Core last wrote to the agent's
+    /// instruction file, if any.
+    fn written_instructions(&self) -> Option<Value> {
+        let bytes = fs::read(self.library.join("state.json")).ok()?;
+        let state: Value = serde_json::from_slice(&bytes).unwrap();
+        state["instructions"].get(AGENT_KEY).cloned()
+    }
+
+    fn restore_payload(discard: Option<bool>) -> Value {
+        let mut payload = json!({ "agent": AGENT_KEY });
+        if let Some(discard) = discard {
+            payload["discardLaterChanges"] = json!(discard);
+        }
+        payload
+    }
+
+    fn restore(&self, discard: Option<bool>) -> Value {
+        self.harness
+            .run("agentProviders.restore", Self::restore_payload(discard))
+    }
+
+    fn restore_refused(&self, discard: Option<bool>) -> String {
+        self.harness
+            .refused("agentProviders.restore", Self::restore_payload(discard))
+    }
+
+    fn set_model(&self, model: &str) -> bool {
+        self.harness.run(
+            "agentProviders.apply",
+            json!({ "agent": AGENT_KEY, "change": { "op": "setModel", "model": model } }),
+        )["changed"]
+            .as_bool()
+            .unwrap()
+    }
+}
+
+#[test]
+fn library_changes_back_up_each_file_once_and_restore_puts_them_back() {
+    let test = LibraryTest::new("library backup", CONFIGURATION_GRANTS);
+    let config = test.config_file();
+    fs::write(&config, ORIGINAL_CONFIG).unwrap();
+    let instructions = test.instructions_file();
+    fs::write(&instructions, b"My own notes\n").unwrap();
+    test.save(full_library("Shared rule."));
+    assert!(test.backup().is_none(), "no backup before a change");
+
+    let before = crate::now_ms();
+    let (_, logs) = capture::run(false, || {
+        assert!(test.apply(json!({ "category": "mcpServers", "op": "put", "name": "docs" })));
+        assert!(test.apply(json!({ "category": "hooks", "op": "put", "id": "check-on-stop" })));
+    });
+    let backup = test
+        .backup()
+        .expect("the first library change keeps a backup");
+    assert_eq!(backup["modifiedSince"], false);
+    assert_eq!(
+        backup.as_object().unwrap().len(),
+        2,
+        "only a time and a boolean"
+    );
+    let saved_at = backup["savedAtMs"].as_i64().unwrap();
+    assert!(saved_at >= before);
+    assert_eq!(
+        test.baselines(),
+        vec![ORIGINAL_CONFIG.to_vec()],
+        "two changes to one file keep the first baseline only"
+    );
+
+    // The write the user confirmed over text Lithe did not write is the one
+    // that most needs a backup.
+    let (_, write_logs) = capture::run(false, || {
+        assert!(test.apply(json!({ "category": "instructions", "op": "write", "replace": true })));
+    });
+    assert_eq!(fs::read_to_string(&instructions).unwrap(), "Shared rule.\n");
+    assert_eq!(test.agent()["instructions"]["state"], "current");
+    assert!(test.written_instructions().is_some());
+    assert_eq!(
+        test.baselines(),
+        vec![b"My own notes\n".to_vec(), ORIGINAL_CONFIG.to_vec()],
+        "the instruction file has its own baseline"
+    );
+    assert_eq!(
+        test.backup().unwrap()["savedAtMs"],
+        json!(saved_at),
+        "the oldest baseline dates the backup"
+    );
+
+    // The agent declares no providers; its backup is still restored.
+    assert_eq!(
+        test.harness.run("agentProviders.read", json!({}))["agents"],
+        json!([])
+    );
+    let (restored, restore_logs) = capture::run(false, || test.restore(None));
+    assert_eq!(restored, json!({ "restored": true }));
+    assert_eq!(fs::read(&config).unwrap(), ORIGINAL_CONFIG, "byte for byte");
+    assert_eq!(
+        fs::read(&instructions).unwrap(),
+        b"My own notes\n",
+        "the text the user replaced is back"
+    );
+    let read = test.read();
+    let agent = &read["agents"][0];
+    assert!(
+        agent.get("backup").is_none(),
+        "a restore forgets the backup"
+    );
+    assert_eq!(
+        agent["instructions"]["state"], "other",
+        "the restored text is not the library's, so it never reads as current"
+    );
+    assert_eq!(read["states"]["mcpServers"]["docs"][AGENT_KEY], "off");
+    assert_eq!(read["states"]["hooks"]["check-on-stop"][AGENT_KEY], "off");
+    assert!(
+        test.written_instructions().is_none(),
+        "Core no longer claims the instruction file"
+    );
+    assert_eq!(
+        test.refused_change(json!({ "category": "instructions", "op": "write" })),
+        "agentLibrary.otherInstructions",
+        "writing over the restored text needs the user's consent again"
+    );
+
+    let applied = restore_logs
+        .iter()
+        .find(|log| log.event == "agent.providers.restore_applied")
+        .expect("the restore is logged");
+    assert_eq!(applied.fields["files"], json!(2));
+    let home = path_text(&test.home);
+    for log in logs.iter().chain(&write_logs).chain(&restore_logs) {
+        let text = format!("{:?}", log.fields);
+        for secret in [
+            "My own notes",
+            "Shared rule",
+            "docs-mcp",
+            "sample-check",
+            "backups",
+        ] {
+            assert!(!text.contains(secret), "{} logs {secret}", log.event);
+        }
+        assert!(!text.contains(&home), "{} logs a path", log.event);
+    }
+}
+
+#[test]
+fn a_restored_instruction_file_is_no_longer_claimed_as_lithe_text() {
+    let test = LibraryTest::new("library backup absent", CONFIGURATION_GRANTS);
+    let file = test.instructions_file();
+    test.save(full_library("First rule."));
+    assert!(test.apply(json!({ "category": "instructions", "op": "write" })));
+    assert_eq!(test.backup().unwrap()["modifiedSince"], false);
+
+    test.restore(None);
+    assert!(!file.exists(), "the file Lithe created is removed");
+    assert_eq!(test.agent()["instructions"]["state"], "absent");
+    assert_eq!(test.restore_refused(None), "agentProviders.noBackup");
+
+    // The same text by hand after the restore is the user's: a claim left
+    // from before the restore would read it as written by Lithe and let a
+    // later write replace it without asking.
+    fs::write(&file, "First rule.\n").unwrap();
+    test.save(full_library("Second rule."));
+    assert_eq!(test.agent()["instructions"]["state"], "other");
+    assert_eq!(
+        test.refused_change(json!({ "category": "instructions", "op": "write" })),
+        "agentLibrary.otherInstructions"
+    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), "First rule.\n");
+}
+
+#[test]
+fn restore_discards_later_changes_to_library_files_only_when_asked() {
+    let test = LibraryTest::new("library backup changed", CONFIGURATION_GRANTS);
+    let config = test.config_file();
+    fs::write(&config, ORIGINAL_CONFIG).unwrap();
+    let instructions = test.instructions_file();
+    test.save(full_library("Shared rule."));
+    assert!(test.apply(json!({ "category": "mcpServers", "op": "put", "name": "docs" })));
+    assert!(test.apply(json!({ "category": "instructions", "op": "write" })));
+    assert_eq!(test.backup().unwrap()["modifiedSince"], false);
+
+    fs::write(&instructions, "Shared rule.\nEdited by hand.\n").unwrap();
+    assert_eq!(
+        test.backup().unwrap()["modifiedSince"],
+        true,
+        "an edit to the instruction file after Lithe's write shows"
+    );
+    assert_eq!(
+        test.restore_refused(None),
+        "agentProviders.changedSinceApply"
+    );
+    assert_eq!(
+        test.restore_refused(Some(false)),
+        "agentProviders.changedSinceApply"
+    );
+    assert_eq!(
+        fs::read_to_string(&instructions).unwrap(),
+        "Shared rule.\nEdited by hand.\n",
+        "a refused restore writes nothing"
+    );
+    assert!(
+        test.written_instructions().is_some(),
+        "a refused restore keeps Core's record"
+    );
+
+    assert_eq!(test.restore(Some(true)), json!({ "restored": true }));
+    assert_eq!(fs::read(&config).unwrap(), ORIGINAL_CONFIG);
+    assert!(!instructions.exists());
+    assert!(test.backup().is_none());
+}
+
+#[test]
+fn a_library_change_whose_backup_fails_is_not_written() {
+    let test = LibraryTest::new("library backup fails", CONFIGURATION_GRANTS);
+    let config = test.config_file();
+    fs::write(&config, ORIGINAL_CONFIG).unwrap();
+    let instructions = test.instructions_file();
+    fs::write(&instructions, b"My own notes\n").unwrap();
+    test.save(full_library("Shared rule."));
+    // A file where the backups directory goes cannot hold one.
+    fs::write(test.library.join("backups"), b"not a directory").unwrap();
+
+    let (refused, logs) = capture::run(false, || {
+        test.refused_change(json!({ "category": "mcpServers", "op": "put", "name": "docs" }))
+    });
+    assert_eq!(refused, "agentProviders.backupFailed");
+    assert_eq!(fs::read(&config).unwrap(), ORIGINAL_CONFIG, "untouched");
+    assert_eq!(test.staged_files(), 0);
+    let failed = logs
+        .iter()
+        .find(|log| log.event == "agent.library.change_failed")
+        .expect("the refusal is logged");
+    assert_eq!(failed.fields["category"], json!("mcpServers"));
+    assert_eq!(
+        failed.fields["reason"],
+        json!("agentProviders.backupFailed")
+    );
+
+    assert_eq!(
+        test.refused_change(json!({ "category": "instructions", "op": "write", "replace": true })),
+        "agentProviders.backupFailed"
+    );
+    assert_eq!(fs::read(&instructions).unwrap(), b"My own notes\n");
+    assert!(test.written_instructions().is_none());
+    assert!(test.backup().is_none());
+}
+
+#[test]
+fn a_file_the_library_and_providers_both_change_keeps_one_baseline() {
+    let test = LibraryTest::with_manifest(
+        "library backup shared file",
+        CONFIGURATION_GRANTS,
+        shared_file_manifest(),
+    );
+    let config = test.config_file();
+    fs::write(&config, ORIGINAL_CONFIG).unwrap();
+    test.save(full_library("Shared rule."));
+    let providers_backup = || {
+        test.harness
+            .run("agentProviders.read", json!({ "agent": AGENT_KEY }))["agents"][0]["backup"]
+            .clone()
+    };
+
+    // The library first, then a providers change to the same file.
+    assert!(test.apply(json!({ "category": "mcpServers", "op": "put", "name": "docs" })));
+    assert!(test.set_model("sample-large"));
+    assert_eq!(test.baselines(), vec![ORIGINAL_CONFIG.to_vec()]);
+    let backup = test.backup().unwrap();
+    assert_eq!(
+        providers_backup(),
+        backup,
+        "both reads report the one backup"
+    );
+    test.restore(None);
+    assert_eq!(
+        fs::read(&config).unwrap(),
+        ORIGINAL_CONFIG,
+        "the server and the model are both undone"
+    );
+
+    // Providers first, then the library.
+    assert!(test.set_model("sample-large"));
+    assert!(test.apply(json!({ "category": "mcpServers", "op": "put", "name": "docs" })));
+    assert_eq!(test.baselines(), vec![ORIGINAL_CONFIG.to_vec()]);
+    assert_eq!(providers_backup(), test.backup().unwrap());
+
+    // The providers page sees the whole agent: a hand edit to the
+    // instruction file Lithe wrote shows there too, and its restore puts
+    // the instruction file back with the configuration.
+    let instructions = test.instructions_file();
+    assert!(test.apply(json!({ "category": "instructions", "op": "write" })));
+    assert_eq!(providers_backup()["modifiedSince"], false);
+    fs::write(&instructions, "Shared rule.\nEdited by hand.\n").unwrap();
+    assert_eq!(providers_backup()["modifiedSince"], true);
+    assert_eq!(providers_backup(), test.backup().unwrap());
+    test.restore(Some(true));
+    assert_eq!(fs::read(&config).unwrap(), ORIGINAL_CONFIG);
+    assert!(!instructions.exists());
+    assert_eq!(test.agent()["instructions"]["state"], "absent");
+    assert!(providers_backup().is_null());
+}

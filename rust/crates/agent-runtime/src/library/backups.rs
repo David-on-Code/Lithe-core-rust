@@ -1,9 +1,13 @@
-//! Backups of the files `agentProviders.apply` replaces, and their restore.
+//! Backups of the files Core replaces in an agent's configuration, and
+//! `agentProviders.restore`, which puts them back.
 //!
-//! Before Core replaces an agent's configuration file for a providers
-//! change, it keeps the file's bytes in the library directory, which the host
-//! puts in the platform's application data and never in the app bundle, an
-//! install directory, a temporary directory or next to the CLI's own files:
+//! Before Core replaces one of an agent's files, it keeps the file's bytes in
+//! the library directory, which the host puts in the platform's application
+//! data and never in the app bundle, an install directory, a temporary
+//! directory or next to the CLI's own files. Every replacement goes through
+//! here: a declared file that a library change (MCP servers, hooks) or a
+//! providers change edits, and the instruction file a library change writes.
+//! Linking a skill replaces no file and keeps nothing.
 //!
 //! ```text
 //! <library>/backups/<agent>/record.json       what Core keeps per file
@@ -12,11 +16,14 @@
 //! ```
 //!
 //! `<agent>` and `<file>` are digests of the agent's record key and the
-//! declared file's ID, so no name a plugin chose becomes a path.
+//! file's backup ID (`AgentPaths::backup_id`), so no name a plugin chose
+//! becomes a path.
 //!
-//! - The baseline is the file as it was before Lithe's first change since the
-//!   last restore; later changes never replace it. A file that did not exist
-//!   is kept as "absent", and restoring it removes the file Lithe created.
+//! - One file has one backup ID, whichever kind of change reaches it, so it
+//!   has one baseline: the file as it was before Lithe's first change since
+//!   the last restore; later changes never replace it. A file that did not
+//!   exist is kept as "absent", and restoring it removes the file Lithe
+//!   created.
 //! - The record holds the digest of what Lithe last wrote, so a read can tell
 //!   whether something else changed the file since.
 //! - History keeps the bytes before each change and before each restore, the
@@ -30,16 +37,20 @@
 //! happen.
 
 use super::{
-    digest, ensure_private_directory, read_bounded, real_file, refusal, write_replacing, Config,
+    agent_paths, configurable_agent, digest, ensure_private_directory, read_bounded, real_file,
+    refusal, require_user, write_replacing, Config, Library, INSTRUCTIONS_BACKUP_ID,
     MAX_CONFIGURATION_FILE_BYTES, MAX_LIBRARY_FILE_BYTES,
 };
+use crate::{log, Runtime};
 use lithe_protocol::{CoreError, ErrorCode};
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 const BACKUPS_DIRECTORY: &str = "backups";
 const RECORD_FILE: &str = "record.json";
@@ -63,7 +74,7 @@ struct FileRecord {
     written: String,
 }
 
-/// One agent's backups, by declared file ID.
+/// One agent's backups, by backup ID (`AgentPaths::backup_id`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Record {
@@ -73,13 +84,25 @@ struct Record {
     files: BTreeMap<String, FileRecord>,
 }
 
-/// What `agentProviders.read` reports about an agent's backup.
+/// What `agentLibrary.read` and `agentProviders.read` report about an
+/// agent's backup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Status {
     /// When the oldest baseline was kept.
     pub saved_at_ms: i64,
     /// Whether a backed-up file now differs from what Lithe last wrote.
     pub modified_since: bool,
+}
+
+impl Status {
+    /// The `backup` field of an agent in either read: a time and a boolean,
+    /// never anything the files hold.
+    pub(super) fn answer(self) -> Value {
+        json!({
+            "savedAtMs": self.saved_at_ms,
+            "modifiedSince": self.modified_since,
+        })
+    }
 }
 
 /// A backup taken before a write, to take back if the write fails.
@@ -204,10 +227,10 @@ fn prune_history(history: &Path) {
 }
 
 /// Keeps a backup of `original` (none when the file does not exist) before
-/// Lithe writes `edited` to the agent's file `file_id`: the baseline if this
-/// is the first change since the last restore, a history entry always, and
-/// the digest of `edited` in the record. Fails without changing anything
-/// kept so far when any of it cannot be written.
+/// Lithe writes `edited` to the agent's file of backup ID `file_id`: the
+/// baseline if this is the first change since the last restore, a history
+/// entry always, and the digest of `edited` in the record. Fails without
+/// changing anything kept so far when any of it cannot be written.
 pub(super) fn take(
     config: &Config,
     agent_key: &str,
@@ -284,8 +307,8 @@ fn modified(path: &Path, file: &FileRecord) -> bool {
     }
 }
 
-/// The agent's backup as `agentProviders.read` reports it, if it has one.
-/// `files` are the agent's declared files by ID.
+/// The agent's backup as both reads report it, if it has one. `files` are
+/// the agent's files by backup ID (`AgentPaths::backed_up`).
 pub(super) fn status(
     config: &Config,
     agent_key: &str,
@@ -315,13 +338,16 @@ pub(super) enum RestoreRefusal {
 /// Puts each backed-up file back as its baseline holds it, removing a file
 /// that did not exist, then forgets the backup. A file something else
 /// changed since Lithe's last write is put back only with `discard`. Each
-/// file's current bytes are kept in history first. Answers how many files
-/// were restored.
+/// file's current bytes are kept in history first. `files` are the agent's
+/// files by backup ID. Once every check passed and before the first file is
+/// written, `before_write` gets the backup IDs about to be put back; when it
+/// fails, nothing is written. Answers how many files were restored.
 pub(super) fn restore(
     config: &Config,
     agent_key: &str,
     files: &[(String, PathBuf)],
     discard: bool,
+    before_write: impl FnOnce(&[&str]) -> Result<(), CoreError>,
 ) -> Result<usize, RestoreRefusal> {
     let directory = agent_directory(config, agent_key);
     let record = load(&directory).ok_or(RestoreRefusal::NoBackup)?;
@@ -355,6 +381,8 @@ pub(super) fn restore(
         targets.push((id.clone(), real, current, baseline));
     }
     prepare(config, &directory).map_err(|_| RestoreRefusal::Failed)?;
+    let restoring: Vec<&str> = targets.iter().map(|(id, ..)| id.as_str()).collect();
+    before_write(&restoring).map_err(|_| RestoreRefusal::Failed)?;
     let mut remaining = record.clone();
     for (id, real, current, baseline) in &targets {
         keep_history(&directory, id, current.as_deref()).map_err(|_| RestoreRefusal::Failed)?;
@@ -391,5 +419,95 @@ pub(super) fn restore_error(refusal_kind: &RestoreRefusal) -> CoreError {
             "The configuration file changed after Lithe's last change; restoring would discard that.",
         ),
         RestoreRefusal::Failed => restore_failed(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Command.
+
+/// `agentProviders.restore`'s payload.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RestoreRequest {
+    agent: String,
+    #[serde(default)]
+    discard_later_changes: bool,
+}
+
+impl Library {
+    /// `agentProviders.restore`: puts back every file of the agent's
+    /// configuration Core backed up, as it was before Lithe's first change
+    /// since the last restore, whichever command changed it. Any agent that
+    /// declares configuration takes it, with or without providers. Refuses
+    /// when a file changed after Lithe's last write, unless
+    /// `discardLaterChanges`.
+    pub fn restore_backup(&self, runtime: &Runtime, payload: Value) -> Result<Value, CoreError> {
+        require_user()?;
+        let request: RestoreRequest = crate::decode(payload)?;
+        let started = Instant::now();
+        let agent = configurable_agent(runtime, &request.agent)?;
+        let key = agent.record_key();
+        let outcome = (|| {
+            let config = self.config()?;
+            let configuration = agent
+                .agent
+                .configuration
+                .as_ref()
+                .expect("configurable agents declare configuration");
+            let paths = agent_paths(&config, configuration);
+            let instructions = paths
+                .instructions
+                .as_deref()
+                .map(|path| paths.backup_id(path, INSTRUCTIONS_BACKUP_ID));
+            let _writing = self.lock_writing();
+            restore(
+                &config,
+                &key,
+                &paths.backed_up(),
+                request.discard_later_changes,
+                |restoring| {
+                    // Lithe's text leaves the instruction file, so Core stops
+                    // claiming what the file holds before it is put back;
+                    // the restored text then needs `replace` to be written
+                    // over, like any text Lithe did not write.
+                    match &instructions {
+                        Some(id) if restoring.contains(&id.as_str()) => {
+                            Self::forget_written_instructions(&config, &key)
+                        }
+                        _ => Ok(()),
+                    }
+                },
+            )
+            .map_err(|refused| restore_error(&refused))
+        })();
+        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        match &outcome {
+            Ok(files) => log(
+                "agent.providers.restore_applied",
+                [
+                    ("plugin", json!(agent.plugin_id)),
+                    ("agent", json!(agent.agent.id)),
+                    ("files", json!(files)),
+                    ("discarded", json!(request.discard_later_changes)),
+                    ("duration_ms", json!(duration_ms)),
+                ],
+            ),
+            Err(error) => log(
+                "agent.providers.restore_failed",
+                [
+                    ("plugin", json!(agent.plugin_id)),
+                    ("agent", json!(agent.agent.id)),
+                    (
+                        "reason",
+                        json!(error
+                            .details
+                            .as_deref()
+                            .unwrap_or("agentProviders.restoreFailed")),
+                    ),
+                    ("duration_ms", json!(duration_ms)),
+                ],
+            ),
+        }
+        outcome.map(|_| json!({ "restored": true }))
     }
 }

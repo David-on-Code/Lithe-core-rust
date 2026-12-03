@@ -4446,6 +4446,10 @@ and keeps no name or icon of its own for any agent.
   `agents.invalidPayload`, and answers no `agentProviders.*` command. A
   host that sees no `configuration.providers` in the catalog shows no
   models or providers for the agent.
+- The backups of the library's own changes, `backup` in
+  `agentLibrary.read` and restoring an agent without `providers` were added
+  later still within `agents` 0; see [Backups and restore](#backups-and-restore)
+  for what a Core that predates them does.
 
 #### The library
 
@@ -4458,7 +4462,9 @@ bytes and each value at most 32 KiB (`agentLibrary.invalidEnvironment`). In
 `directory`, created owner-only, Core keeps `library.json` (the servers,
 hooks and instruction sets), `skills/<name>/` (one directory per skill),
 `state.json` (a digest of what Core last wrote to each agent's instruction
-file) and `staging/` (the copies plugins edit).
+file), `staging/` (the copies plugins edit) and `backups/` (each agent's
+files as they were before Lithe changed them; see
+[Backups and restore](#backups-and-restore)).
 
 The library is `{mcpServers, hooks, instructions}`:
 
@@ -4529,9 +4535,13 @@ neither has text.
   read, or that declares no `skills`, is in no skill's `agents`.
 - `agents`: one entry per agent that declares `configuration`, in catalog
   order: `{agent, pluginID, agentID, displayName, icon?, mayConfigure,
-  editable, instructions?, skills?, mcpServers?, hooks?, hookEvents?,
-  providedSkills?, targets?, readError?}`. An agent whose plugin is not
-  granted gives only the fields up to `editable`.
+  editable, backup?, instructions?, skills?, mcpServers?, hooks?,
+  hookEvents?, providedSkills?, targets?, readError?}`. An agent whose
+  plugin is not granted gives only the fields up to `editable`.
+  - `backup`: `{savedAtMs, modifiedSince}` while Core keeps a backup of the
+    agent's files, whichever command changed them, as
+    [Backups and restore](#backups-and-restore) describes; the same that
+    `agentProviders.read` gives an agent that declares `providers`.
   - `instructions`: `{path, state}`, `state` being `absent`, `empty` (only
     whitespace), `current` (exactly the agent's instructions), `written`
     (what Lithe last wrote, since changed in the library), `other` (text
@@ -4603,19 +4613,26 @@ A server or hook changes through the plugin, on a copy:
    (`agentLibrary.fileChanged`): a new file next to it, with the old file's
    permissions (owner-only for a new file), written to disk and renamed over
    it. The copy is removed either way.
+5. Before replacing the file, Core backs it up
+   ([Backups and restore](#backups-and-restore)); when it cannot, the file
+   is not changed (`agentProviders.backupFailed`).
 
 A skill is linked as a symbolic link to `skills/<name>` of the library.
 Unlinking removes only a link into the library
 (`agentLibrary.notLibraryLink`); linking over an entry of the agent's own is
 `agentLibrary.agentSkillExists`. On Windows a link needs Developer Mode or
 an elevated process, otherwise `agentLibrary.linkFailed`. An agent without
-`skills` is `agentLibrary.noSkills`.
+`skills` is `agentLibrary.noSkills`. A link replaces and removes nothing of
+the agent's own, so Core keeps no backup for it, and a restore leaves links
+as they are.
 
 Instructions are written only while the agent's `enabled` is true
 (`agentLibrary.instructionsOff`). Text Lithe did not write is replaced only
 with `replace: true` (`agentLibrary.otherInstructions`); an empty file and
 the text Lithe last wrote are replaced without it. The file is replaced the
-same way as a configuration file. An agent without `instructions` is
+same way as a configuration file, and backed up first like one
+(`agentProviders.backupFailed`), the write over text Lithe did not write
+that `replace: true` allows included. An agent without `instructions` is
 `agentLibrary.noInstructions`.
 
 `importSkill` copies a skill into the library: `{agent, name}` the agent's
@@ -4695,6 +4712,10 @@ plugin, and the host draws the views.
 | `agentProviders.apply` | `{agent, change}` | `{changed}` |
 | `agentProviders.restore` | `{agent, discardLaterChanges?}` | `{restored: true}` |
 
+`restore` puts back every file of the agent Lithe changed, for any agent
+that declares `configuration`, with or without `providers`; see
+[Backups and restore](#backups-and-restore).
+
 `read` answers one entry per agent that declares `providers`, in catalog
 order, or only the agent `agent` names (`agentLibrary.unknownAgent`,
 `agentLibrary.notGranted`, and `agentProviders.notDeclared` for an agent
@@ -4744,9 +4765,10 @@ without `providers`):
   `listKeptBy: "lithe"`); `saved` is whether Lithe keeps it. `keySet` is
   always there.
 - `backup?: {savedAtMs, modifiedSince}` is there while Core keeps a backup
-  of the agent's files (see [Backups and restore](#backups-and-restore)):
-  when it was kept, in milliseconds since the epoch, and whether a file
-  now differs from what Lithe last wrote.
+  of the agent's files (see [Backups and restore](#backups-and-restore)),
+  whichever command changed them: when it was kept, in milliseconds since
+  the epoch, and whether a file now differs from what Lithe last wrote. It
+  is the same `backup` that `agentLibrary.read` gives the agent.
 - A failed read gives `readError` (`agentLibrary.backendUnavailable`,
   `agentProviders.readFailed` or `agentProviders.invalidSnapshot`) in place
   of the snapshot; the other agents still answer.
@@ -4854,27 +4876,7 @@ ID.
   plugin keeps. A plugin that stores a key and changes no file answers
   `changed: false`.
 
-##### Backups and restore
-
-Before `apply` replaces a file, Core backs it up under
-`<library directory>/backups/<digest of the agent key>/`: directories `0700`,
-files `0600`. For each declared file it keeps the baseline (the file as it
-was before Lithe's first change since the last restore, or that it did not
-exist), the SHA-256 of the bytes Lithe last wrote, and the newest 20 earlier
-contents of the agent's files. A backup is a byte-for-byte copy of the
-CLI's configuration, so it **may hold keys and other secrets**; it stays in
-the local Lithe library directory, and Core never logs it, sends it to a
-plugin or the host, or names it in an error.
-
-`agentProviders.restore {agent, discardLaterChanges?}` runs only for a
-request whose origin is the user (`agentLibrary.userActionRequired`). It
-puts each backed-up file back as its baseline, removing a file that did not
-exist, and forgets the baseline; what it replaces goes into the history. It
-refuses when there is no backup (`agentProviders.noBackup`) and, unless
-`discardLaterChanges` is `true`, when a file changed after Lithe's last
-write (`agentProviders.changedSinceApply`). A restore that cannot be written
-is `agentProviders.restoreFailed`. Restoring files does not change the list
-of providers Lithe keeps or the keys a plugin keeps.
+##### Provider functions
 
 `providers.read` receives `{agentID, files: [{id, path, exists}]}`, like the
 configuration `read`, and answers within 10 seconds exactly:
@@ -4950,6 +4952,74 @@ removes it. With `listKeptBy: "lithe"`, `change` carries the extra fields
 [Providers Lithe keeps](#providers-lithe-keeps) lists. A plugin never puts
 a key in its answer, an error message or a log.
 
+#### Backups and restore
+
+Before Core replaces a file of an agent's configuration, it backs the file
+up under `<library directory>/backups/<digest of the agent key>/`:
+directories `0700`, files `0600`. Every replacement is backed up, whichever
+command makes it:
+
+- a declared file `agentProviders.apply` changes;
+- a declared file `agentLibrary.apply` changes for an MCP server or hook;
+- the instruction file `agentLibrary.apply` writes, the write over text
+  Lithe did not write that `replace: true` allows included.
+
+Linking or unlinking a skill replaces and removes nothing of the agent's
+own, so it keeps nothing. When the backup cannot be kept, the file is not
+changed, and either command refuses with `agentProviders.backupFailed`.
+
+For each file Core keeps one baseline: the file as it was before Lithe's
+first change since the last restore, or that it did not exist. A file has
+one baseline whichever command reaches it first; a later change by either
+command, such as the providers change to a file that also holds the CLI's
+MCP servers, never replaces it. A file is known by the first declared file
+whose path resolves to it; an instruction file that no declared file names
+has an entry of its own. Core also keeps the SHA-256 of the bytes
+Lithe last wrote to each file, and the newest 20 earlier contents of the
+agent's files. A backup is a byte-for-byte copy of the CLI's configuration
+and instructions, so it **may hold keys and other secrets**; it stays in
+the local Lithe library directory, and Core never logs it, sends it to a
+plugin or the host, or names it in an error.
+
+While Core keeps a backup of an agent's files, `agentLibrary.read` and,
+for an agent that declares `providers`, `agentProviders.read` give the
+agent the same `backup: {savedAtMs, modifiedSince}`: when the oldest
+baseline was kept, in milliseconds since the epoch, and whether a
+backed-up file now differs from what Lithe last wrote (a file that is gone
+or cannot be read counts as changed). Without a backup, neither gives
+`backup`.
+
+`agentProviders.restore {agent, discardLaterChanges?}` runs only for a
+request whose origin is the user (`agentLibrary.userActionRequired`), for an
+agent that declares `configuration` (`agentLibrary.unknownAgent`) and whose
+plugin is granted (`agentLibrary.notGranted`), whether or not it declares
+`providers`. It puts each backed-up file back as its baseline, removing a
+file that did not exist, and forgets the baselines; what it replaces goes
+into the history.
+
+- It refuses when there is no backup (`agentProviders.noBackup`) and, unless
+  `discardLaterChanges` is `true`, when a file changed after Lithe's last
+  write (`agentProviders.changedSinceApply`); a refused restore writes
+  nothing.
+- A restore that cannot be written is `agentProviders.restoreFailed`; files
+  it already put back stay put back.
+- Before it puts the instruction file back, Core forgets what it last wrote
+  there. `instructions.state` then follows what the restored file holds and
+  is never `written`, and writing the library's instructions over restored
+  text needs `replace: true` again.
+- The MCP servers and hooks the plugin reads from the restored files follow
+  them. Nothing of the library changes, including whether an agent follows
+  its instructions, nor the list of providers Lithe keeps or the keys a
+  plugin keeps; skill links stay as they are.
+
+The backups of `agentLibrary.apply`, `backup` in `agentLibrary.read` and
+restoring an agent without `providers` were added within `agents` 0, after
+the backups of `agentProviders.apply`. A Core that predates them backs up
+only what `agentProviders.apply` replaces, gives `agentLibrary.read` no
+`backup`, and refuses `agentProviders.restore` for an agent without
+`providers` with `agentProviders.notDeclared`; a host that sees no `backup`
+in `agentLibrary.read` offers no restore there.
+
 #### Limits, refusals and logging
 
 - Core reads at most 8 MiB of `library.json`, 16 MiB of a configuration
@@ -4967,11 +5037,11 @@ a key in its answer, an error message or a log.
   and refusal codes, never names, commands, paths or text. Models and
   providers log `agent.providers.read_finished`,
   `agent.providers.read_failed`, `agent.providers.change_applied` and
-  `agent.providers.change_failed` with the `op` only, and
-  `agent.providers.restore_applied` (file count and whether later changes
-  were discarded) and `agent.providers.restore_failed` (refusal code),
-  never a model, provider, URL,
-  variable name, label, key or backup content.
+  `agent.providers.change_failed` with the `op` only. A restore, of any
+  agent, logs `agent.providers.restore_applied` (file count and whether
+  later changes were discarded) or `agent.providers.restore_failed`
+  (refusal code). None of them carries a model, provider, URL, variable
+  name, label, key or backup content.
 
 ### Privacy and logging
 
