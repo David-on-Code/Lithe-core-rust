@@ -98,6 +98,12 @@
             "setSpeed",
             "setModelMenu",
             "setProvider"
+          ],
+          "editsHeaders": true,
+          "probe": "example.providers.probe",
+          "probes": [
+            "fetchModels",
+            "testConnection"
           ]
         }
       }

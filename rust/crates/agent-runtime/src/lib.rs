@@ -16,7 +16,9 @@
 //! covers Lithe's library of MCP servers, hooks, skills and instructions and
 //! applies them to the agents' own configuration (the `library` module);
 //! `agentProviders.*` reads and changes an agent's model, model providers
-//! and profiles through the same staged copy. Backends reach it with
+//! and profiles through the same staged copy, and has the agent's plugin
+//! reach a provider over the network when the user asks for its models or a
+//! connection test. Backends reach it with
 //! `lithe/host/agents/*` requests, which the engine hands to the installed
 //! [`AgentHost`] and which never reach the host application.
 //!
@@ -141,6 +143,8 @@ impl Runtime {
             "agentProviders.showModels" => self.library.show_models(self, payload),
             "agentProviders.readModelSettings" => self.library.read_model_settings(self, payload),
             "agentProviders.applyModelSettings" => self.library.apply_model_settings(self, payload),
+            "agentProviders.fetchModels" => self.library.fetch_models(self, payload),
+            "agentProviders.testConnection" => self.library.test_connection(self, payload),
             _ => Err(CoreError::new(
                 ErrorCode::NotSupported,
                 format!("Unknown agent command {command}."),

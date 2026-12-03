@@ -300,6 +300,12 @@ pub enum AgentsCommand {
     /// Applies an agent's model switches and selection as one group
     /// (`agentProviders.applyModelSettings`).
     ProvidersApplyModelSettings,
+    /// Lists the models one provider serves, through the agent's plugin
+    /// (`agentProviders.fetchModels`).
+    ProvidersFetchModels,
+    /// Sends one provider the smallest request of its protocol, through the
+    /// agent's plugin (`agentProviders.testConnection`).
+    ProvidersTestConnection,
 }
 
 impl AgentsCommand {
@@ -343,6 +349,8 @@ impl AgentsCommand {
             Self::ProvidersShowModels => "agentProviders.showModels",
             Self::ProvidersReadModelSettings => "agentProviders.readModelSettings",
             Self::ProvidersApplyModelSettings => "agentProviders.applyModelSettings",
+            Self::ProvidersFetchModels => "agentProviders.fetchModels",
+            Self::ProvidersTestConnection => "agentProviders.testConnection",
         }
     }
 }
@@ -1375,6 +1383,10 @@ impl CoreCommand {
             }
             "agentProviders.applyModelSettings" => {
                 Some(Self::Agents(AgentsCommand::ProvidersApplyModelSettings))
+            }
+            "agentProviders.fetchModels" => Some(Self::Agents(AgentsCommand::ProvidersFetchModels)),
+            "agentProviders.testConnection" => {
+                Some(Self::Agents(AgentsCommand::ProvidersTestConnection))
             }
             "plugins.declarative.validate" => {
                 Some(Self::Plugins(PluginsCommand::DeclarativeValidate))
