@@ -12,6 +12,9 @@
 //!   environment, so a plugin cannot redirect the CLI's model traffic.
 //! - `acp.arguments` runs `tool` as an Agent Client Protocol server, and
 //!   `terminal.arguments` runs its interactive interface in a terminal.
+//!   `terminal.resumeArguments` continues one recorded session there; its
+//!   only template is the session ID, which Core substitutes after checking
+//!   that the ID is safe as one command-line argument.
 //! - `update.arguments` runs `tool` to update itself, after the user
 //!   confirms.
 //! - `sessionSources` names the directories of the CLI's session files and
@@ -125,9 +128,10 @@ pub struct AgentDeclaration {
     /// The ACP form: the arguments that start the CLI's ACP server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp: Option<ArgumentsDeclaration>,
-    /// The terminal form: the arguments that start the CLI's own interface.
+    /// The terminal form: the arguments that start the CLI's own interface,
+    /// and optionally those that continue a recorded session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub terminal: Option<ArgumentsDeclaration>,
+    pub terminal: Option<TerminalDeclaration>,
     /// How the user updates the CLI.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update: Option<UpdateDeclaration>,
@@ -265,6 +269,59 @@ impl NativeDeclaration {
 pub struct ArgumentsDeclaration {
     /// The arguments, after the tool's path.
     pub arguments: Vec<String>,
+}
+
+/// The terminal form of an agent: the CLI's own interactive interface.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TerminalDeclaration {
+    /// The arguments that start a new session, after the tool's path. Fixed:
+    /// they take no templates.
+    pub arguments: Vec<String>,
+    /// The arguments that continue one recorded session instead, after the
+    /// tool's path. Every occurrence of [`SESSION_ID_PLACEHOLDER`] is replaced
+    /// by the session's ID; it must occur at least once, and no other `${`
+    /// may appear. Absent when the CLI cannot continue a session this way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_arguments: Option<Vec<String>>,
+}
+
+/// The template of `terminal.resumeArguments` that stands for the ID of the
+/// session to continue.
+pub const SESSION_ID_PLACEHOLDER: &str = "${sessionID}";
+
+/// Longest session ID Core puts on a command line, in bytes. It matches the
+/// longest ID the session cache keeps.
+pub const MAX_RESUMABLE_SESSION_ID_BYTES: usize = 256;
+
+/// Whether `session_id` can go on a command line as part of one argument
+/// without quoting in any shell Lithe writes for, and without a CLI reading
+/// it as an option: ASCII letters, digits, `.`, `_`, `:` and `-`, not
+/// starting with `-`. IDs come from the agent's own files through its plugin,
+/// so Core checks them before it builds a command from them.
+pub fn is_resumable_session_id(session_id: &str) -> bool {
+    !session_id.is_empty()
+        && session_id.len() <= MAX_RESUMABLE_SESSION_ID_BYTES
+        && !session_id.starts_with('-')
+        && session_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'-'))
+}
+
+/// The arguments that continue `session_id` in the terminal form of `agent`,
+/// or `None` when the agent declares no `terminal.resumeArguments` or the ID
+/// is not [resumable](is_resumable_session_id).
+pub fn resume_arguments(agent: &AgentDeclaration, session_id: &str) -> Option<Vec<String>> {
+    let template = agent.terminal.as_ref()?.resume_arguments.as_ref()?;
+    if !is_resumable_session_id(session_id) {
+        return None;
+    }
+    Some(
+        template
+            .iter()
+            .map(|argument| argument.replace(SESSION_ID_PLACEHOLDER, session_id))
+            .collect(),
+    )
 }
 
 /// How the user updates the agent's CLI: arguments for its own tool, such
@@ -420,6 +477,9 @@ pub fn validate_declarations(
         }
         if let Some(terminal) = &agent.terminal {
             check_arguments(&terminal.arguments, &format!("{field}.terminal.arguments"))?;
+            if let Some(resume) = &terminal.resume_arguments {
+                check_resume_arguments(resume, &format!("{field}.terminal.resumeArguments"))?;
+            }
         }
         if let Some(update) = &agent.update {
             check_arguments(&update.arguments, &format!("{field}.update.arguments"))?;
@@ -476,6 +536,26 @@ fn check_arguments(arguments: &[String], field: &str) -> Validation<()> {
         return Err(invalid(
             field,
             "At most 64 arguments of at most 4 KiB each, without NUL, are allowed.",
+        ));
+    }
+    Ok(())
+}
+
+/// Checks `terminal.resumeArguments`: the bounds of fixed arguments, the
+/// session ID placeholder at least once, and no other template, so a later
+/// template cannot be mistaken for literal text by an older Core.
+fn check_resume_arguments(arguments: &[String], field: &str) -> Validation<()> {
+    check_arguments(arguments, field)?;
+    let names_session = arguments
+        .iter()
+        .any(|argument| argument.contains(SESSION_ID_PLACEHOLDER));
+    let other_template = arguments
+        .iter()
+        .any(|argument| argument.replace(SESSION_ID_PLACEHOLDER, "").contains("${"));
+    if !names_session || other_template {
+        return Err(invalid(
+            field,
+            "Resume arguments name the session with ${sessionID} and use no other template.",
         ));
     }
     Ok(())
@@ -932,6 +1012,16 @@ pub fn programs(agent: &AgentDeclaration) -> Vec<Value> {
         if let Some(arguments) = arguments {
             let mut program = entry(form);
             program["arguments"] = json!(arguments);
+            // The review shows how a recorded session is continued too, with
+            // the placeholder as declared.
+            if let Some(resume) = agent
+                .terminal
+                .as_ref()
+                .filter(|_| form == "terminal")
+                .and_then(|terminal| terminal.resume_arguments.as_ref())
+            {
+                program["resumeArguments"] = json!(resume);
+            }
             programs.push(program);
         }
     }

@@ -155,6 +155,42 @@ pub struct SessionMeta {
     pub title_range: Option<ByteRange>,
 }
 
+/// What a session file says about one thread of a session other than its
+/// main one, such as a subagent the agent started inside the session. A
+/// parser reports threads only when Core asks for them; calls name their
+/// thread with [`CallRecord::thread_id`], and the two meet on `thread_id`.
+/// The store keeps the latest present value of each field, per file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ThreadMeta {
+    /// The session the thread belongs to, in the agent's own ID format.
+    #[serde(rename = "sessionID")]
+    pub session_id: String,
+    /// The thread, as calls name it in their `threadID`.
+    #[serde(rename = "threadID")]
+    pub thread_id: String,
+    /// The thread that started this one; absent when the session's main
+    /// thread did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "parentThreadID")]
+    pub parent_thread_id: Option<String>,
+    /// The kind of agent the thread ran as, as the CLI names it (for example
+    /// a subagent type). A label, never conversation text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// When the thread started, in milliseconds since the Unix epoch (UTC).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<i64>,
+    /// When the thread last changed, in milliseconds since the Unix epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at_ms: Option<i64>,
+    /// The bytes of this file that hold what the thread was asked to do.
+    /// That is conversation text, so the cache keeps where it is, and a
+    /// viewer reads it like a session title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_range: Option<ByteRange>,
+}
+
 /// Text of a session file to make searchable, with the bytes it came from.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -204,6 +240,9 @@ pub struct ScanOutput {
     /// Text of the chunk to make searchable.
     #[serde(default)]
     pub spans: Vec<IndexSpan>,
+    /// Threads of sessions the chunk describes, when Core asked for them.
+    #[serde(default)]
+    pub threads: Vec<ThreadMeta>,
     /// What the parser needs to read the next chunk of the file, at most
     /// [`MAX_STATE_BYTES`](crate::MAX_STATE_BYTES) as JSON, for example the
     /// current session ID or a request whose usage arrives on a later line.

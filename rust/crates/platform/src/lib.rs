@@ -18,6 +18,7 @@ pub mod names;
 pub mod paths;
 pub mod process;
 pub mod scoped_read;
+pub mod shell;
 #[cfg(unix)]
 pub mod socket;
 

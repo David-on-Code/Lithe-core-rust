@@ -3737,7 +3737,7 @@ rejections.
 | `tool` | One of the plugin's `requiresTools`: the only executable any form of the agent runs. The host discovers it and probes its version like any other tool, so a session always runs the CLI the user installed, never a path the plugin chooses. |
 | `native` | `{function, timeoutMilliseconds?, imageTypes?}`: a [native session](#native-sessions). `function` is a backend function that answers the command line; Core waits `timeoutMilliseconds` (1000–120000, default 15000) for it. `imageTypes` lists the image types the CLI takes as images in a prompt, distinct values of `image/png`, `image/jpeg`, `image/gif` and `image/webp`; Core sends any other attachment, and every attachment to an agent without it, as a file link. |
 | `acp` | `{arguments}`: runs `tool` with these arguments as an Agent Client Protocol server. See [Limits of version 0](#limits-of-version-0). |
-| `terminal` | `{arguments}`: runs `tool` with these arguments in a host terminal, the CLI's own interactive interface. |
+| `terminal` | `{arguments, resumeArguments?}`: runs `tool` with `arguments` in a host terminal, the CLI's own interactive interface. `resumeArguments`, 1–64 arguments, continue one recorded session instead: every `${sessionID}` in them becomes the session's ID; it occurs at least once and no other `${` appears. See [Continuing a recorded session](#continuing-a-recorded-session). |
 | `update` | `{arguments}`, nonempty: runs `tool` with these arguments to update the CLI, after the user confirms. A CLI without a self-update command declares none. |
 | `sessionSources` | Up to four [session sources](#session-records): where the CLI keeps its session files and the backend functions that parse them. |
 | `configuration` | Where the CLI keeps the instructions, skills, MCP servers and hooks the [agent library](#agent-configuration) manages, and the backend functions that read and edit its files. |
@@ -3745,7 +3745,8 @@ rejections.
 - A plugin declares at most eight agents; the host shows them sorted by
   `id`. Each agent declares at least one of `native`, `acp` and `terminal`.
 - `acp`, `terminal` and `update` hold at most 64 arguments of at most 4 KiB
-  each, without NUL. Arguments are fixed: they take no templates.
+  each, without NUL. Arguments are fixed: they take no templates, except
+  `${sessionID}` in `terminal.resumeArguments`.
 - A function ID is dot-separated lowerCamelCase segments, as in
   [plugin functions](#plugin-functions). `native`, `sessionSources` and the
   `read` and `edit` of `configuration` are served by the plugin backend, so
@@ -3755,7 +3756,9 @@ rejections.
 
 The install review lists one program per form: `kind: "agent"` with
 `agentID`, `tool`, `form` (`native`, `acp`, `terminal` or `update`), and
-`launchFunction` for `native` or the fixed `arguments` otherwise; and one
+`launchFunction` for `native` or the fixed `arguments` otherwise, with
+`resumeArguments` (the template, `${sessionID}` kept) for a `terminal` that
+declares them; and one
 `kind: "agentSessions"` entry per source with `agentID`, `tool`, `source`,
 `roots` and `include`; and one `kind: "agentConfiguration"` entry per agent
 that declares `configuration`, with `agentID`, `tool`, `instructions?`,
@@ -4313,9 +4316,37 @@ Lithe list, search and sum them without the CLI running:
   within `agents` 0. A Core that predates them refuses the three fields as
   unknown and answers none of the four session fields; a host shows the list
   without them.
+- A listed session also gives `resumable`: whether its agent declares
+  `terminal.resumeArguments` and its `sessionID` can go on a command line
+  (see [Continuing a recorded session](#continuing-a-recorded-session)). It
+  says nothing of grants, which `agentSessions.resume` checks.
+- A group of `counts` also gives `category` when its `cwd` is not a project
+  folder, absent otherwise. The first rule that holds wins:
+  - `root`: the root of a disk or share, such as `/`, `C:\` or
+    `\\server\share`;
+  - `temporary`: `/tmp`, `/var/tmp`, `/var/folders`, `/private/tmp`,
+    `/private/var/tmp`, `/private/var/folders` or `/dev/shm`; a drive's
+    `\Windows\Temp`, `\Temp` or `\Tmp`; or `AppData\Local\Temp` of a user
+    folder; each with everything below it;
+  - `hidden`: the first folder below the `userHome` the host configured, or
+    below a folder shaped like a home (`/Users/<name>`, `/home/<name>`,
+    `/root`, `<drive>:\Users\<name>`), starts with `.`, as in
+    `~/.codex/worktrees/…`.
+
+  A path with a drive letter, a `\\` prefix or a backslash follows Windows
+  rules and compares case-insensitively; any other absolute path follows
+  POSIX rules, whatever platform Core runs on, since session files can hold
+  paths of another system. `\\?\` prefixes are ignored. Core looks at no
+  file system for it. Shared cases:
+  [`folder-categories-v1.json`](../../../../rust/fixtures/agents/folder-categories-v1.json).
+- `agentSessions.search` with `snippets: true` gives each hit `snippet` and
+  `snippetMatches`; see [Search snippets](#search-snippets).
+- `resumable`, `category` and `snippets` were added within `agents` 0. A Core
+  that predates them answers neither field and refuses `snippets` as an
+  unknown field.
 
 `scan` receives `{agentID, sourceID, path, lines: [{offset, length, text}],
-state?}` and has 30 seconds. It answers:
+state?, threads?}` and has 30 seconds. It answers:
 
 - `sessions`: `{sessionID, parentSessionID?, cwd?, startedAtMs?,
   updatedAtMs?, agentVersion?, titleRange?}`;
@@ -4331,7 +4362,23 @@ state?}` and has 30 seconds. It answers:
   Core indexes at most 256 KiB per span;
 - `state`: at most 64 KiB the next scan of the file receives, never
   conversation text;
-- `rateLimits`: `{atMs, windows, plan?}`, the latest quota the file shows.
+- `rateLimits`: `{atMs, windows, plan?}`, the latest quota the file shows;
+- `threads`, only when the request has `threads: true`: `{sessionID,
+  threadID, parentThreadID?, kind?, startedAtMs?, updatedAtMs?,
+  titleRange?}`, a thread of the session other than its main one, such as a
+  subagent the agent started, with the `threadID` its calls carry.
+  `parentThreadID` is the thread that started it, absent when the main
+  thread did, and never the thread itself; `kind` is a label of at most 256
+  visible ASCII bytes, such as the CLI's subagent type, never conversation
+  text; `titleRange` holds what the thread was asked to do, which Core reads
+  back through `read` in `titles` mode. A file may describe a thread again:
+  the latest value of each field wins in that file, and across files the
+  first by path, the earliest start and the latest change.
+  [`agentSessions.subagents`](#subagents) shows them. Core asks for
+  `threads` from this version on; an older Core neither asks nor accepts
+  them, so a backend returns `threads` only when asked. A backend that
+  ignores the flag keeps working, and its subagents are the threads its
+  calls name.
 
 `read` receives `{agentID, sourceID, mode, messageIDs?, toolCalls?, toolCommands?, items: [{path, lines}]}` and has
 15 seconds. It answers exactly `{items}`, one per request item: in `titles`
@@ -4384,15 +4431,198 @@ calls and speeds above 10000 tokens per second are left out. Rate limits are
 `{atMs, windows, plan?, pluginID, agentID}`; Core keeps the latest per agent
 in `rate-limits.json` in the cache directory.
 
+#### Search snippets
+
+`agentSessions.search {…, snippets: true}` reads each hit's range through
+`read` in `messages` mode and gives the hit:
+
+- `snippet`: a piece of the first message in which a word of `text` occurs,
+  or, when none does, of the first message with text. Whitespace runs
+  become one space and control characters are dropped. It runs from 36
+  characters before the first match to 120 characters after its end, or
+  over the first 120 characters without a match, with `…` at an end where
+  the message goes on.
+- `snippetMatches`: `[start, end]` pairs, UTF-8 byte offsets into `snippet`
+  (start inclusive, end exclusive), in order, where the words of `text`
+  occur. Overlapping and touching ranges are merged; a match cut by an end
+  of the snippet is marked up to the cut.
+
+A word occurs where the index finds it: a word of letters and digits where
+it starts a word of the message, ignoring case (`conn` marks `Conn` in
+`Connection`); two adjacent Chinese, Japanese or Korean characters where they
+stand together; one such character wherever it stands. The search keeps its
+rule that a hit holds every word; a snippet marks whichever occur in the
+messages, which are what `read` makes of the range rather than the text
+`scan` indexed. Core reads at most 256 KiB of a hit and 4 MiB for one search,
+in hit order. A hit beyond either bound, one whose file changed, and one the
+backend cannot read give neither field, and the search does not fail.
+Without `snippets` Core reads nothing and answers as before.
+
+#### Continuing a recorded session
+
+`agentSessions.resume {agent, sessionID, toolPath, shell?}` answers how the
+user continues a recorded session in the agent's own terminal interface:
+
+```json
+{
+  "pluginID": "org.example.agents",
+  "agentID": "example",
+  "sessionID": "0a1b-2c3d",
+  "executable": "/usr/local/bin/example-agent",
+  "arguments": ["--resume", "0a1b-2c3d"],
+  "cwd": "/Users/me/my project",
+  "shell": "posix",
+  "commandLine": "cd '/Users/me/my project' && /usr/local/bin/example-agent --resume 0a1b-2c3d"
+}
+```
+
+- `arguments` are the agent's `terminal.resumeArguments` with every
+  `${sessionID}` replaced. Core replaces it only in a session ID of 1–256
+  ASCII letters, digits, `.`, `_`, `:` and `-` that does not start with `-`,
+  so an ID from a session file can neither become an option of the CLI nor
+  reach a shell as syntax.
+- `executable` is `toolPath`, the agent's tool as the host resolved it, as
+  for `agents.start`; `cwd` is the session's recorded directory, absent when
+  the record has none.
+- `commandLine` is the text to copy, quoted for `shell`: `posix` gives
+  `cd <cwd> && <tool> <arguments>` for `sh`, `bash` and `zsh`; `powershell`
+  gives `Set-Location -LiteralPath <cwd>; & <tool> <arguments>`. Without
+  `shell` it is the host platform's: `powershell` on Windows, `posix`
+  elsewhere. A word is single-quoted unless the shell would take it as it is;
+  `commandLine` is absent when a part holds a control character, or a `"`
+  for PowerShell, which Windows PowerShell 5.1 drops from arguments.
+- Core starts nothing. The host runs `executable` with `arguments` in `cwd`
+  through the terminal form it already has, as it runs `terminalArguments`,
+  passing the arguments without a shell. Continuing runs the agent, so the
+  command needs `agents.run` as well as `agents.sessions.read`.
+- Refusals: `agentSessions.unknownAgent`, `agentSessions.readNotGranted`,
+  `agentSessions.noSources`, `agentSessions.runNotGranted`,
+  `agentSessions.toolNotFound` (`toolPath` is not an existing absolute
+  file), `agentSessions.unknownSession` (the records hold no such session of
+  the agent), `agentSessions.noResume` (the agent declares no
+  `resumeArguments`) and `agentSessions.unsafeResume` (the session ID fails
+  the rule above).
+
+#### Exporting a recorded session
+
+`agentSessions.export {agent, sessionID, labels, maxBytes?, keep?,
+utcOffsetSeconds?}` answers `{changed: false, markdown, messages,
+truncated}`: the session's own file as Markdown, for the user to save,
+share or hand to another agent.
+
+- `labels` holds every word the export shows. The user reads the file, so
+  the host takes the labels from its translations in the interface
+  language; Core has no text of its own and writes only Markdown syntax, the
+  session's text, times, IDs and paths. All 13 fields are required, each a
+  string of 1–256 bytes that is not blank and holds no control character;
+  no other field is allowed:
+
+  | Field | Where it appears |
+  | --- | --- |
+  | `untitled` | The `#` title of a session `list` reads no title for |
+  | `agent` | Header line `- <agent>: <name> (<key>)` |
+  | `session` | Header line `- <session>: <ID>` |
+  | `directory` | Header line `- <directory>: <cwd>`, when the record has one |
+  | `started` | Header line `- <started>: <time>`, when known |
+  | `lastActive` | Header line `- <lastActive>: <time>`, when known |
+  | `timeZone` | Header line `- <timeZone>: UTC±hh:mm` |
+  | `user` | Heading `## <user>` of each user message |
+  | `assistant` | Heading `## <assistant>` of each reply |
+  | `tool` | Start of each tool call's line `- <tool>: …` |
+  | `failed` | `(<failed>)` after a tool call that failed |
+  | `earlierOmitted` | The italic line before the kept messages when `keep` is `end` and earlier ones are left out |
+  | `laterOmitted` | The italic line after the kept messages when `keep` is `start` and later ones are left out |
+
+- A header gives the title (as `list` reads it, else `untitled`), then one
+  line each for the agent, the session ID, the directory, the start and last
+  activity and the time zone. Then, in file order, each `user` and
+  `assistant` message under its heading with its time, and one line per tool
+  call: its name, its command or title, its first three locations and
+  whether it failed. Thoughts and tool output are left out. A message
+  mirrored under the same `id` and the records of one call under the same
+  `toolCallID` appear once.
+- `maxBytes` bounds the UTF-8 text, 4 KiB to 4 MiB, by default 1 MiB.
+  `keep` is `start` (the default) or `end`: whole messages are kept from
+  that side, and the `laterOmitted` or `earlierOmitted` line says the others
+  are left out. A first message longer than the room is cut. `messages`
+  counts the messages kept; `truncated` is true when anything was left
+  out.
+- Core reads the file from the side it keeps, through `read` with
+  `messageIDs` and `toolCalls` as `agentSessions.page` does, and stops once it
+  has enough text or has read 64 MiB, so a long session costs what the
+  export holds. Subagent files are not included.
+- `utcOffsetSeconds`, −14 to +14 hours, sets the times; by default UTC.
+- `{changed: true}` alone answers when the file was replaced or truncated
+  during the export; list and export again.
+- Refusals: those of `agentSessions.read`, `agentSessions.unknownSession` and
+  `agentSessions.invalidExport` (`labels` missing, a label missing, unknown
+  or invalid, or `maxBytes` or `utcOffsetSeconds` out of range).
+
+To continue a session with another agent, a host exports it, keeping the
+end, starts the other agent with `agents.start` in the session's `cwd` and
+sends the Markdown in its first `agents.prompt`, as text or as an attached
+file. No command takes initial content: `agents.prompt` carries it.
+
+#### Subagents
+
+`agentSessions.subagents {agent, sessionID}` answers `{subagents,
+subagentsTruncated}`, the session's threads other than its main one, earliest
+first:
+
+```json
+{
+  "subagents": [
+    {
+      "threadID": "t1",
+      "kind": "reviewer",
+      "title": "Check the diff",
+      "startedAtMs": 1764720000000,
+      "usage": {"calls": 2, "failedCalls": 0, "compactionCalls": 0, "tokens": {"input": 150, "output": 20, "cacheRead": 0, "cacheWrite5m": 0, "cacheWrite1h": 0, "reasoning": 0}, "firstStartedAtMs": 1764720001000, "lastStartedAtMs": 1764720002000},
+      "callsTruncated": false,
+      "calls": [{"agent": "org.example.agents/example", "pluginID": "org.example.agents", "agentID": "example", "path": "/Users/me/.example/sessions/a.jsonl", "call": {"key": "c1", "sessionID": "s1", "threadID": "t1", "startedAtMs": 1764720001000, "model": "example-model", "tokens": {"input": 100, "output": 10}, "compaction": false, "range": {"start": 120, "end": 380}}}]
+    }
+  ],
+  "subagentsTruncated": false
+}
+```
+
+- A subagent is a thread that `scan` described in `threads` or that a call
+  names in `threadID`. Its entry gives the fields `scan` described
+  (`threadID`, `parentThreadID?`, `kind?`, `startedAtMs?`, `updatedAtMs?`),
+  `title?`, read from its `titleRange` through `read` in `titles` mode, and:
+  - `usage`: a [summary](#session-records) without `key` over all its calls,
+    absent when it has none;
+  - `calls`: its calls oldest first, shaped like `agentSessions.calls` rows,
+    at most 2000 across the answer, with `callsTruncated` true when some of
+    its calls are not listed.
+- Order: by start, or by the first call when `scan` gave no start; then by
+  `threadID`. At most 256 subagents; `subagentsTruncated` says more exist.
+- A backend that reports no `threads` and no `threadID` gives `subagents:
+  []`, not an error. Core joins and sums what the backend reports and knows
+  no agent's subagents itself.
+- Refusals: those of `agentSessions.read` and `agentSessions.unknownSession`.
+
+`resumeArguments`, `threads` and the three commands above were added within
+`agents` 0. A Core that predates them rejects a manifest that declares
+`terminal.resumeArguments` with `plugin.manifest.invalid`, so a plugin
+declares them only in a version that requires a host with them; it never
+asks `scan` for `threads`; and it refuses the commands as unknown. No
+operation here writes the agent's session files: Core only reads them.
+
 `agentSessions.*` refusals: `agentSessions.notConfigured`,
 `agentSessions.invalidDirectory`, `agentSessions.invalidEnvironment`,
-`agentSessions.unknownAgent`, `agentSessions.outsideSources` (a read path not
+`agentSessions.unknownAgent` (always `entry_not_found`, for an `agent` key
+that is malformed as for one no installed plugin declares),
+`agentSessions.outsideSources` (a read path not
 under the agent's roots), `agentSessions.discoveryFailed`,
 `agentSessions.backendUnavailable`, `agentSessions.scanFailed`,
 `agentSessions.invalidScan`, `agentSessions.readFailed`,
 `agentSessions.invalidRead`, `agentSessions.invalidGroup`, `agentSessions.invalidSplit`,
-`agentSessions.invalidOverviewGroup`, `agentSessions.invalidOverviewDetail` and
-`agentSessions.invalidCalendar`.
+`agentSessions.invalidOverviewGroup`, `agentSessions.invalidOverviewDetail`,
+`agentSessions.invalidCalendar`, `agentSessions.unknownSession`,
+`agentSessions.runNotGranted`, `agentSessions.toolNotFound`,
+`agentSessions.noResume`, `agentSessions.unsafeResume` and
+`agentSessions.invalidExport`.
 
 ### Agent configuration
 

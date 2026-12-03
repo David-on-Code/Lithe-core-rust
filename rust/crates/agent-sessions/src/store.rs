@@ -1,7 +1,7 @@
 //! The SQLite cache of session records.
 //!
-//! Rows are kept per source file: a file's calls, sessions and indexed spans
-//! are dropped together when the file is rewritten, deleted or no longer
+//! Rows are kept per source file: a file's calls, sessions, threads and
+//! indexed spans are dropped together when the file is rewritten, deleted or no longer
 //! listed, and read again from it. Queries remove the copies a session file
 //! copied from another one (an agent that resumes or forks a session can copy
 //! its history), so dropping one file never loses a call another file also
@@ -23,19 +23,21 @@ use serde::Serialize;
 
 use crate::ingest::{self, ChunkLimits, Cursor, FileStamp, Plan};
 use crate::model::{
-    ByteRange, CallRecord, IndexSpan, ScanChunk, ScanOutput, SessionParser, Tokens,
+    ByteRange, CallRecord, IndexSpan, ScanChunk, ScanOutput, SessionParser, ThreadMeta, Tokens,
 };
 use crate::text;
 
 /// Version of the database layout. A cache of another version is deleted and
-/// rebuilt from the session files, so it is never migrated.
-pub const SCHEMA_VERSION: u32 = 3;
+/// rebuilt from the session files, so it is never migrated. Version 4 added
+/// the `threads` table; an older Core on the same machine keeps its own file,
+/// so it never leaves thread rows behind for file IDs it reuses.
+pub const SCHEMA_VERSION: u32 = 4;
 
 /// Longest identifier, in bytes: agent, session, call, thread and request IDs.
 pub const MAX_ID_BYTES: usize = 256;
 
 /// Longest label, in bytes: model, provider, effort, context window, error
-/// category and agent version.
+/// category, agent version and thread kind.
 pub const MAX_LABEL_BYTES: usize = 256;
 
 /// Longest working directory, in bytes.
@@ -48,7 +50,8 @@ pub const MAX_STATE_BYTES: usize = 64 * 1024;
 /// searchable.
 pub const MAX_INDEXED_SPAN_BYTES: usize = 256 * 1024;
 
-/// Most sessions, calls and spans together that one chunk may produce.
+/// Most sessions, calls, spans and threads together that one chunk may
+/// produce.
 pub const MAX_RECORDS_PER_CHUNK: usize = 100_000;
 
 /// Most hits one search returns.
@@ -206,6 +209,23 @@ CREATE TRIGGER invalidate_new_day AFTER INSERT ON selected_calls BEGIN
         WHERE agent = NEW.agent AND start_ms <= NEW.started_at_ms ORDER BY start_ms DESC LIMIT 1)
         AND end_ms > NEW.started_at_ms;
 END;
+
+-- Threads other than a session's main one, as a file describes them. A
+-- thread described by several files merges like a session: first present
+-- value by path, earliest start, latest change.
+CREATE TABLE threads (
+    file_id INTEGER NOT NULL,
+    session_id TEXT NOT NULL,
+    thread_id TEXT NOT NULL,
+    parent_thread_id TEXT,
+    kind TEXT,
+    started_at_ms INTEGER,
+    updated_at_ms INTEGER,
+    title_start INTEGER,
+    title_end INTEGER,
+    PRIMARY KEY (file_id, session_id, thread_id)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX threads_by_session ON threads (session_id);
 
 CREATE TABLE spans (
     id INTEGER PRIMARY KEY,
@@ -365,6 +385,12 @@ pub struct SessionGroup {
     /// The latest activity of those sessions, in Unix milliseconds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub updated_at_ms: Option<i64>,
+    /// Why the directory is not a project folder, when it is not; the store
+    /// leaves it unset and the caller fills it in with
+    /// [`folder_category`](crate::folder_category), which needs the user's
+    /// home directory.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub category: Option<crate::FolderCategory>,
 }
 
 /// A session, merged from every file that describes it.
@@ -422,6 +448,33 @@ pub struct SessionEntry {
     /// The bytes of `path` that hold the session's last message.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_message_range: Option<ByteRange>,
+}
+
+/// A thread of a session as the files that describe it say, merged: the
+/// first present value of each field by file path, the earliest start and
+/// the latest change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadEntry {
+    /// The thread, as calls name it.
+    #[serde(rename = "threadID")]
+    pub thread_id: String,
+    /// The thread that started it; absent when the session's main thread did.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "parentThreadID")]
+    pub parent_thread_id: Option<String>,
+    /// The kind of agent it ran as, as the CLI names it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// The earliest start any file records.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<i64>,
+    /// The latest change any file records.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated_at_ms: Option<i64>,
+    /// The file and bytes that hold what the thread was asked to do.
+    #[serde(skip)]
+    pub title: Option<(String, ByteRange)>,
 }
 
 /// The sessions a [`SessionFilter`] selects, before its order and page, one
@@ -843,6 +896,7 @@ impl SessionStore {
                         cwd: row.get(0)?,
                         count: row.get(1)?,
                         updated_at_ms: row.get(2)?,
+                        category: None,
                     })
                 },
             )
@@ -1131,6 +1185,53 @@ impl SessionStore {
             .map_err(|error| sql_error("Could not read the agent session cache", error))
     }
 
+    /// The threads the files of `agent` describe for `session_id`, merged per
+    /// thread, in order of their thread IDs. Threads that only calls name are
+    /// not here: [`SessionStore::for_each_call`] visits those.
+    pub fn threads(&self, agent: &str, session_id: &str) -> Result<Vec<ThreadEntry>, CoreError> {
+        check_caller_id("agent", agent)?;
+        const SQL: &str = "
+            SELECT t.thread_id, t.parent_thread_id, t.kind, t.started_at_ms, t.updated_at_ms,
+                   t.title_start, t.title_end, f.path
+            FROM threads t JOIN files f ON f.id = t.file_id
+            WHERE f.agent = ?1 AND t.session_id = ?2
+            ORDER BY t.thread_id, f.path";
+        let read = |error| sql_error("Could not read the agent session cache", error);
+        let mut statement = self.connection.prepare_cached(SQL).map_err(read)?;
+        let rows = statement
+            .query_map(params![agent, session_id], |row| {
+                let title = optional_range(row.get(5)?, row.get(6)?);
+                let path: String = row.get(7)?;
+                Ok(ThreadEntry {
+                    thread_id: row.get(0)?,
+                    parent_thread_id: row.get(1)?,
+                    kind: row.get(2)?,
+                    started_at_ms: row.get(3)?,
+                    updated_at_ms: row.get(4)?,
+                    title: title.map(|range| (path, range)),
+                })
+            })
+            .map_err(read)?;
+        let mut merged: Vec<ThreadEntry> = Vec::new();
+        for row in rows {
+            let row = row.map_err(read)?;
+            match merged.last_mut() {
+                Some(last) if last.thread_id == row.thread_id => {
+                    last.parent_thread_id = last.parent_thread_id.take().or(row.parent_thread_id);
+                    last.kind = last.kind.take().or(row.kind);
+                    last.started_at_ms = match (last.started_at_ms, row.started_at_ms) {
+                        (Some(left), Some(right)) => Some(left.min(right)),
+                        (left, right) => left.or(right),
+                    };
+                    last.updated_at_ms = last.updated_at_ms.max(row.updated_at_ms);
+                    last.title = last.title.take().or(row.title);
+                }
+                _ => merged.push(row),
+            }
+        }
+        Ok(merged)
+    }
+
     fn known_file(&self, agent: &str, path: &str) -> Result<Option<KnownFile>, CoreError> {
         let row = self
             .connection
@@ -1313,7 +1414,7 @@ fn clear_file(transaction: &Transaction<'_>, file_id: i64) -> Result<(), CoreErr
             delete.execute([id]).map_err(write)?;
         }
     }
-    for table in ["spans", "calls", "sessions"] {
+    for table in ["spans", "calls", "sessions", "threads"] {
         transaction
             .execute(
                 &format!("DELETE FROM {table} WHERE file_id = ?1"),
@@ -1452,6 +1553,40 @@ fn write_chunk<'a>(
             report.calls += 1;
         }
 
+        let mut thread = transaction
+            .prepare_cached(
+                "INSERT INTO threads (file_id, session_id, thread_id, parent_thread_id, kind,
+                                      started_at_ms, updated_at_ms, title_start, title_end)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT (file_id, session_id, thread_id) DO UPDATE SET
+                     parent_thread_id = COALESCE(excluded.parent_thread_id, parent_thread_id),
+                     kind = COALESCE(excluded.kind, kind),
+                     started_at_ms = COALESCE(excluded.started_at_ms, started_at_ms),
+                     updated_at_ms = COALESCE(excluded.updated_at_ms, updated_at_ms),
+                     title_start = COALESCE(excluded.title_start, title_start),
+                     title_end = CASE WHEN excluded.title_start IS NULL
+                                      THEN title_end ELSE excluded.title_end END",
+            )
+            .map_err(write)?;
+        for described in &output.threads {
+            mention
+                .execute(params![file_id, described.session_id])
+                .map_err(write)?;
+            thread
+                .execute(params![
+                    file_id,
+                    described.session_id,
+                    described.thread_id,
+                    described.parent_thread_id,
+                    described.kind,
+                    described.started_at_ms,
+                    described.updated_at_ms,
+                    described.title_range.map(|range| range.start),
+                    described.title_range.map(|range| range.end)
+                ])
+                .map_err(write)?;
+        }
+
         let mut span = transaction
             .prepare_cached(
                 "INSERT INTO spans (file_id, session_id, at_ms, range_start, range_end)
@@ -1512,7 +1647,9 @@ fn state_json(state: Option<&serde_json::Value>) -> Result<Option<String>, CoreE
 
 /// Checks the records of a chunk that spans `[start, end)` of its file.
 fn validate(output: ScanOutput, start: u64, end: u64) -> Result<ScanOutput, CoreError> {
-    if output.sessions.len() + output.calls.len() + output.spans.len() > MAX_RECORDS_PER_CHUNK {
+    if output.sessions.len() + output.calls.len() + output.spans.len() + output.threads.len()
+        > MAX_RECORDS_PER_CHUNK
+    {
         return Err(invalid_output("a chunk produced too many records"));
     }
     let in_chunk =
@@ -1562,7 +1699,34 @@ fn validate(output: ScanOutput, start: u64, end: u64) -> Result<ScanOutput, Core
             return Err(invalid_output("spans[].range is outside the chunk"));
         }
     }
+    for thread in &output.threads {
+        check_thread(thread, &in_chunk)?;
+    }
     Ok(output)
+}
+
+/// Checks a thread description: identifiers, a label for its kind, and a
+/// title inside the chunk. A thread is never its own parent.
+fn check_thread(
+    thread: &ThreadMeta,
+    in_chunk: &impl Fn(ByteRange) -> bool,
+) -> Result<(), CoreError> {
+    check_id(&thread.session_id, "threads[].sessionID")?;
+    check_id(&thread.thread_id, "threads[].threadID")?;
+    check_optional_id(
+        thread.parent_thread_id.as_deref(),
+        "threads[].parentThreadID",
+    )?;
+    if thread.parent_thread_id.as_deref() == Some(thread.thread_id.as_str()) {
+        return Err(invalid_output(
+            "threads[].parentThreadID names the thread itself",
+        ));
+    }
+    check_optional_label(thread.kind.as_deref(), "threads[].kind")?;
+    if thread.title_range.is_some_and(|range| !in_chunk(range)) {
+        return Err(invalid_output("threads[].titleRange is outside the chunk"));
+    }
+    Ok(())
 }
 
 fn check_tokens(tokens: &Tokens) -> Result<(), CoreError> {

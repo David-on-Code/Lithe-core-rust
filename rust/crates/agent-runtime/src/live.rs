@@ -678,7 +678,11 @@ fn start_checked(runtime: &Arc<Runtime>, request: StartRequest) -> Result<Value,
         runtime.live.queue.views.release(&id);
         runtime.live.lock().remove(&id);
         streams.handle.terminate();
-        let _ = streams.handle.dispose(DISPOSE_TIMEOUT);
+        if let Err(error) = streams.handle.dispose(DISPOSE_TIMEOUT) {
+            // The refusal below says why the start failed; this says what it
+            // left: a CLI that may still be running.
+            log_cleanup_failed(&request.plugin_id, &request.agent_id, &id, &error);
+        }
         return Err(refusal(
             ErrorCode::ProcessFailed,
             "agents.backendUnavailable",
@@ -927,6 +931,29 @@ fn read_output(runtime: &Arc<Runtime>, session: &Arc<LiveSession>, output: Box<d
     }
 }
 
+/// Logs that Core could not reap the CLI of a session, which may still be
+/// running. The error is redacted and carries Core's code, never the CLI's
+/// arguments or output.
+fn log_cleanup_failed(plugin: &str, agent: &str, session: &str, error: &CoreError) {
+    log(
+        "agent.session.cleanup_failed",
+        [
+            ("plugin", json!(plugin)),
+            ("agent", json!(agent)),
+            ("session", json!(session)),
+            (
+                "error",
+                json!(lithe_request_context::events::redact(&error.message)),
+            ),
+            (
+                "error_code",
+                serde_json::to_value(&error.code).expect("Core error codes encode"),
+            ),
+            ("error_domain", json!("core")),
+        ],
+    );
+}
+
 fn finish(runtime: &Arc<Runtime>, session: &Arc<LiveSession>) {
     let handle = &session.handle;
     let deadline = Instant::now() + EXIT_WAIT;
@@ -938,7 +965,15 @@ fn finish(runtime: &Arc<Runtime>, session: &Arc<LiveSession>) {
     if status.is_none() {
         handle.terminate();
     }
-    let disposed = handle.dispose(DISPOSE_TIMEOUT).is_ok();
+    // `agent.session.finished` says only that the session failed; this says
+    // what it left: a CLI that may still be running.
+    let disposed = match handle.dispose(DISPOSE_TIMEOUT) {
+        Ok(()) => true,
+        Err(error) => {
+            log_cleanup_failed(&session.plugin_id, &session.agent_id, &session.id, &error);
+            false
+        }
+    };
     let exit_code = status.or_else(|| handle.exit_status()).flatten();
     session.mark_end(EndReason::Exited, &runtime.live.queue);
     let reason = if disposed {
@@ -957,9 +992,14 @@ fn finish(runtime: &Arc<Runtime>, session: &Arc<LiveSession>) {
         if let Some(code) = exit_code {
             params["exitCode"] = json!(code);
         }
-        let _ = runtime
+        if runtime
             .link
-            .notify(&session.backend, AGENTS_DID_EXIT, params);
+            .notify(&session.backend, AGENTS_DID_EXIT, params)
+            .is_err()
+        {
+            // The backend keeps the session as running until it stops.
+            crate::interaction::failed(session, AGENTS_DID_EXIT, "agents.backendUnavailable");
+        }
     }
     let mut event = json!({ "kind": "exited", "reason": reason.token() });
     if let Some(code) = exit_code {

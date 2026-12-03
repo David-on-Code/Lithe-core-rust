@@ -3,8 +3,8 @@
 use crate::model::{ByteRange, CallRecord, Tokens};
 use crate::pricing::PriceTable;
 use crate::stats::{
-    call_speed, civil_date, rank_speed, summarize, CallSelector, CostBasis, CostTotal, GroupBy,
-    GroupKey, Speed, Summarizer, TokenTotals,
+    call_speed, civil_date, civil_date_time, rank_speed, summarize, CallSelector, CostBasis,
+    CostTotal, GroupBy, GroupKey, Speed, Summarizer, TokenTotals,
 };
 use crate::store::CallEntry;
 
@@ -287,6 +287,21 @@ fn civil_dates_cover_leap_days_and_times_before_1970() {
     // 2100 is not a leap year.
     assert_eq!(civil_date(4_107_542_400_000, 0), "2100-03-01");
     assert_eq!(civil_date(4_107_542_400_000, -1), "2100-02-28");
+}
+
+#[test]
+fn civil_times_follow_the_offset_across_midnight() {
+    assert_eq!(civil_date_time(0, 0), "1970-01-01 00:00");
+    assert_eq!(civil_date_time(-60_000, 0), "1969-12-31 23:59");
+    // 2000-01-01 00:30 UTC is 08:30 in UTC+8 and the evening before in UTC-5.
+    assert_eq!(
+        civil_date_time(946_686_600_000, 8 * 3600),
+        "2000-01-01 08:30"
+    );
+    assert_eq!(
+        civil_date_time(946_686_600_000, -5 * 3600),
+        "1999-12-31 19:30"
+    );
 }
 
 #[test]

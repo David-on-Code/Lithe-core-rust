@@ -313,7 +313,7 @@ fn agents_are_reviewed_programs() {
         programs,
         vec![
             json!({"kind": "agent", "agentID": "example", "tool": "example-agent", "form": "native", "launchFunction": "example.launch"}),
-            json!({"kind": "agent", "agentID": "example", "tool": "example-agent", "form": "terminal", "arguments": []}),
+            json!({"kind": "agent", "agentID": "example", "tool": "example-agent", "form": "terminal", "arguments": [], "resumeArguments": ["--resume", "${sessionID}"]}),
             json!({"kind": "agent", "agentID": "example", "tool": "example-agent", "form": "update", "arguments": ["update"]}),
             json!({
                 "kind": "agentConfiguration",

@@ -38,7 +38,11 @@
         "timeoutMilliseconds": 20000
       },
       "terminal": {
-        "arguments": []
+        "arguments": [],
+        "resumeArguments": [
+          "--resume",
+          "${sessionID}"
+        ]
       },
       "update": {
         "arguments": [

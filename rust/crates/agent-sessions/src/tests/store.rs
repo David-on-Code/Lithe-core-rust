@@ -11,7 +11,8 @@ use crate::ingest::ChunkLimits;
 use crate::model::ByteRange;
 use crate::store::{
     database_file_name, CallEntry, CallFilter, SearchHit, SearchQuery, SessionCounts, SessionEntry,
-    SessionFilter, SessionGroup, SessionOrder, SessionStore, SyncReport, MAX_FILTER_DIRECTORIES,
+    SessionFilter, SessionGroup, SessionOrder, SessionStore, SyncReport, ThreadEntry,
+    MAX_FILTER_DIRECTORIES,
 };
 use crate::{MAX_CHUNK_BYTES, MAX_LINE_BYTES};
 
@@ -974,6 +975,106 @@ fn listed_sessions_count_messages_and_subagents_and_name_the_main_model() {
     assert!(serialized.get("lastMessageRange").is_none());
 }
 
+fn thread_line(id: &str, fields: serde_json::Value) -> String {
+    let mut line = json!({ "type": "thread", "id": id });
+    for (name, value) in fields.as_object().expect("thread fields") {
+        line[name] = value.clone();
+    }
+    format!("{line}\n")
+}
+
+#[test]
+fn threads_merge_across_files_and_leave_with_them() {
+    let mut fixture = Fixture::new("threads");
+    let main = fixture.file("a.jsonl");
+    let child = fixture.file("b.jsonl");
+    let opening = session_line("s1", "/w", 1_000);
+    let described = thread_line(
+        "t1",
+        json!({ "kind": "reviewer", "at": 1_200, "title": true }),
+    );
+    append(
+        &main,
+        &(opening.clone()
+            + &described
+            + &thread_line("t2", json!({ "parent": "t1", "at": 1_300 }))),
+    );
+    // The child's own file says more about t1 and starts it later.
+    append(
+        &child,
+        &(use_line("s1")
+            + &thread_line(
+                "t1",
+                json!({ "kind": "other", "at": 1_250, "updated": 1_900, "title": true }),
+            )),
+    );
+    fixture.sync(&[main.clone(), child.clone()]);
+
+    let threads = fixture.store.threads(AGENT, "s1").expect("read threads");
+    let start = opening.len() as u64;
+    assert_eq!(
+        threads,
+        [
+            ThreadEntry {
+                thread_id: "t1".into(),
+                parent_thread_id: None,
+                kind: Some("reviewer".into()),
+                started_at_ms: Some(1_200),
+                updated_at_ms: Some(1_900),
+                title: Some((
+                    path_text(&main).to_owned(),
+                    ByteRange {
+                        start,
+                        end: start + described.len() as u64
+                    }
+                )),
+            },
+            ThreadEntry {
+                thread_id: "t2".into(),
+                parent_thread_id: Some("t1".into()),
+                kind: None,
+                started_at_ms: Some(1_300),
+                updated_at_ms: None,
+                title: None,
+            },
+        ]
+    );
+    assert!(fixture
+        .store
+        .threads(OTHER_AGENT, "s1")
+        .expect("read")
+        .is_empty());
+    assert!(fixture.store.threads(AGENT, "s9").expect("read").is_empty());
+    let serialized = serde_json::to_value(&threads[1]).expect("serialize a thread");
+    assert_eq!(
+        serialized,
+        json!({ "threadID": "t2", "parentThreadID": "t1", "startedAtMs": 1_300 })
+    );
+
+    // A file that leaves the list takes its threads with it.
+    fixture.sync(std::slice::from_ref(&child));
+    let threads = fixture.store.threads(AGENT, "s1").expect("read threads");
+    assert_eq!(threads.len(), 1);
+    assert_eq!(threads[0].kind.as_deref(), Some("other"));
+    assert_eq!(
+        threads[0].title.as_ref().map(|(path, _)| path.as_str()),
+        Some(path_text(&child))
+    );
+}
+
+#[test]
+fn invalid_threads_fail_their_file() {
+    let mut fixture = Fixture::new("bad threads");
+    let looped = fixture.file("a.jsonl");
+    append(
+        &looped,
+        &(session_line("s1", "/w", 1_000) + &thread_line("t1", json!({ "parent": "t1" }))),
+    );
+    let report = fixture.sync(&[looped]);
+    assert_eq!(report.files_failed, 1, "{report:?}");
+    assert!(fixture.store.threads(AGENT, "s1").expect("read").is_empty());
+}
+
 #[test]
 fn sessions_filter_under_directories_and_order_by_start() {
     let mut fixture = Fixture::new("under");
@@ -1058,6 +1159,7 @@ fn session_counts_ignore_the_page_and_group_by_directory() {
         cwd: cwd.map(str::to_string),
         count,
         updated_at_ms: Some(updated),
+        category: None,
     };
     assert_eq!(
         fixture.store.session_counts(&page).expect("count"),

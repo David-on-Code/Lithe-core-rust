@@ -1,0 +1,795 @@
+//! Actions on recorded sessions: the resume command, the Markdown export, the
+//! subagents with their usage, and the folder categories of the list. None of
+//! them may change the agent's session files.
+
+use super::*;
+
+/// The synthetic agent declaring how its terminal continues a session.
+fn resumable_manifest() -> Value {
+    let mut manifest = manifest();
+    manifest["agents"][0]["terminal"] =
+        json!({ "arguments": [], "resumeArguments": ["--resume", "${sessionID}"] });
+    manifest
+}
+
+fn configure(harness: &Harness, manifest: Value, grants: &[&str]) {
+    harness.run(
+        "agents.configure",
+        json!({ "plugins": [{ "manifest": manifest, "grantedPermissions": grants }] }),
+    );
+}
+
+/// A backend for a richer synthetic format than the shared one: messages of
+/// every role, tool calls with their details, calls in threads, and thread
+/// descriptions, which it reports only when Core asks for `threads`.
+fn session_backend(function: &str, params: &Value) -> Result<Value, AgentCallFailure> {
+    match function {
+        "sessions.scan" => Ok(scan_sessions(params)),
+        "sessions.read" => Ok(read_sessions(params)),
+        _ => Err(failure("plugin.function.unknown")),
+    }
+}
+
+fn records(lines: &[Value]) -> impl Iterator<Item = (Value, Value)> + '_ {
+    lines.iter().filter_map(|line| {
+        let offset = line["offset"].as_u64()?;
+        let length = line["length"].as_u64()?;
+        let record = serde_json::from_str::<Value>(line["text"].as_str()?).ok()?;
+        Some((record, json!({ "start": offset, "end": offset + length })))
+    })
+}
+
+fn scan_sessions(params: &Value) -> Value {
+    let lines = params["lines"].as_array().expect("scan lines");
+    let mut sessions = Vec::new();
+    let mut calls = Vec::new();
+    let mut threads = Vec::new();
+    let mut spans = Vec::new();
+    for (record, range) in records(lines) {
+        if record["span"] == true {
+            spans.push(json!({
+                "sessionID": record["session"],
+                "range": range,
+                "text": record["text"],
+            }));
+        }
+        match record["type"].as_str() {
+            Some("session") => sessions.push(json!({
+                "sessionID": record["id"],
+                "cwd": record["cwd"],
+                "startedAtMs": record["at"],
+                "updatedAtMs": record["at"],
+            })),
+            Some("user") if record["title"] == true => sessions.push(json!({
+                "sessionID": record["session"],
+                "titleRange": range,
+            })),
+            Some("call") => {
+                let mut call = json!({
+                    "key": record["key"],
+                    "sessionID": record["session"],
+                    "startedAtMs": record["at"],
+                    "model": "sample-model",
+                    "tokens": { "input": record["input"], "output": 10 },
+                    "range": range,
+                });
+                if let Some(thread) = record.get("thread") {
+                    call["threadID"] = thread.clone();
+                }
+                calls.push(call);
+            }
+            Some("thread") if params["threads"] == true => {
+                let mut thread = json!({
+                    "sessionID": record["session"],
+                    "threadID": record["id"],
+                    "startedAtMs": record["at"],
+                    "titleRange": range,
+                });
+                for field in ["kind", "parentThreadID"] {
+                    if let Some(value) = record.get(field) {
+                        thread[field] = value.clone();
+                    }
+                }
+                threads.push(thread);
+            }
+            _ => {}
+        }
+    }
+    let mut answer = json!({ "sessions": sessions, "calls": calls, "spans": spans });
+    if !threads.is_empty() {
+        answer["threads"] = json!(threads);
+    }
+    answer
+}
+
+fn read_sessions(params: &Value) -> Value {
+    let details = params["toolCalls"] == true;
+    let items: Vec<Value> = params["items"]
+        .as_array()
+        .expect("read items")
+        .iter()
+        .map(|item| {
+            let records: Vec<Value> = item["lines"]
+                .as_array()
+                .expect("item lines")
+                .iter()
+                .filter_map(|line| serde_json::from_str::<Value>(line.as_str()?).ok())
+                .collect();
+            if params["mode"] == "titles" {
+                let title = records
+                    .iter()
+                    .find_map(|record| match record["type"].as_str() {
+                        Some("user") => record["text"].as_str(),
+                        Some("thread") => record["task"].as_str(),
+                        _ => None,
+                    });
+                return json!({ "title": title });
+            }
+            let messages: Vec<Value> = records
+                .iter()
+                .filter_map(|record| {
+                    let role = match record["type"].as_str()? {
+                        "user" => "user",
+                        "assistant" => "assistant",
+                        "thought" => "thought",
+                        "tool" => "tool",
+                        _ => return None,
+                    };
+                    let mut message = json!({ "role": role, "text": record["text"] });
+                    if let Some(at) = record.get("at") {
+                        message["atMs"] = at.clone();
+                    }
+                    if let Some(id) = record.get("id").filter(|_| params["messageIDs"] == true) {
+                        message["id"] = id.clone();
+                    }
+                    if role == "tool" {
+                        message["toolName"] = record["name"].clone();
+                        if details {
+                            for field in ["toolCallID", "status", "command", "locations"] {
+                                if let Some(value) = record.get(field) {
+                                    message[field] = value.clone();
+                                }
+                            }
+                        }
+                    }
+                    Some(message)
+                })
+                .collect();
+            json!({ "messages": messages })
+        })
+        .collect();
+    json!({ "items": items })
+}
+
+/// Writes `records` as a session file of the synthetic agent and syncs it.
+fn write_records(harness: &Harness, name: &str, records: &[Value]) -> PathBuf {
+    let directory = harness.dir.path().join("home/.sample/sessions/project");
+    fs::create_dir_all(&directory).unwrap();
+    let path = directory.join(name);
+    let text: String = records.iter().map(|record| format!("{record}\n")).collect();
+    fs::write(&path, text).unwrap();
+    path
+}
+
+fn sync(harness: &Harness) {
+    let report = harness.run(
+        "agentSessions.sync",
+        json!({ "pluginID": PLUGIN, "agentID": AGENT }),
+    );
+    assert_eq!(report["filesFailed"], 0, "{report}");
+}
+
+fn session_row(harness: &Harness, session_id: &str) -> Value {
+    let answer = harness.run("agentSessions.list", json!({ "sessionID": session_id }));
+    answer["sessions"][0].clone()
+}
+
+/// Bytes and modification time of every file under `root`, by path.
+fn snapshot(root: &Path) -> BTreeMap<PathBuf, (Vec<u8>, std::time::SystemTime)> {
+    let mut files = BTreeMap::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(&directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                let modified = fs::metadata(&path).unwrap().modified().unwrap();
+                files.insert(path.clone(), (fs::read(&path).unwrap(), modified));
+            }
+        }
+    }
+    files
+}
+
+#[test]
+fn resume_follows_the_declaration_and_quotes_for_each_shell() {
+    let harness = Harness::new("resume", ALL_GRANTS);
+    configure(&harness, resumable_manifest(), ALL_GRANTS);
+    harness.link.set_answer(session_backend);
+    write_records(
+        &harness,
+        "safe.jsonl",
+        &[json!({ "type": "session", "id": "0a1b-2c.d", "cwd": "/work/my project", "at": 1_000 })],
+    );
+    write_records(
+        &harness,
+        "unsafe.jsonl",
+        &[
+            json!({ "type": "session", "id": "$(id)", "cwd": "/work/x", "at": 2_000 }),
+            json!({ "type": "session", "id": "-rf", "cwd": "/work/x", "at": 3_000 }),
+        ],
+    );
+    sync(&harness);
+    assert_eq!(session_row(&harness, "0a1b-2c.d")["resumable"], true);
+    assert_eq!(session_row(&harness, "$(id)")["resumable"], false);
+    assert_eq!(session_row(&harness, "-rf")["resumable"], false);
+
+    let tool = path_text(&harness.tool);
+    let request = |shell: &str| json!({ "agent": AGENT_KEY, "sessionID": "0a1b-2c.d", "toolPath": tool, "shell": shell });
+    let posix = harness.run("agentSessions.resume", request("posix"));
+    assert_eq!(
+        posix["arguments"],
+        json!(["--resume", "0a1b-2c.d"]),
+        "{posix}"
+    );
+    assert_eq!(posix["executable"], tool);
+    assert_eq!(posix["cwd"], "/work/my project");
+    assert_eq!(
+        (&posix["pluginID"], &posix["agentID"]),
+        (&json!(PLUGIN), &json!(AGENT))
+    );
+    // The test directory's name holds spaces, so the tool path is quoted.
+    assert_eq!(
+        posix["commandLine"],
+        format!("cd '/work/my project' && '{tool}' --resume 0a1b-2c.d")
+    );
+    let powershell = harness.run("agentSessions.resume", request("powershell"));
+    assert_eq!(
+        powershell["commandLine"],
+        format!("Set-Location -LiteralPath '/work/my project'; & '{tool}' --resume '0a1b-2c.d'")
+    );
+    let default = harness.run(
+        "agentSessions.resume",
+        json!({ "agent": AGENT_KEY, "sessionID": "0a1b-2c.d", "toolPath": tool }),
+    );
+    let host_shell = if cfg!(windows) { "powershell" } else { "posix" };
+    assert_eq!(default["shell"], host_shell);
+
+    for (session, details) in [
+        ("$(id)", "agentSessions.unsafeResume"),
+        ("-rf", "agentSessions.unsafeResume"),
+        ("missing", "agentSessions.unknownSession"),
+    ] {
+        assert_eq!(
+            harness.refused(
+                "agentSessions.resume",
+                json!({ "agent": AGENT_KEY, "sessionID": session, "toolPath": tool }),
+            ),
+            details,
+            "{session}"
+        );
+    }
+    for payload in [
+        json!({ "agent": AGENT_KEY, "sessionID": "0a1b-2c.d", "toolPath": "sample-cli" }),
+        json!({ "agent": AGENT_KEY, "sessionID": "0a1b-2c.d", "toolPath": path_text(&harness.work) }),
+    ] {
+        assert_eq!(
+            harness.refused("agentSessions.resume", payload),
+            "agentSessions.toolNotFound"
+        );
+    }
+    assert_eq!(
+        harness.refused("agentSessions.resume", request("cmd")),
+        "agents.invalidPayload"
+    );
+
+    // Continuing a session runs the agent, so it needs `agents.run`.
+    configure(
+        &harness,
+        resumable_manifest(),
+        &["agents.native", "agents.sessions.read", "backend.launch"],
+    );
+    assert_eq!(
+        harness.refused("agentSessions.resume", request("posix")),
+        "agentSessions.runNotGranted"
+    );
+
+    // An agent that declares no way to continue lists no session as
+    // resumable and refuses the command.
+    configure(&harness, manifest(), ALL_GRANTS);
+    assert_eq!(session_row(&harness, "0a1b-2c.d")["resumable"], false);
+    assert_eq!(
+        harness.refused("agentSessions.resume", request("posix")),
+        "agentSessions.noResume"
+    );
+}
+
+/// Export labels in a language other than English, so a test sees that every
+/// word of the export comes from the host.
+fn labels() -> Value {
+    json!({
+        "untitled": "未命名会话",
+        "agent": "代理",
+        "session": "会话",
+        "directory": "目录",
+        "started": "开始时间",
+        "lastActive": "最后活动",
+        "timeZone": "时区",
+        "user": "用户",
+        "assistant": "助手",
+        "tool": "工具",
+        "failed": "失败",
+        "earlierOmitted": "更早的消息未导出。",
+        "laterOmitted": "更晚的消息未导出。",
+    })
+}
+
+/// An `agentSessions.export` request for session `s1` with [`labels`] and the
+/// fields of `extra`.
+fn export_request(extra: Value) -> Value {
+    let mut request = json!({ "agent": AGENT_KEY, "sessionID": "s1", "labels": labels() });
+    for (key, value) in extra.as_object().expect("an object") {
+        request[key] = value.clone();
+    }
+    request
+}
+
+/// A conversation with every kind of message: a thought, a tool call whose
+/// result arrives later, and a user message mirrored on a later line.
+fn conversation() -> Vec<Value> {
+    vec![
+        json!({ "type": "session", "id": "s1", "cwd": "/work/project", "at": 946_684_800_000_i64 }),
+        json!({ "type": "user", "session": "s1", "id": "u1", "text": "First question", "title": true, "span": true, "at": 946_684_800_000_i64 }),
+        json!({ "type": "thought", "id": "h1", "text": "private reasoning" }),
+        json!({ "type": "assistant", "id": "a1", "text": "First answer", "at": 946_684_860_000_i64 }),
+        json!({ "type": "tool", "name": "shell", "text": "running", "toolCallID": "t1", "status": "inProgress",
+                "command": "ls -la", "locations": [{ "path": "/work/project/src" }] }),
+        json!({ "type": "tool", "name": "shell", "text": "a long listing", "toolCallID": "t1", "status": "failed" }),
+        json!({ "type": "user", "id": "u1", "text": "First question" }),
+        json!({ "type": "user", "id": "u2", "text": "Second question" }),
+        json!({ "type": "assistant", "id": "a2", "text": "Second answer" }),
+    ]
+}
+
+#[test]
+fn export_keeps_the_order_summarizes_tools_and_leaves_out_thoughts() {
+    let harness = Harness::new("export", ALL_GRANTS);
+    harness.link.set_answer(session_backend);
+    write_records(&harness, "s1.jsonl", &conversation());
+    sync(&harness);
+
+    let answer = harness.run(
+        "agentSessions.export",
+        export_request(json!({ "utcOffsetSeconds": 8 * 3600 })),
+    );
+    assert_eq!(
+        (
+            &answer["changed"],
+            &answer["truncated"],
+            &answer["messages"]
+        ),
+        (&json!(false), &json!(false), &json!(5)),
+        "{answer}"
+    );
+    let markdown = answer["markdown"].as_str().expect("markdown");
+    let expected = "# First question\n\
+        \n\
+        - 代理: Sample Agent (`dev.lithe.test.agents/sample`)\n\
+        - 会话: `s1`\n\
+        - 目录: `/work/project`\n\
+        - 开始时间: 2000-01-01 08:00\n\
+        - 最后活动: 2000-01-01 08:00\n\
+        - 时区: UTC+08:00\n\
+        \n\
+        ## 用户 · 2000-01-01 08:00\n\
+        \n\
+        First question\n\
+        \n\
+        ## 助手 · 2000-01-01 08:01\n\
+        \n\
+        First answer\n\
+        \n\
+        - 工具: `shell` `ls -la` `/work/project/src` (失败)\n\
+        \n\
+        ## 用户\n\
+        \n\
+        Second question\n\
+        \n\
+        ## 助手\n\
+        \n\
+        Second answer\n";
+    assert_eq!(markdown, expected);
+    // The page request's flags reach the plugin, so mirrors and tool
+    // details can be folded.
+    let reads = harness.link.calls_of("sessions.read");
+    assert!(reads
+        .iter()
+        .any(|read| read["messageIDs"] == true && read["toolCalls"] == true));
+
+    // Core has no words of its own: every label is required and checked.
+    let with_label = |name: &str, value: Value| {
+        let mut labels = labels();
+        labels[name] = value;
+        export_request(json!({ "labels": labels }))
+    };
+    let mut no_user = labels();
+    no_user.as_object_mut().unwrap().remove("user");
+    for payload in [
+        export_request(json!({ "maxBytes": 100 })),
+        export_request(json!({ "maxBytes": 5 * 1024 * 1024 })),
+        export_request(json!({ "utcOffsetSeconds": 15 * 3600 })),
+        json!({ "agent": AGENT_KEY, "sessionID": "s1" }),
+        export_request(json!({ "labels": null })),
+        export_request(json!({ "labels": no_user })),
+        with_label("extra", json!("多余")),
+        with_label("user", json!("")),
+        with_label("user", json!("  ")),
+        with_label("tool", json!("工具\n")),
+        with_label("failed", json!(1)),
+        with_label("assistant", json!("长".repeat(100))),
+    ] {
+        assert_eq!(
+            harness.refused("agentSessions.export", payload.clone()),
+            "agentSessions.invalidExport",
+            "{payload}"
+        );
+    }
+    assert_eq!(
+        harness.refused(
+            "agentSessions.export",
+            export_request(json!({ "sessionID": "missing" }))
+        ),
+        "agentSessions.unknownSession"
+    );
+    assert_eq!(
+        harness.refused(
+            "agentSessions.export",
+            export_request(json!({ "keep": "middle" }))
+        ),
+        "agents.invalidPayload"
+    );
+}
+
+#[test]
+fn export_keeps_whole_messages_within_its_bound_and_stops_reading() {
+    let harness = Harness::new("export-bound", ALL_GRANTS);
+    harness.link.set_answer(session_backend);
+    let mut records =
+        vec![json!({ "type": "session", "id": "s1", "cwd": "/work/project", "at": 1_000 })];
+    // About 1.2 MiB of messages, far beyond the 4 KiB asked for.
+    for index in 0..3_000 {
+        records.push(json!({
+            "type": if index % 2 == 0 { "user" } else { "assistant" },
+            "id": format!("m{index}"),
+            "text": format!("message {index:04} {}", "x".repeat(380)),
+        }));
+    }
+    write_records(&harness, "s1.jsonl", &records);
+    sync(&harness);
+
+    let start = harness.run(
+        "agentSessions.export",
+        export_request(json!({ "maxBytes": 4096 })),
+    );
+    let markdown = start["markdown"].as_str().expect("markdown");
+    assert!(markdown.len() <= 4096, "{}", markdown.len());
+    assert_eq!(start["truncated"], true);
+    // No message is marked as the title, so the host's word stands in.
+    assert!(markdown.starts_with("# 未命名会话\n"), "{markdown}");
+    assert!(markdown.contains("message 0000"));
+    assert!(!markdown.contains("message 2999"));
+    assert!(markdown.ends_with("\n*更晚的消息未导出。*\n"));
+    let kept = start["messages"].as_u64().expect("count");
+    assert!((1..20).contains(&kept), "{kept}");
+    for index in 0..kept {
+        assert!(markdown.contains(&format!("message {index:04}")), "{index}");
+    }
+    // Reading stopped after the first window instead of the whole file.
+    let lines_read: usize = harness
+        .link
+        .calls_of("sessions.read")
+        .iter()
+        .map(|read| read["items"][0]["lines"].as_array().map_or(0, Vec::len))
+        .sum();
+    assert!(lines_read < 1_000, "{lines_read}");
+
+    let end = harness.run(
+        "agentSessions.export",
+        export_request(json!({ "maxBytes": 4096, "keep": "end" })),
+    );
+    let markdown = end["markdown"].as_str().expect("markdown");
+    assert!(markdown.len() <= 4096, "{}", markdown.len());
+    assert_eq!(end["truncated"], true);
+    assert!(markdown.contains("message 2999"));
+    assert!(!markdown.contains("message 0000"));
+    assert!(markdown.contains("\n*更早的消息未导出。*\n"));
+    // The kept messages are the last ones, still in file order.
+    let at_2998 = markdown.find("message 2998").expect("message 2998");
+    let at_2999 = markdown.find("message 2999").expect("message 2999");
+    assert!(at_2998 < at_2999);
+}
+
+#[test]
+fn subagents_join_the_plugin_threads_with_their_calls() {
+    let harness = Harness::new("subagents", ALL_GRANTS);
+    harness.link.set_answer(session_backend);
+    write_records(
+        &harness,
+        "s1.jsonl",
+        &[
+            json!({ "type": "session", "id": "s1", "cwd": "/work/project", "at": 1_000 }),
+            json!({ "type": "call", "session": "s1", "key": "main", "at": 1_100, "input": 1 }),
+            json!({ "type": "thread", "session": "s1", "id": "t1", "kind": "reviewer", "task": "Check the diff", "at": 1_200 }),
+            json!({ "type": "call", "session": "s1", "key": "c1", "thread": "t1", "at": 1_300, "input": 100 }),
+            json!({ "type": "call", "session": "s1", "key": "c2", "thread": "t1", "at": 1_400, "input": 50 }),
+            json!({ "type": "call", "session": "s1", "key": "c3", "thread": "t2", "at": 1_250, "input": 7 }),
+            json!({ "type": "thread", "session": "s1", "id": "t3", "parentThreadID": "t1", "task": "Look deeper", "at": 1_500 }),
+        ],
+    );
+    sync(&harness);
+    assert!(harness
+        .link
+        .calls_of("sessions.scan")
+        .iter()
+        .all(|scan| scan["threads"] == true));
+
+    let answer = harness.run(
+        "agentSessions.subagents",
+        json!({ "agent": AGENT_KEY, "sessionID": "s1" }),
+    );
+    assert_eq!(answer["subagentsTruncated"], false, "{answer}");
+    let subagents = answer["subagents"].as_array().expect("subagents");
+    let ids: Vec<&str> = subagents
+        .iter()
+        .map(|subagent| subagent["threadID"].as_str().unwrap())
+        .collect();
+    // Earliest first: t1 started at 1200, t2's first call at 1250, t3 at 1500.
+    assert_eq!(ids, ["t1", "t2", "t3"], "{answer}");
+
+    let reviewer = &subagents[0];
+    assert_eq!(reviewer["kind"], "reviewer");
+    assert_eq!(reviewer["title"], "Check the diff");
+    assert_eq!(reviewer["startedAtMs"], 1_200);
+    assert_eq!(reviewer["usage"]["calls"], 2);
+    assert_eq!(reviewer["usage"]["tokens"]["input"], 150);
+    assert!(reviewer["usage"].get("key").is_none());
+    let keys: Vec<&str> = reviewer["calls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["call"]["key"].as_str().unwrap())
+        .collect();
+    assert_eq!(keys, ["c1", "c2"]);
+    assert_eq!(reviewer["callsTruncated"], false);
+
+    // A thread only calls name has no description, only its usage.
+    let unnamed = &subagents[1];
+    assert!(unnamed.get("kind").is_none() && unnamed.get("title").is_none());
+    assert_eq!(unnamed["usage"]["calls"], 1);
+
+    let nested = &subagents[2];
+    assert_eq!(nested["parentThreadID"], "t1");
+    assert_eq!(nested["title"], "Look deeper");
+    assert!(nested.get("usage").is_none());
+    assert_eq!(nested["calls"], json!([]));
+
+    assert_eq!(
+        harness.refused(
+            "agentSessions.subagents",
+            json!({ "agent": AGENT_KEY, "sessionID": "missing" })
+        ),
+        "agentSessions.unknownSession"
+    );
+}
+
+#[test]
+fn subagents_are_empty_when_the_plugin_reports_none() {
+    let harness = Harness::new("no-subagents", ALL_GRANTS);
+    let now = crate::now_ms();
+    write_session_file(&harness, now);
+    sync(&harness);
+    let answer = harness.run(
+        "agentSessions.subagents",
+        json!({ "agent": AGENT_KEY, "sessionID": "s1" }),
+    );
+    assert_eq!(
+        answer,
+        json!({ "subagents": [], "subagentsTruncated": false })
+    );
+}
+
+#[test]
+fn listed_groups_mark_root_temporary_and_hidden_folders() {
+    let harness = Harness::new("categories", ALL_GRANTS);
+    harness.link.set_answer(session_backend);
+    // The test directory is itself temporary, so the user's home is one
+    // outside it; the files are found through the other session root.
+    let (home, hidden) = if cfg!(windows) {
+        ("C:\\Users\\me", "C:\\Users\\me\\.agent\\run")
+    } else {
+        ("/Users/me", "/Users/me/.agent/run")
+    };
+    harness.run(
+        "agentSessions.configure",
+        json!({
+            "cacheDirectory": path_text(&harness.dir.path().join("cache")),
+            "userHome": home,
+            "environment": { "SAMPLE_HOME": path_text(&harness.dir.path().join("home").join(".sample")) },
+        }),
+    );
+    write_records(
+        &harness,
+        "s.jsonl",
+        &[
+            json!({ "type": "session", "id": "a", "cwd": "/work/project", "at": 4_000 }),
+            json!({ "type": "session", "id": "b", "cwd": "/tmp/scratch", "at": 3_000 }),
+            json!({ "type": "session", "id": "c", "cwd": "/", "at": 2_000 }),
+            json!({ "type": "session", "id": "d", "cwd": hidden, "at": 1_000 }),
+            json!({ "type": "session", "id": "e", "cwd": "C:\\Users\\Me\\AppData\\Local\\Temp\\x", "at": 500 }),
+        ],
+    );
+    sync(&harness);
+    let answer = harness.run("agentSessions.list", json!({ "counts": true }));
+    let categories: Vec<(String, Value)> = answer["groups"]
+        .as_array()
+        .expect("groups")
+        .iter()
+        .map(|group| {
+            (
+                group["cwd"].as_str().unwrap().to_owned(),
+                group.get("category").cloned().unwrap_or(Value::Null),
+            )
+        })
+        .collect();
+    assert_eq!(
+        categories,
+        [
+            ("/work/project".to_owned(), Value::Null),
+            ("/tmp/scratch".to_owned(), json!("temporary")),
+            ("/".to_owned(), json!("root")),
+            (hidden.to_owned(), json!("hidden")),
+            (
+                "C:\\Users\\Me\\AppData\\Local\\Temp\\x".to_owned(),
+                json!("temporary")
+            ),
+        ]
+    );
+}
+
+#[test]
+fn session_actions_never_change_the_session_files() {
+    let harness = Harness::new("read-only", ALL_GRANTS);
+    configure(&harness, resumable_manifest(), ALL_GRANTS);
+    harness.link.set_answer(session_backend);
+    let mut records = conversation();
+    records.push(
+        json!({ "type": "thread", "session": "s1", "id": "t1", "task": "Sub task", "at": 1 }),
+    );
+    records.push(json!({ "type": "call", "session": "s1", "key": "c1", "thread": "t1", "at": 2, "input": 3 }));
+    write_records(&harness, "s1.jsonl", &records);
+    let sessions = harness.dir.path().join("home").join(".sample");
+    let before = snapshot(&sessions);
+    sync(&harness);
+
+    let tool = path_text(&harness.tool);
+    harness.run(
+        "agentSessions.list",
+        json!({ "counts": true, "titles": true }),
+    );
+    harness.run(
+        "agentSessions.resume",
+        json!({ "agent": AGENT_KEY, "sessionID": "s1", "toolPath": tool }),
+    );
+    for keep in ["start", "end"] {
+        harness.run(
+            "agentSessions.export",
+            export_request(json!({ "keep": keep, "maxBytes": 4096 })),
+        );
+    }
+    harness.run(
+        "agentSessions.subagents",
+        json!({ "agent": AGENT_KEY, "sessionID": "s1" }),
+    );
+    let found = harness.run(
+        "agentSessions.search",
+        json!({ "text": "question", "snippets": true }),
+    );
+    assert_eq!(found["hits"][0]["snippet"], "First question", "{found}");
+    assert_eq!(snapshot(&sessions), before);
+}
+
+#[test]
+fn search_hits_carry_snippets_with_the_words_marked_when_asked() {
+    let harness = Harness::new("snippets", ALL_GRANTS);
+    harness.link.set_answer(session_backend);
+    // Larger than a snippet may read: the hit stays, without a snippet.
+    let huge = format!("connect 数据库 {}", "z ".repeat(150 * 1024));
+    write_records(
+        &harness,
+        "s1.jsonl",
+        &[
+            json!({ "type": "session", "id": "s1", "cwd": "/work/project", "at": 1_000 }),
+            json!({ "type": "user", "session": "s1", "span": true, "text": "Please Connect the 数据库 now" }),
+            json!({ "type": "assistant", "session": "s1", "span": true, "text": huge }),
+        ],
+    );
+    sync(&harness);
+
+    let plain = harness.run("agentSessions.search", json!({ "text": "CONNECT 数据库" }));
+    assert_eq!(plain["hits"].as_array().map(Vec::len), Some(2), "{plain}");
+    assert!(plain["hits"][0].get("snippet").is_none());
+    assert!(harness.link.calls_of("sessions.read").is_empty());
+
+    let answer = harness.run(
+        "agentSessions.search",
+        json!({ "text": "CONNECT 数据库", "snippets": true }),
+    );
+    let hits = answer["hits"].as_array().expect("hits");
+    let small = hits
+        .iter()
+        .find(|hit| hit["range"]["end"].as_u64() < Some(1_000))
+        .expect("the short hit");
+    assert_eq!(small["snippet"], "Please Connect the 数据库 now");
+    // UTF-8 byte offsets: "Connect", then the three CJK characters, three
+    // bytes each.
+    assert_eq!(small["snippetMatches"], json!([[7, 14], [19, 28]]));
+    let large = hits
+        .iter()
+        .find(|hit| hit["range"]["end"].as_u64() > Some(1_000))
+        .expect("the long hit");
+    assert!(large.get("snippet").is_none() && large.get("snippetMatches").is_none());
+    // Only the short hit was read.
+    let reads = harness.link.calls_of("sessions.read");
+    assert_eq!(reads.len(), 1);
+    assert_eq!(reads[0]["items"].as_array().map(Vec::len), Some(1));
+}
+
+#[test]
+fn session_commands_refuse_an_agent_no_plugin_declares_with_one_code() {
+    let harness = Harness::new("unknown-agent", ALL_GRANTS);
+    harness.link.set_answer(session_backend);
+    write_records(&harness, "s1.jsonl", &conversation());
+    sync(&harness);
+    let tool = path_text(&harness.tool);
+    // A key that does not split and one no plugin declares refuse alike.
+    for agent in ["no-slash", "dev.lithe.test.agents/missing"] {
+        for (command, payload) in [
+            (
+                "agentSessions.read",
+                json!({ "agent": agent, "path": "/work/s1.jsonl", "range": { "start": 0, "end": 1 } }),
+            ),
+            (
+                "agentSessions.page",
+                json!({ "agent": agent, "path": "/work/s1.jsonl", "size": 10, "generation": 1, "cursor": 0, "direction": "after" }),
+            ),
+            (
+                "agentSessions.resume",
+                json!({ "agent": agent, "sessionID": "s1", "toolPath": tool }),
+            ),
+            (
+                "agentSessions.export",
+                json!({ "agent": agent, "sessionID": "s1", "labels": labels() }),
+            ),
+            (
+                "agentSessions.subagents",
+                json!({ "agent": agent, "sessionID": "s1" }),
+            ),
+        ] {
+            let error = harness
+                .runtime
+                .execute(command, payload)
+                .expect_err(command);
+            assert_eq!(
+                error.details.as_deref(),
+                Some("agentSessions.unknownAgent"),
+                "{command} {agent}"
+            );
+            assert!(
+                matches!(error.code, ErrorCode::EntryNotFound),
+                "{command} {agent}: {:?}",
+                error.code
+            );
+        }
+    }
+}
