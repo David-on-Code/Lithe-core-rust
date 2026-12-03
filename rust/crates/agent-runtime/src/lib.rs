@@ -134,7 +134,7 @@ impl Runtime {
             "agentLibrary.removeSkill" => self.library.remove_skill(self, payload),
             "agentProviders.read" => self.library.read_providers(self, payload),
             "agentProviders.apply" => self.library.apply_providers(self, payload),
-            "agentProviders.restore" => self.library.restore_providers(self, payload),
+            "agentProviders.restore" => self.library.restore_backup(self, payload),
             _ => Err(CoreError::new(
                 ErrorCode::NotSupported,
                 format!("Unknown agent command {command}."),

@@ -56,7 +56,7 @@ Core 区分三种输入：默认 `send` 在空闲且队列为空时开始新轮�
 - CLI 自己装的内容（比如 CLI 插件带来的 MCP 服务器、Hooks 和技能）标为 `origin: "agent"`，宿主只显示、不改。
 - 宿主按插件声明的 `displayName` 和 `icon` 显示每个 Agent，不按名字特殊处理。
 
-所有改动都只能由用户的操作发起；Core 只读写声明的路径；插件没有获得 `agents.configuration` 授权时，它的 Agent 以 `mayConfigure: false` 列出，Core 什么都不读、不改。命令见 Rust Core API 的 `agentLibrary.*`。
+所有改动都只能由用户的操作发起；Core 只读写声明的路径；插件没有获得 `agents.configuration` 授权时，它的 Agent 以 `mayConfigure: false` 列出，Core 什么都不读、不改。Core 替换指令文件或配置文件之前都先备份，见下面的“修改前备份与恢复”。命令见 Rust Core API 的 `agentLibrary.*`。
 
 `agentLibrary.read` 可以带可选参数 `query`（名称、描述等文字，忽略大小写）、`agent` 加 `presence`（`present` 或 `missing`，两者一起给）和 `sort`（`name` 或 `agentCount`）。不带参数时结果和以前完全一样；带了参数，资源库本身仍完整返回（`save` 要整份替换），另加 `matches`，按顺序列出留下的 MCP 服务器名、Hook `id` 和技能名。
 
@@ -71,9 +71,19 @@ Core 区分三种输入：默认 `send` 在空闲且队列为空时开始新轮�
 - 插件不得读取 CLI 的凭据文件（如 `auth.json`、`.credentials.json`）和系统钥匙串，账号标签只来自不含凭据的设置或 CLI 命令。
 - 被环境变量覆盖的当前模型、供应商或配置档改文件不会生效，Core 以 `agentProviders.overridden` 拒绝；CLI 内置的供应商只显示，不能改或删。
 - **由 Lithe 保存供应商列表**：配置里只能放一个自定义端点的 CLI，插件声明 `listKeptBy: "lithe"`。Core 把用户保存的供应商 `{id, name, baseUrl, protocol?, model?}` 和“插件是否存了密钥”记在资源库目录的 `saved-providers.json`（仅所有者可读写，不含密钥）；密钥由插件用 `lithe/host/credentials/set|get|delete`（`credentials.store` 权限）存在自己的命名空间。读取时正在用的自定义供应商按 `baseUrl` 对上已保存的供应商，没在用的已保存供应商以 `origin: "lithe"` 追加。重复的 ID 是 `agentProviders.providerExists`，重复的端点是 `agentProviders.endpointExists`，删正在用的供应商是 `agentProviders.activeProvider`。Core 先存列表再调用插件，插件失败就把列表恢复原样。
-- **备份与恢复**：`apply` 替换文件前，Core 把它备份到资源库目录的 `backups/` 下（目录 `0700`、文件 `0600`），保留 Lithe 第一次修改前的原样和最近 20 份历史；备份不成功就不改文件（`agentProviders.backupFailed`）。备份是原配置的逐字节副本，可能含密钥，只存在本机 Lithe 数据目录，不进日志、不发给插件或宿主。`agentProviders.restore {agent, discardLaterChanges?}` 只接受用户发起的请求，把文件放回原样；没有备份是 `agentProviders.noBackup`，Lithe 最后一次写入后文件又被改过、且没给 `discardLaterChanges: true` 是 `agentProviders.changedSinceApply`，写不回去是 `agentProviders.restoreFailed`。读取在有备份时带 `backup: {savedAtMs, modifiedSince}`。
+- **备份与恢复**：`apply` 替换文件前先备份，和资源库的改动共用同一份备份，见下面的“修改前备份与恢复”。
 
 命令是 `agentProviders.read {agent?}`、`agentProviders.apply {agent, change}` 和 `agentProviders.restore {agent, discardLaterChanges?}`，字段、拒绝码和完整示例见[契约](../../contract/v1/README.md#models-and-providers)。
+
+### 修改前备份与恢复
+
+Core 替换 Agent 的任何一个文件之前，都先把它备份到资源库目录的 `backups/` 下（目录 `0700`、文件 `0600`），不管是哪条命令改的：`agentProviders.apply` 改的声明文件、`agentLibrary.apply` 为 MCP 服务器和 Hooks 改的声明文件、`agentLibrary.apply` 整份写入的指令文件（包括用户确认 `replace: true` 覆盖非 Lithe 内容的那一次）。技能的符号链接不覆盖、不删除 Agent 自己的内容，不备份，恢复时也不动。备份不成功就不改文件，两条命令都以 `agentProviders.backupFailed` 拒绝。
+
+- **一个文件一份基线**：基线是“自上次恢复以来 Lithe 第一次修改前的原样”（或“原来不存在”），无论资源库还是供应商先改到这个文件，都只存这一次，之后的修改不会替换它；例如 CLI 把 MCP 服务器和模型供应商放在同一个文件里时也是如此。另外保留 Lithe 最后一次写入内容的 SHA-256 和最近 20 份历史。备份是逐字节副本，可能含密钥，只存在本机 Lithe 数据目录，不进日志、不发给插件或宿主。
+- **状态**：有备份时，`agentLibrary.read` 的每个 Agent 和 `agentProviders.read`（只列声明了 `providers` 的 Agent）都带同一个 `backup: {savedAtMs, modifiedSince}`：最早基线的保存时间，以及备份过的文件现在是否和 Lithe 最后写入的不一样（文件不见了或读不出也算改过）。
+- **恢复**：`agentProviders.restore {agent, discardLaterChanges?}` 只接受用户发起的请求，接受任何声明了 `configuration` 且已授权的 Agent，不要求声明 `providers`。它把备份过的每个文件放回基线，原来不存在的就删掉；没有备份是 `agentProviders.noBackup`，Lithe 最后一次写入后文件又被改过、且没给 `discardLaterChanges: true` 是 `agentProviders.changedSinceApply`（都不写任何文件），写不回去是 `agentProviders.restoreFailed`。
+- **恢复后状态与磁盘一致**：放回指令文件之前，Core 先忘掉“最后写入的指令内容哈希”，所以恢复后 `instructions.state` 只按文件实际内容显示、不会是 `written`，再写入资源库的指令要重新确认 `replace: true`。MCP 服务器和 Hooks 的状态按恢复后的文件读取。资源库本身（包括 Agent 是否跟随资源库指令）、Lithe 保存的供应商列表和插件保存的密钥都不变。
+- 资源库改动的备份、`agentLibrary.read` 的 `backup` 和不声明 `providers` 的 Agent 的恢复是 `agents` 0 内的补充。旧 Core 只备份 `agentProviders.apply` 的改动，`agentLibrary.read` 不带 `backup`，对没有 `providers` 的 Agent 的 `agentProviders.restore` 以 `agentProviders.notDeclared` 拒绝。详见[契约](../../contract/v1/README.md#backups-and-restore)。
 
 ### 契约章节
 
@@ -87,6 +97,7 @@ Core 区分三种输入：默认 `send` 在空闲且队列为空时开始新轮�
 | [Session records](../../contract/v1/README.md#session-records) | 会话来源、`scan` 与 `read` 函数、汇总和拒绝码 |
 | [Agent configuration](../../contract/v1/README.md#agent-configuration) | `configuration` 声明、资源库的存储、命令和筛选、`read` 与 `edit` 函数、限制和拒绝码 |
 | [Models and providers](../../contract/v1/README.md#models-and-providers) | `configuration.providers`、`agentProviders.*` 命令、快照与修改、隐私规则和拒绝码 |
+| [Backups and restore](../../contract/v1/README.md#backups-and-restore) | 资源库和供应商修改前的备份、`backup` 状态、`agentProviders.restore` 与拒绝码 |
 | [Privacy and logging](../../contract/v1/README.md#privacy-and-logging) | 日志只记 ID 和元数据，不读凭据文件 |
 | [Limits of version 0](../../contract/v1/README.md#limits-of-version-0) | 不运行 ACP 客户端，只在可信本地工作区运行 |
 | [Rust Core API：Commands](https://github.com/Lithe-IDEA/Lithe-core-rust/blob/main/rust/contracts/rust-core-api.md#commands) | `agents.*`、`agentSessions.*`、`agentLibrary.*` 与 `agentProviders.*` 命令（Rust Core API 文档） |
@@ -174,7 +185,7 @@ The host's agent library keeps one copy of instructions, skills, MCP servers and
 - What the CLI installed itself, such as the MCP servers, hooks and skills a CLI plugin brings, has `origin: "agent"`; the host shows it and never changes it.
 - The host shows each agent by the `displayName` and `icon` its plugin declares and never special-cases agents by name.
 
-Every change comes only from a user action. Core reads and writes only the declared paths. An agent whose plugin is not granted `agents.configuration` is listed with `mayConfigure: false`, and Core reads and changes nothing of it. The commands are the `agentLibrary.*` commands of the Rust Core API.
+Every change comes only from a user action. Core reads and writes only the declared paths. An agent whose plugin is not granted `agents.configuration` is listed with `mayConfigure: false`, and Core reads and changes nothing of it. Core backs up an instruction or configuration file before replacing it; see "Backups before a change, and restore" below. The commands are the `agentLibrary.*` commands of the Rust Core API.
 
 `agentLibrary.read` takes optional `query` (text in a name, description and so on, ignoring case), `agent` with `presence` (`present` or `missing`, given together) and `sort` (`name` or `agentCount`). Without them the answer is exactly as before; with them the library still comes whole, since `save` replaces all of it, and `matches` lists the kept MCP server names, hook `id`s and skill names in order.
 
@@ -189,9 +200,19 @@ An agent whose `configuration` also declares `providers: {read, edit?, operation
 - Plugins never read the CLI's credential files (such as `auth.json` or `.credentials.json`) or the system keychain; the account label comes only from settings or CLI commands that carry no credentials.
 - A current model, provider or profile an environment variable sets would not change by editing the file, so Core refuses it with `agentProviders.overridden`; providers built into the CLI are shown, never changed or removed.
 - **Providers Lithe keeps**: a plugin for a CLI whose configuration holds one custom endpoint declares `listKeptBy: "lithe"`. Core keeps the providers the user saved, `{id, name, baseUrl, protocol?, model?}` and whether the plugin stored a key, in `saved-providers.json` in the library directory (owner-only, never a key); the plugin keeps each key in its own namespace with `lithe/host/credentials/set|get|delete` (the `credentials.store` permission). A read matches the custom provider in use to a saved one by `baseUrl` and appends the saved providers not in use with `origin: "lithe"`. A taken ID is `agentProviders.providerExists`, a taken endpoint `agentProviders.endpointExists`, and removing the provider in use `agentProviders.activeProvider`. Core saves the list before calling the plugin and puts it back when the plugin fails.
-- **Backups and restore**: before `apply` replaces a file, Core backs it up under `backups/` in the library directory (directories `0700`, files `0600`), keeping the file as it was before Lithe's first change and the newest 20 earlier contents; when it cannot, the file is not changed (`agentProviders.backupFailed`). A backup is a byte-for-byte copy of the configuration and may hold keys; it stays in the local Lithe data directory and never goes into a log, a plugin or the host. `agentProviders.restore {agent, discardLaterChanges?}` accepts only a request the user started and puts the files back; no backup is `agentProviders.noBackup`, a file changed after Lithe's last write without `discardLaterChanges: true` is `agentProviders.changedSinceApply`, and a restore that cannot be written is `agentProviders.restoreFailed`. A read carries `backup: {savedAtMs, modifiedSince}` while a backup exists.
+- **Backups and restore**: `apply` backs a file up before replacing it, in the same backup the library's changes use; see "Backups before a change, and restore" below.
 
 The commands are `agentProviders.read {agent?}`, `agentProviders.apply {agent, change}` and `agentProviders.restore {agent, discardLaterChanges?}`; fields, refusal codes and a full example are in the [contract](../../contract/v1/README.md#models-and-providers).
+
+### Backups before a change, and restore
+
+Before Core replaces any of an agent's files, it backs the file up under `backups/` in the library directory (directories `0700`, files `0600`), whichever command replaces it: a declared file `agentProviders.apply` changes, a declared file `agentLibrary.apply` changes for an MCP server or hook, and the instruction file `agentLibrary.apply` writes, including the write over text Lithe did not write that the user confirmed with `replace: true`. A skill link replaces and removes nothing of the agent's own, so it is not backed up, and a restore leaves it as it is. When the backup cannot be kept, the file is not changed and either command refuses with `agentProviders.backupFailed`.
+
+- **One baseline per file**: the baseline is the file as it was before Lithe's first change since the last restore, or that it did not exist. Whether the library or a providers change reaches the file first, it is kept once and later changes never replace it, also when a CLI keeps its MCP servers and model providers in one file. Core also keeps the SHA-256 of what Lithe last wrote and the newest 20 earlier contents. A backup is a byte-for-byte copy and may hold keys; it stays in the local Lithe data directory and never goes into a log, a plugin or the host.
+- **Status**: while a backup exists, each agent of `agentLibrary.read`, and of `agentProviders.read` for an agent that declares `providers`, carries the same `backup: {savedAtMs, modifiedSince}`: when the oldest baseline was kept, and whether a backed-up file now differs from what Lithe last wrote (a file that is gone or cannot be read counts as changed).
+- **Restore**: `agentProviders.restore {agent, discardLaterChanges?}` accepts only a request the user started, for any agent that declares `configuration` and whose plugin is granted, with or without `providers`. It puts each backed-up file back as its baseline, removing a file that did not exist. No backup is `agentProviders.noBackup`, a file changed after Lithe's last write without `discardLaterChanges: true` is `agentProviders.changedSinceApply` (neither writes anything), and a restore that cannot be written is `agentProviders.restoreFailed`.
+- **State follows the disk after a restore**: before it puts the instruction file back, Core forgets the digest of what it last wrote there, so `instructions.state` then follows what the file holds and is never `written`, and writing the library's instructions over the restored text needs `replace: true` again. MCP servers and hooks are read from the restored files. The library itself (including whether an agent follows its instructions), the providers Lithe keeps and the keys a plugin keeps do not change.
+- The backups of library changes, `backup` in `agentLibrary.read` and restoring an agent without `providers` were added within `agents` 0. An older Core backs up only what `agentProviders.apply` replaces, gives no `backup` in `agentLibrary.read`, and refuses `agentProviders.restore` for an agent without `providers` with `agentProviders.notDeclared`. See the [contract](../../contract/v1/README.md#backups-and-restore).
 
 ### Contract sections
 
@@ -205,6 +226,7 @@ The commands are `agentProviders.read {agent?}`, `agentProviders.apply {agent, c
 | [Session records](../../contract/v1/README.md#session-records) | Session sources, the `scan` and `read` functions, totals, and refusal codes |
 | [Agent configuration](../../contract/v1/README.md#agent-configuration) | The `configuration` declaration, the library's storage, commands and filters, the `read` and `edit` functions, limits, and refusal codes |
 | [Models and providers](../../contract/v1/README.md#models-and-providers) | `configuration.providers`, the `agentProviders.*` commands, snapshots and changes, privacy rules, and refusal codes |
+| [Backups and restore](../../contract/v1/README.md#backups-and-restore) | Backups before library and providers changes, the `backup` status, `agentProviders.restore` and its refusal codes |
 | [Privacy and logging](../../contract/v1/README.md#privacy-and-logging) | Logs carry only IDs and metadata; no credential file is read |
 | [Limits of version 0](../../contract/v1/README.md#limits-of-version-0) | No ACP client; trusted local workspaces only |
 | [Rust Core API: Commands](https://github.com/Lithe-IDEA/Lithe-core-rust/blob/main/rust/contracts/rust-core-api.md#commands) | The `agents.*`, `agentSessions.*`, `agentLibrary.*`, and `agentProviders.*` commands (Rust Core API document) |

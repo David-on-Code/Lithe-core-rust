@@ -154,10 +154,17 @@ struct LibraryTest {
 
 impl LibraryTest {
     fn new(name: &str, grants: &[&str]) -> Self {
+        Self::with_manifest(name, grants, configuration_manifest())
+    }
+
+    /// The harness with `manifest` in place of the configuration plugin's;
+    /// a manifest that also declares providers gets the minimal
+    /// `providers.read` and `providers.edit` of the `backups` tests.
+    fn with_manifest(name: &str, grants: &[&str], manifest: Value) -> Self {
         let harness = Harness::new(name, ALL_GRANTS);
         harness.run(
             "agents.configure",
-            json!({ "plugins": [{ "manifest": configuration_manifest(), "grantedPermissions": grants }] }),
+            json!({ "plugins": [{ "manifest": manifest, "grantedPermissions": grants }] }),
         );
         let home = harness.dir.path().join("home");
         let library = harness.dir.path().join("library");
@@ -175,6 +182,8 @@ impl LibraryTest {
                     let edit = current.lock().unwrap().clone();
                     configuration_edit(params, &edit)
                 }
+                "providers.read" => backups::model_read(params),
+                "providers.edit" => backups::model_edit(params),
                 other => sample_backend(other, params),
             });
         fs::create_dir_all(home.join(".sample")).unwrap();
@@ -761,3 +770,5 @@ fn malformed_requests_and_a_damaged_library_file_are_refused_each_with_its_own_c
         "agentLibrary.invalidLibraryFile"
     );
 }
+
+mod backups;
