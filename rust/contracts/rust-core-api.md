@@ -1095,8 +1095,11 @@ the folder inside them, so a chain takes one level whatever its length. The head
 ignored. A selection or `top` on a
 folder of a chain goes to the chain's row, and `selectionMoved` says so. A folder
 not listed yet ends a chain, so hosts list the row's folder when its head opens.
-Without `compact`, `folder` and `listed` are ignored and `heads` and `depths` are
-absent.
+A folder with `alone: true` keeps a row of its own: it shares its row with no
+folder above or inside it, so hosts set it on folders whose row shows something
+of their own, such as a module root or a marked source root, as IntelliJ IDEA
+keeps them out of compact chains. Without `compact`, `folder`, `listed` and
+`alone` are ignored and `heads` and `depths` are absent.
 
 `workspace.repositories.repositories` is ordered with the containing workspace
 repository first when present, then repositories under the opened workspace by
