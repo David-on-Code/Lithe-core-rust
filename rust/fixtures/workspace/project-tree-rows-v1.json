@@ -1,5 +1,5 @@
 {
-  "description": "workspace.projectTree.rows: the rows of the project tree from the nodes the host loaded, in preorder with their depth and whether each folder is open, and the selection kept on a row that shows. rows are positions in nodes; topRow is the row of the node named by top while it shows. Hosts list folders, keep focus, scrolling and painting, and ask once per change of shape, never per paint. With compact, a listed folder other than the root that holds nothing but one folder shares the row of that folder; heads gives each row's first folder, which decides whether the row is open, and a selection or top on a folder of a chain goes to the chain's row.",
+  "description": "workspace.projectTree.rows: the rows of the project tree from the nodes the host loaded, in preorder with their depth and whether each folder is open, and the selection kept on a row that shows. rows are positions in nodes; topRow is the row of the node named by top while it shows. Hosts list folders, keep focus, scrolling and painting, and ask once per change of shape, never per paint. With compact, a listed folder other than the root that holds nothing but one folder shares the row of that folder; heads gives each row's first folder, which decides whether the row is open, depths how deep each row is indented, and a selection or top on a folder of a chain goes to the chain's row.",
   "cases": [
     {
       "name": "a row shows when every folder above it is open",
@@ -457,6 +457,13 @@
           4,
           5,
           6
+        ],
+        "depths": [
+          0,
+          1,
+          2,
+          2,
+          1
         ]
       }
     },
@@ -527,6 +534,11 @@
           0,
           1,
           6
+        ],
+        "depths": [
+          0,
+          1,
+          1
         ]
       }
     },
@@ -571,6 +583,91 @@
         "heads": [
           0,
           1
+        ],
+        "depths": [
+          0,
+          1
+        ]
+      }
+    },
+    {
+      "name": "a chain in the row of another chain is indented one level more, whatever the length of either",
+      "request": {
+        "nodes": [
+          {
+            "path": "",
+            "depth": 0,
+            "open": true,
+            "folder": true,
+            "listed": true
+          },
+          {
+            "path": "a",
+            "depth": 1,
+            "open": true,
+            "folder": true,
+            "listed": true
+          },
+          {
+            "path": "a/b",
+            "depth": 2,
+            "open": true,
+            "folder": true,
+            "listed": true
+          },
+          {
+            "path": "a/b/c",
+            "depth": 3,
+            "open": true,
+            "folder": true,
+            "listed": true
+          },
+          {
+            "path": "a/b/c/d",
+            "depth": 4,
+            "open": true,
+            "folder": true,
+            "listed": true
+          },
+          {
+            "path": "a/b/c/d/y.txt",
+            "depth": 5
+          },
+          {
+            "path": "a/b/x.txt",
+            "depth": 3
+          }
+        ],
+        "compact": true
+      },
+      "response": {
+        "rows": [
+          0,
+          2,
+          4,
+          5,
+          6
+        ],
+        "selection": {
+          "selected": null,
+          "marked": []
+        },
+        "selectionMoved": false,
+        "topRow": null,
+        "targets": [],
+        "heads": [
+          0,
+          1,
+          3,
+          5,
+          6
+        ],
+        "depths": [
+          0,
+          1,
+          2,
+          3,
+          2
         ]
       }
     },
@@ -623,6 +720,12 @@
           1,
           2,
           3
+        ],
+        "depths": [
+          0,
+          1,
+          2,
+          2
         ]
       }
     },

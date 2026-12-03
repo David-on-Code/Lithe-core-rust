@@ -1063,7 +1063,7 @@ shows the difference between an unloaded child in its parent's listing and the e
 `children` array returned when that same directory is listed directly.
 
 `workspace.projectTree.rows` accepts `{ nodes, selection?, top?, compact? }` and returns
-`{ rows, selection, selectionMoved, topRow, targets, heads? }`. `nodes` are the project tree
+`{ rows, selection, selectionMoved, topRow, targets, heads?, depths? }`. `nodes` are the project tree
 nodes the host loaded with `workspace.listDirectories`, in preorder, each
 `{ path, depth, open? }`: the first is the root `{ path: "", depth: 0 }`, and every
 other node is one name inside the nearest node above it at one less depth; `open`
@@ -1088,11 +1088,15 @@ With `compact: true`, nodes may also say `folder: true` (the node is a folder) a
 root whose only loaded child is a folder shares that folder's row, as IntelliJ IDEA
 and VS Code compact folder chains. The chain's last folder is the row, and the
 response adds `heads`, one per row: the position of the chain's first folder (the
-row itself when it heads no chain). The head's `open` decides whether the row is
-open; the `open` of the folders after it is ignored. A selection or `top` on a
+row itself when it heads no chain), and `depths`, one per row: how deep the row is
+indented, its node's `depth` less the folders above it that share their row with
+the folder inside them, so a chain takes one level whatever its length. The head's
+`open` decides whether the row is open; the `open` of the folders after it is
+ignored. A selection or `top` on a
 folder of a chain goes to the chain's row, and `selectionMoved` says so. A folder
 not listed yet ends a chain, so hosts list the row's folder when its head opens.
-Without `compact`, `folder` and `listed` are ignored and `heads` is absent.
+Without `compact`, `folder` and `listed` are ignored and `heads` and `depths` are
+absent.
 
 `workspace.repositories.repositories` is ordered with the containing workspace
 repository first when present, then repositories under the opened workspace by

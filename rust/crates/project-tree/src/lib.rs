@@ -21,8 +21,9 @@
 //! compact folders show them: the chain from its first folder (the head) down to the first
 //! folder that holds anything else is one row, the last node of the chain. The head decides
 //! whether the row is open, and `heads` says each row's head so the host can name the row
-//! after the chain and keep every folder of the chain open or closed with it. A folder that is
-//! not listed yet ends a chain, since nothing says what is in it.
+//! after the chain and keep every folder of the chain open or closed with it; `depths` says how
+//! deep each row is indented, since a chain takes one level whatever its length. A folder that
+//! is not listed yet ends a chain, since nothing says what is in it.
 
 use std::collections::HashMap;
 
@@ -86,6 +87,11 @@ struct Response {
     /// `compact`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     heads: Vec<usize>,
+    /// With `compact`, how deep each row is indented, one per row: the depth of its node less
+    /// the folders above it that share their row with the folder inside them. Empty without
+    /// `compact`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    depths: Vec<usize>,
 }
 
 /// Handles `workspace.projectTree.rows`.
@@ -135,8 +141,12 @@ pub fn command(payload: Value) -> Result<Value, CoreError> {
     let mut row_of: Vec<Option<usize>> = vec![None; nodes.len()];
     let mut rows = Vec::new();
     let mut heads = Vec::new();
+    let mut depths = Vec::new();
     // `head[i]` is the first folder of the chain node `i` is in.
     let mut head: Vec<usize> = (0..nodes.len()).collect();
+    // `level[i]` is how deep the row of node `i` is indented: a folder that shares its row with
+    // the one inside it adds no level.
+    let mut level = vec![0usize; nodes.len()];
     // `closed` is the depth of the shallowest row above the current node that is closed.
     let mut closed: Option<usize> = None;
     // `chain` is the nodes of the chain being walked, which take the row its last node makes.
@@ -149,6 +159,7 @@ pub fn command(payload: Value) -> Result<Value, CoreError> {
             continue;
         }
         if let Some(above) = parent[index] {
+            level[index] = level[above] + usize::from(!joins[above]);
             if joins[above] {
                 head[index] = head[above];
             }
@@ -165,6 +176,7 @@ pub fn command(payload: Value) -> Result<Value, CoreError> {
         rows.push(index);
         if request.compact {
             heads.push(head[index]);
+            depths.push(level[index]);
         }
         if !nodes[head[index]].open {
             closed = Some(node.depth);
@@ -218,6 +230,7 @@ pub fn command(payload: Value) -> Result<Value, CoreError> {
         top_row,
         targets,
         heads,
+        depths,
     })
     .expect("project tree response encodes"))
 }
