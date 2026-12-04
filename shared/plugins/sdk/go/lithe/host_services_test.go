@@ -914,52 +914,58 @@ func TestHostPathRootIDsCoreRefusesFailLocallyAndTheAnswerHoldsHostPaths(t *test
 	s.close()
 }
 
-func TestRecentProjectsImportSendsBoundedEntriesAndReadsAddedAndRemoved(t *testing.T) {
+func TestRecentProjectsMethodsRoundTripAndKeepTheirBounds(t *testing.T) {
 	backend := lithe.NewBackend("test-backend")
 	workspace := backend.Handle().Host().Workspace()
 	s := startSession(t, backend, []any{0})
 
-	for _, bad := range []lithe.RecentProjectEntry{
-		{Path: "", LastOpenedAt: 0},
-		{Path: strings.Repeat("p", 4097), LastOpenedAt: 0},
-		{Path: "/projects/a\x00b", LastOpenedAt: 0},
-		{Path: "/projects/atlas", LastOpenedAt: -1},
-	} {
-		if _, err := workspace.ImportRecentProjects([]lithe.RecentProjectEntry{bad}); code(err) != "sdk.host.invalidParams" {
-			t.Errorf("%+v: %v", bad, err)
-		}
+	// list: a remote entry carries only its display name.
+	asking := background(func() (lithe.RecentProjectsList, error) { return workspace.RecentProjectsList() })
+	request := s.take("lithe/host/workspace/recentProjects.list")
+	eq(t, request["params"], `{}`)
+	s.reply(request, map[string]any{
+		"capacity": 20, "defaultCapacity": 20,
+		"entries": []any{
+			map[string]any{"path": "/projects/atlas", "lastOpenedAt": 3, "pinned": true, "tags": []any{"work"}},
+			map[string]any{"path": "remote:ssh:1:abc", "lastOpenedAt": 2, "remote": map[string]any{"name": "dev-box", "connectionId": "secret"}},
+		},
+	})
+	list := done(t, asking)
+	must(t, list.err)
+	if list.value.Capacity != 20 || len(list.value.Entries) != 2 || list.value.Entries[1].RemoteName != "dev-box" {
+		t.Fatalf("list = %+v", list.value)
 	}
-	if _, err := workspace.ImportRecentProjects(nil); code(err) != "sdk.host.invalidParams" {
-		t.Errorf("empty entries: %v", err)
+
+	// edit: operations and dryRun reach the host.
+	operations := []any{map[string]any{"op": "upsert", "entries": []lithe.RecentProjectEntry{{Path: "/projects/atlas", LastOpenedAt: 3}}}}
+	askingEdit := background(func() (lithe.RecentProjectsChange, error) { return workspace.RecentProjectsEdit(operations, true) })
+	request = s.take("lithe/host/workspace/recentProjects.edit")
+	eq(t, request["params"], encode(t, map[string]any{"operations": operations, "dryRun": true}))
+	s.reply(request, map[string]any{"added": []any{"/projects/atlas"}, "removed": []any{}})
+	change := done(t, askingEdit)
+	must(t, change.err)
+	eq(t, change.value, `{"added":["/projects/atlas"],"removed":[]}`)
+
+	// An empty batch and out-of-range capacity fail locally.
+	if _, err := workspace.RecentProjectsEdit(nil, false); code(err) != "sdk.host.invalidParams" {
+		t.Errorf("empty operations: %v", err)
 	}
-	tooMany := make([]lithe.RecentProjectEntry, 1025)
-	for i := range tooMany {
-		tooMany[i] = lithe.RecentProjectEntry{Path: fmt.Sprintf("/projects/%d", i), LastOpenedAt: int64(i)}
+	if _, err := workspace.RecentProjectsSetCapacity(0, false); code(err) != "sdk.host.invalidParams" {
+		t.Errorf("capacity 0: %v", err)
 	}
-	if _, err := workspace.ImportRecentProjects(tooMany); code(err) != "sdk.host.invalidParams" {
-		t.Errorf("1025 entries: %v", err)
+	if _, err := workspace.RecentProjectsSetCapacity(201, false); code(err) != "sdk.host.invalidParams" {
+		t.Errorf("capacity 201: %v", err)
 	}
 	s.assertQuiet()
 
-	entries := []lithe.RecentProjectEntry{
-		{Path: "/projects/atlas", LastOpenedAt: 1785683892804},
-		{Path: "/projects/notebook", LastOpenedAt: 1785650905947},
-	}
-	asking := background(func() (lithe.RecentProjectsImport, error) { return workspace.ImportRecentProjects(entries) })
-	request := s.take("lithe/host/workspace/recentProjects.importEntries")
-	eq(t, request["params"], encode(t, map[string]any{"entries": entries}))
-	s.reply(request, map[string]any{"added": []any{"/projects/atlas"}, "removed": []any{"/projects/gone"}})
-	result := done(t, asking)
-	must(t, result.err)
-	eq(t, result.value, `{"added":["/projects/atlas"],"removed":["/projects/gone"]}`)
-
-	for _, answer := range []string{`{}`, `{"added": []}`, `{"added": [1], "removed": []}`} {
-		asking := background(func() (lithe.RecentProjectsImport, error) { return workspace.ImportRecentProjects(entries) })
-		s.reply(s.take("lithe/host/workspace/recentProjects.importEntries"), j(t, answer))
-		if err := done(t, asking).err; code(err) != "sdk.host.invalidResult" {
-			t.Errorf("%s: %v", answer, err)
-		}
-	}
+	// setCapacity: capacity and removed round-trip.
+	askingCap := background(func() (lithe.RecentProjectsCapacity, error) { return workspace.RecentProjectsSetCapacity(5, true) })
+	request = s.take("lithe/host/workspace/recentProjects.setCapacity")
+	eq(t, request["params"], encode(t, map[string]any{"capacity": 5, "dryRun": true}))
+	s.reply(request, map[string]any{"capacity": 5, "removed": []any{"/projects/gone"}})
+	capacity := done(t, askingCap)
+	must(t, capacity.err)
+	eq(t, capacity.value, `{"capacity":5,"removed":["/projects/gone"]}`)
 	s.close()
 }
 

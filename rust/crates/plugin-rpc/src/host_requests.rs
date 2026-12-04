@@ -53,9 +53,12 @@ pub(crate) enum HostParams {
     BuildConfiguration { watch: bool },
     /// Snapshot source listing or one bounded chunk from a selected source.
     KeymapSnapshot { chunk: bool },
-    /// `{ entries }`: 1-1024 dated recent-project entries to merge into the
-    /// host's recent projects list (plan API-05).
-    RecentProjectsImport,
+    /// `{ operations, dryRun? }`: a non-empty batch of recent-project edits
+    /// (plan API-05).
+    RecentProjectsEdit,
+    /// `{ capacity, dryRun? }`: an unpinned retention capacity of 1-200
+    /// (plan API-05).
+    RecentProjectsSetCapacity,
     /// `{ context, serverID, method, params?, timeoutMilliseconds? }`: one
     /// request to the plugin's own language server (plan API-25).
     LanguageServerRequest,
@@ -244,10 +247,22 @@ pub(crate) const HOST_METHODS: &[HostMethod] = &[
         params: HostParams::Workflow,
     },
     HostMethod {
-        method: WORKSPACE_RECENT_PROJECTS_IMPORT,
+        method: WORKSPACE_RECENT_PROJECTS_LIST,
         service: "workspace",
-        permission: Some("workspace.recentProjects.import"),
-        params: HostParams::RecentProjectsImport,
+        permission: Some("workspace.recentProjects.read"),
+        params: HostParams::Empty,
+    },
+    HostMethod {
+        method: WORKSPACE_RECENT_PROJECTS_EDIT,
+        service: "workspace",
+        permission: Some("workspace.recentProjects.write"),
+        params: HostParams::RecentProjectsEdit,
+    },
+    HostMethod {
+        method: WORKSPACE_RECENT_PROJECTS_SET_CAPACITY,
+        service: "workspace",
+        permission: Some("workspace.recentProjects.write"),
+        params: HostParams::RecentProjectsSetCapacity,
     },
     HostMethod {
         method: "lithe/host/network/request",

@@ -926,78 +926,98 @@ fn host_path_root_ids_core_refuses_fail_locally_and_the_answer_holds_host_paths(
 }
 
 #[test]
-fn recent_projects_import_sends_bounded_entries_and_reads_added_and_removed() {
-    use lithe_plugin_sdk::{RecentProjectEntry, RecentProjectsImport};
+fn recent_projects_methods_round_trip_and_keep_their_bounds() {
+    use lithe_plugin_sdk::{RecentProjectEntry, RecentProjectsOperation};
     let backend = Backend::new("test-backend");
     let host = backend.handle().host();
     let mut session = Session::start(backend);
 
-    // The constructor refuses what Core would refuse, before any request.
-    for bad in [
-        RecentProjectEntry::new("", 0),
-        RecentProjectEntry::new("p".repeat(4097), 0),
-        RecentProjectEntry::new("/projects/a\0b", 0),
-        RecentProjectEntry::new("/projects/atlas", -1),
-    ] {
-        assert_eq!(code(bad), "sdk.host.invalidParams");
-    }
+    // list: a remote entry carries only its display name.
+    let asking = {
+        let host = host.clone();
+        background(move || host.workspace().recent_projects_list())
+    };
+    let request = session.take("lithe/host/workspace/recentProjects.list");
+    assert_eq!(&request["params"], &json!({}));
+    session.reply(
+        &request,
+        json!({ "capacity": 20, "defaultCapacity": 20, "entries": [
+            { "path": "/projects/atlas", "lastOpenedAt": 3, "pinned": true, "tags": ["work"] },
+            { "path": "remote:ssh:1:abc", "lastOpenedAt": 2, "pinned": false, "tags": [],
+              "remote": { "name": "dev-box" } }
+        ]}),
+    );
+    let list = done(&asking).unwrap();
+    assert_eq!(list.capacity(), 20);
+    assert_eq!(list.default_capacity(), 20);
+    assert_eq!(list.entries().len(), 2);
+    assert_eq!(list.entries()[0].tags(), ["work"]);
+    assert_eq!(list.entries()[1].remote_name(), Some("dev-box"));
+
+    // edit: the operations and dryRun reach the host; the answer is added/removed.
+    let operations = vec![RecentProjectsOperation::Upsert(vec![
+        RecentProjectEntry::new("/projects/atlas", 3).unwrap(),
+    ])];
+    let asking = {
+        let (host, operations) = (host.clone(), operations.clone());
+        background(move || host.workspace().recent_projects_edit(&operations, true))
+    };
+    let request = session.take("lithe/host/workspace/recentProjects.edit");
     assert_eq!(
-        code(host.workspace().import_recent_projects(&[])),
+        &request["params"],
+        &json!({
+            "operations": [{"op": "upsert", "entries": [{"path": "/projects/atlas", "lastOpenedAt": 3}]}],
+            "dryRun": true
+        })
+    );
+    session.reply(
+        &request,
+        json!({ "added": ["/projects/atlas"], "removed": [] }),
+    );
+    let change = done(&asking).unwrap();
+    assert_eq!(change.added(), ["/projects/atlas"]);
+
+    // An empty batch and an out-of-range capacity fail locally.
+    assert_eq!(
+        code(host.workspace().recent_projects_edit(&[], false)),
         "sdk.host.invalidParams"
     );
-    let too_many: Vec<RecentProjectEntry> = (0..1025)
-        .map(|i| RecentProjectEntry::new(format!("/projects/{i}"), i).unwrap())
-        .collect();
     assert_eq!(
-        code(host.workspace().import_recent_projects(&too_many)),
+        code(host.workspace().recent_projects_set_capacity(0, false)),
+        "sdk.host.invalidParams"
+    );
+    assert_eq!(
+        code(host.workspace().recent_projects_set_capacity(201, false)),
         "sdk.host.invalidParams"
     );
     session.host.assert_quiet();
 
-    // The fixture's forward case round-trips through the typed call.
-    let case = cases(&fixture(), "hostRequests")
-        .into_iter()
-        .find(|case| {
-            case["method"] == "lithe/host/workspace/recentProjects.importEntries"
-                && case["expected"]["forward"] == "workspace"
-        })
-        .expect("the fixture has a forward case");
-    let entries: Vec<RecentProjectEntry> = case["params"]["entries"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|entry| {
-            RecentProjectEntry::new(
-                entry["path"].as_str().unwrap(),
-                entry["lastOpenedAt"].as_i64().unwrap(),
-            )
-            .unwrap()
-        })
-        .collect();
+    // setCapacity: capacity and removed round-trip.
     let asking = {
-        let (host, entries) = (host.clone(), entries.clone());
-        background(move || host.workspace().import_recent_projects(&entries))
+        let host = host.clone();
+        background(move || host.workspace().recent_projects_set_capacity(5, true))
     };
-    let request = session.take("lithe/host/workspace/recentProjects.importEntries");
-    assert_eq!(&request["params"], &case["params"]);
+    let request = session.take("lithe/host/workspace/recentProjects.setCapacity");
+    assert_eq!(
+        &request["params"],
+        &json!({ "capacity": 5, "dryRun": true })
+    );
     session.reply(
         &request,
-        json!({ "added": ["/projects/atlas"], "removed": ["/projects/gone"] }),
+        json!({ "capacity": 5, "removed": ["/projects/gone"] }),
     );
-    let answer: RecentProjectsImport = done(&asking).unwrap();
-    assert_eq!(answer.added(), ["/projects/atlas"]);
-    assert_eq!(answer.removed(), ["/projects/gone"]);
+    let capacity = done(&asking).unwrap();
+    assert_eq!(capacity.capacity(), 5);
+    assert_eq!(capacity.removed(), ["/projects/gone"]);
 
-    // An answer without both path lists is refused.
-    for answer in [json!({}), json!({ "added": [] }), json!({ "added": [1], "removed": [] })] {
-        let asking = {
-            let (host, entries) = (host.clone(), entries.clone());
-            background(move || host.workspace().import_recent_projects(&entries))
-        };
-        let request = session.take("lithe/host/workspace/recentProjects.importEntries");
-        session.reply(&request, answer.clone());
-        assert_eq!(code(done(&asking)), "sdk.host.invalidResult", "{answer}");
-    }
+    // A malformed answer is refused.
+    let asking = {
+        let host = host.clone();
+        background(move || host.workspace().recent_projects_list())
+    };
+    let request = session.take("lithe/host/workspace/recentProjects.list");
+    session.reply(&request, json!({}));
+    assert_eq!(code(done(&asking)), "sdk.host.invalidResult");
     session.close();
 }
 

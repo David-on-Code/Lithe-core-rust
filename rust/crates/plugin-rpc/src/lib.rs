@@ -148,7 +148,8 @@ pub const HOST_PERMISSIONS: &[&str] = &[
     "clipboard.write",
     "workspace.reveal",
     "workspace.directoryMarks",
-    "workspace.recentProjects.import",
+    "workspace.recentProjects.read",
+    "workspace.recentProjects.write",
     "network.request",
     "workspace.files.read",
     "workspace.files.watch",
@@ -232,20 +233,26 @@ const WORKSPACE_GET_FOLDERS: &str = "lithe/host/workspace/getFolders";
 /// it out of the session and adding it widened no existing grant.
 const WORKSPACE_GET_HOST_PATHS: &str = "lithe/host/workspace/getHostPaths";
 
-/// Dated recent-project entries a backend merges into the host's recent
-/// projects list (plan API-05). `workspace.recentProjects.import` admits it
-/// as a grant of its own, so a host that does not serve it leaves it out of
-/// the session and adding it widened no existing grant.
-pub const WORKSPACE_RECENT_PROJECTS_IMPORT: &str =
-    "lithe/host/workspace/recentProjects.importEntries";
+/// Reads the recent projects list and the retention capacity (plan API-05).
+/// `workspace.recentProjects.read` admits it as a grant of its own, so a host
+/// that does not serve it leaves it out of the session.
+pub const WORKSPACE_RECENT_PROJECTS_LIST: &str = "lithe/host/workspace/recentProjects.list";
 
-/// Most entries one `recentProjects.importEntries` request may carry, the
-/// same bound the recent-projects reducer enforces.
-pub(crate) const MAX_RECENT_PROJECT_IMPORT_ENTRIES: usize = 1024;
+/// Applies a batch of edits to the recent projects list, optionally as a dry
+/// run (plan API-05). `workspace.recentProjects.write` admits it.
+pub const WORKSPACE_RECENT_PROJECTS_EDIT: &str = "lithe/host/workspace/recentProjects.edit";
 
-/// Longest project path one imported entry may name, in UTF-8 bytes, the
-/// same bound the recent-projects reducer enforces.
-pub(crate) const MAX_RECENT_PROJECT_PATH_BYTES: usize = 4096;
+/// Sets the unpinned retention capacity, optionally as a dry run (plan
+/// API-05). `workspace.recentProjects.write` admits it.
+pub const WORKSPACE_RECENT_PROJECTS_SET_CAPACITY: &str =
+    "lithe/host/workspace/recentProjects.setCapacity";
+
+/// Most paths one `recentProjects.edit` request may name across all operations,
+/// the same bound the recent-projects reducer enforces.
+pub(crate) const MAX_RECENT_PROJECT_EDIT_PATHS: usize = 1024;
+
+/// Largest unpinned retention capacity a `setCapacity` request may name.
+pub(crate) const MAX_RECENT_PROJECT_CAPACITY: usize = 200;
 
 /// Most root IDs one `getHostPaths` request may name.
 const MAX_HOST_PATH_ROOTS: usize = 256;
@@ -930,57 +937,119 @@ mod tests {
             .contains(&json!(WORKSPACE_GET_HOST_PATHS)));
     }
 
-    /// Recent projects import is a method grant of its own (plan API-05):
-    /// the aggregate workspace grant never admits it, and the entries keep
-    /// the reducer's bounds.
+    /// The recent projects methods are grants of their own (plan API-05):
+    /// read and write are separate, the aggregate workspace grant admits
+    /// neither, and edit/setCapacity keep the reducer's bounds.
     #[test]
-    fn recent_projects_import_is_a_method_grant_with_bounded_entries() {
+    fn recent_projects_methods_are_separate_read_and_write_grants() {
         assert_eq!(
-            methods_for_permission("workspace.recentProjects.import"),
-            [WORKSPACE_RECENT_PROJECTS_IMPORT]
+            methods_for_permission("workspace.recentProjects.read"),
+            [WORKSPACE_RECENT_PROJECTS_LIST]
         );
-        assert!(is_host_grant(WORKSPACE_RECENT_PROJECTS_IMPORT));
-        let granted = BTreeSet::from([WORKSPACE_RECENT_PROJECTS_IMPORT.to_string()]);
-        let entry = |path: String, time: i64| json!({ "path": path, "lastOpenedAt": time });
-        let request = |entries: Vec<Value>| {
-            host_request(
-                WORKSPACE_RECENT_PROJECTS_IMPORT,
-                Some(&json!({ "entries": entries })),
-                Some(0),
-                &granted,
-            )
-        };
         assert_eq!(
-            request(vec![entry("/projects/atlas".into(), 0)]),
+            methods_for_permission("workspace.recentProjects.write"),
+            [
+                WORKSPACE_RECENT_PROJECTS_EDIT,
+                WORKSPACE_RECENT_PROJECTS_SET_CAPACITY
+            ]
+        );
+        let read = BTreeSet::from([WORKSPACE_RECENT_PROJECTS_LIST.to_string()]);
+        let write = BTreeSet::from([
+            WORKSPACE_RECENT_PROJECTS_EDIT.to_string(),
+            WORKSPACE_RECENT_PROJECTS_SET_CAPACITY.to_string(),
+        ]);
+        // list takes no options.
+        assert_eq!(
+            host_request(
+                WORKSPACE_RECENT_PROJECTS_LIST,
+                Some(&json!({})),
+                Some(0),
+                &read
+            ),
             Ok(HostRoute::Forward(HOST_SERVICE_WORKSPACE))
         );
-        // The bounds are inclusive: 1024 entries, and a 4096-byte path. The
-        // 1 MiB host-request byte limit applies on top of both.
-        let longest = "p".repeat(MAX_RECENT_PROJECT_PATH_BYTES);
-        let full: Vec<Value> = (0..MAX_RECENT_PROJECT_IMPORT_ENTRIES)
-            .map(|i| entry(format!("/projects/{i}"), i as i64))
-            .collect();
-        assert!(request(full.clone()).is_ok());
-        let mut over = full;
-        over.push(entry("/projects/one-more".into(), 0));
-        assert_eq!(over.len(), MAX_RECENT_PROJECT_IMPORT_ENTRIES + 1);
-        assert_eq!(request(over).unwrap_err().code, codes::HOST_INVALID_PARAMS);
-        assert!(request(vec![entry(longest.clone(), 0)]).is_ok());
         assert_eq!(
-            request(vec![entry(longest + "x", 0)]).unwrap_err().code,
+            host_request(
+                WORKSPACE_RECENT_PROJECTS_LIST,
+                Some(&json!({"x": 1})),
+                Some(0),
+                &read
+            )
+            .unwrap_err()
+            .code,
+            codes::HOST_UNSUPPORTED_OPTION
+        );
+        // A read grant never admits a write.
+        assert_eq!(
+            host_request(
+                WORKSPACE_RECENT_PROJECTS_EDIT,
+                Some(&json!({"operations": [{"op": "remove", "paths": ["/p/a"]}]})),
+                Some(0),
+                &read
+            )
+            .unwrap_err()
+            .code,
+            codes::HOST_PERMISSION_DENIED
+        );
+        // edit needs a non-empty operations array; dryRun is an optional bool.
+        let edit = |params: Value| {
+            host_request(
+                WORKSPACE_RECENT_PROJECTS_EDIT,
+                Some(&params),
+                Some(0),
+                &write,
+            )
+        };
+        assert!(edit(json!({"operations": [{"op": "upsert", "entries": [{"path": "/p/a", "lastOpenedAt": 1}]}], "dryRun": true})).is_ok());
+        assert_eq!(
+            edit(json!({"operations": []})).unwrap_err().code,
             codes::HOST_INVALID_PARAMS
         );
-        // A session granted only the workspace service never learns the method.
+        assert_eq!(
+            edit(json!({})).unwrap_err().code,
+            codes::HOST_INVALID_PARAMS
+        );
+        assert_eq!(
+            edit(json!({"operations": [{"op": "remove", "paths": ["/p/a"]}], "dryRun": "yes"}))
+                .unwrap_err()
+                .code,
+            codes::HOST_INVALID_PARAMS
+        );
+        // setCapacity is 1-200.
+        let cap = |params: Value| {
+            host_request(
+                WORKSPACE_RECENT_PROJECTS_SET_CAPACITY,
+                Some(&params),
+                Some(0),
+                &write,
+            )
+        };
+        assert!(cap(json!({"capacity": 1})).is_ok());
+        assert!(cap(json!({"capacity": MAX_RECENT_PROJECT_CAPACITY, "dryRun": true})).is_ok());
+        assert_eq!(
+            cap(json!({"capacity": 0})).unwrap_err().code,
+            codes::HOST_INVALID_PARAMS
+        );
+        assert_eq!(
+            cap(json!({"capacity": MAX_RECENT_PROJECT_CAPACITY + 1}))
+                .unwrap_err()
+                .code,
+            codes::HOST_INVALID_PARAMS
+        );
+        // The aggregate workspace service grants none of the three.
         let capabilities =
             capabilities_answer(0, &BTreeSet::from([HOST_SERVICE_WORKSPACE.to_string()]));
-        assert!(!capabilities
-            .to_string()
-            .contains(WORKSPACE_RECENT_PROJECTS_IMPORT));
+        let text = capabilities.to_string();
+        assert!(!text.contains(WORKSPACE_RECENT_PROJECTS_LIST));
+        assert!(!text.contains(WORKSPACE_RECENT_PROJECTS_EDIT));
+        let granted: BTreeSet<String> = read.union(&write).cloned().collect();
         let capabilities = capabilities_answer(0, &granted);
-        assert!(capabilities["services"][HOST_SERVICE_WORKSPACE]["methods"]
+        let methods = capabilities["services"][HOST_SERVICE_WORKSPACE]["methods"]
             .as_array()
-            .unwrap()
-            .contains(&json!(WORKSPACE_RECENT_PROJECTS_IMPORT)));
+            .unwrap();
+        assert!(methods.contains(&json!(WORKSPACE_RECENT_PROJECTS_LIST)));
+        assert!(methods.contains(&json!(WORKSPACE_RECENT_PROJECTS_EDIT)));
+        assert!(methods.contains(&json!(WORKSPACE_RECENT_PROJECTS_SET_CAPACITY)));
     }
 
     /// Saving and file changes are method grants of their own (plan

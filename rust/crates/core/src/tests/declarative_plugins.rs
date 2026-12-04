@@ -1025,12 +1025,12 @@ fn workspace_backend_is_planned_with_its_version_and_workspace_service() {
     assert_eq!(hosted(json!({ "backend": [0] }))["status"], "ok");
 }
 
-/// `workspace.recentProjects.import` is a host-method permission of the
-/// backend (plan API-05): the launch plan grants the import method and the
-/// message methods the confirmation flow uses, and the permission without a
-/// backend is refused because no process would ever exercise it.
+/// `workspace.recentProjects.read` and `.write` are host-method permissions of
+/// the backend (plan API-05): the launch plan grants list, edit and setCapacity
+/// plus the message methods the confirmation flow uses, and the permissions
+/// without a backend are refused because no process would ever exercise them.
 #[test]
-fn recent_projects_import_permission_grants_the_method_to_the_backend() {
+fn recent_projects_permissions_grant_the_methods_to_the_backend() {
     let outcome = validate(fixture("recent-projects-import.plugin.json"));
     assert_eq!(outcome["status"], "ok", "{outcome}");
     let launch = language_server_launch_plan_command(json!({
@@ -1047,7 +1047,9 @@ fn recent_projects_import_permission_grants_the_method_to_the_backend() {
     let services = launch["plan"]["backend"]["hostServices"]
         .as_array()
         .unwrap();
-    assert!(services.contains(&json!("lithe/host/workspace/recentProjects.importEntries")));
+    assert!(services.contains(&json!("lithe/host/workspace/recentProjects.list")));
+    assert!(services.contains(&json!("lithe/host/workspace/recentProjects.edit")));
+    assert!(services.contains(&json!("lithe/host/workspace/recentProjects.setCapacity")));
     assert!(services.contains(&json!("lithe/host/window/showInformation")));
 
     // Without a backend process the manifest is refused: `requires.backend`

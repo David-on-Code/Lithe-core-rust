@@ -15,7 +15,8 @@
   "permissions": [
     "backend.launch",
     "window.messages",
-    "workspace.recentProjects.import"
+    "workspace.recentProjects.read",
+    "workspace.recentProjects.write"
   ],
   "activationEvents": [
     "onWorkspaceOpen"

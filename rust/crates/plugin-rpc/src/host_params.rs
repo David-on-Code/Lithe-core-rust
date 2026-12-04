@@ -13,6 +13,11 @@ pub(crate) fn is_command_id(value: &str) -> bool {
         })
 }
 
+/// A field that, when present, must be a boolean; absent is allowed.
+fn optional_bool(params: &serde_json::Map<String, Value>, key: &str) -> bool {
+    params.get(key).is_none_or(Value::is_boolean)
+}
+
 pub(crate) fn check_host_params(
     rule: HostParams,
     params: Option<&Value>,
@@ -63,7 +68,8 @@ pub(crate) fn check_host_params(
             "parentOperationID",
         ],
         HostParams::KeymapSnapshot { chunk: false } => &["snapshotID", "providerID"],
-        HostParams::RecentProjectsImport => &["entries"],
+        HostParams::RecentProjectsEdit => &["operations", "dryRun"],
+        HostParams::RecentProjectsSetCapacity => &["capacity", "dryRun"],
         HostParams::KeymapSnapshot { chunk: true } => &[
             "snapshotID",
             "providerID",
@@ -330,41 +336,29 @@ pub(crate) fn check_host_params(
                 ));
             }
         }
-        HostParams::RecentProjectsImport => {
-            let entries = params
-                .get("entries")
+        HostParams::RecentProjectsEdit => {
+            let operations = params
+                .get("operations")
                 .and_then(Value::as_array)
-                .filter(|entries| {
-                    !entries.is_empty() && entries.len() <= MAX_RECENT_PROJECT_IMPORT_ENTRIES
-                });
-            let valid_entry = |entry: &Value| {
-                let object = entry.as_object()?;
-                // Exactly the two fields the reducer records; an unknown field
-                // is a malformed entry, not a silently ignored option.
-                if object.len() != 2
-                    || !object.contains_key("path")
-                    || !object.contains_key("lastOpenedAt")
-                {
-                    return None;
-                }
-                let path = object.get("path")?.as_str()?;
-                if path.is_empty()
-                    || path.len() > MAX_RECENT_PROJECT_PATH_BYTES
-                    || path.contains('\0')
-                {
-                    return None;
-                }
-                let time = object.get("lastOpenedAt")?.as_i64()?;
-                if time < 0 {
-                    return None;
-                }
-                Some(())
-            };
-            if !entries
-                .is_some_and(|entries| entries.iter().all(|entry| valid_entry(entry).is_some()))
-            {
+                .filter(|operations| !operations.is_empty());
+            if operations.is_none() || !optional_bool(params, "dryRun") {
                 return Err(invalid(
-                    "`entries` is 1-1024 objects of a 1-4096 byte path without NUL and a non-negative millisecond time.",
+                    "`operations` is a non-empty array and `dryRun`, when present, is a boolean.",
+                ));
+            }
+            // The shape of each operation and the total path bound are the
+            // reducer's to enforce; the host forwards the batch unchanged.
+        }
+        HostParams::RecentProjectsSetCapacity => {
+            let capacity = params
+                .get("capacity")
+                .and_then(Value::as_u64)
+                .filter(|capacity| {
+                    *capacity >= 1 && *capacity <= MAX_RECENT_PROJECT_CAPACITY as u64
+                });
+            if capacity.is_none() || !optional_bool(params, "dryRun") {
+                return Err(invalid(
+                    "`capacity` is 1-200 and `dryRun`, when present, is a boolean.",
                 ));
             }
         }

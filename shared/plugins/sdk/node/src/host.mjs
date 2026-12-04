@@ -290,15 +290,38 @@ export function createHost(channel, callSignal, parentOperationId) {
         request(HOST_METHODS.workspaceGetFolders, { context: contextReference(context) }, options),
       getHostPaths,
       /**
-       * Merges 1-1024 dated `{ path, lastOpenedAt }` entries into the host's
-       * recent projects list; answers `{ added, removed }` path lists. A
-       * listed path keeps the newer time. Permission
-       * `workspace.recentProjects.import`, a method grant of its own.
+       * Reads the welcome screen's recent projects list and retention
+       * capacity: `{ capacity, defaultCapacity, entries }`. A remote entry
+       * carries only `remote: { name }`. Permission
+       * `workspace.recentProjects.read`, a method grant of its own.
        */
-      importRecentProjects: async (entries, options) => {
-        checkRecentProjectEntries(entries);
-        return recentProjectsImport(
-          await request(HOST_METHODS.workspaceRecentProjectsImport, { entries }, options),
+      recentProjectsList: async (options) =>
+        recentProjectsList(await request(HOST_METHODS.workspaceRecentProjectsList, {}, options)),
+      /**
+       * Applies a non-empty batch of operations (`upsert`, `remove`,
+       * `setPinned`, `setTags`) to the latest list, atomically; answers
+       * `{ added, removed }`. `dryRun` computes without saving or publishing.
+       * Permission `workspace.recentProjects.write`.
+       */
+      recentProjectsEdit: async (operations, dryRun, options) => {
+        if (!Array.isArray(operations) || operations.length === 0) {
+          throw new PluginSdkError('sdk.host.invalidParams', 'operations is a non-empty array of recent project edits.');
+        }
+        return recentProjectsChange(
+          await request(HOST_METHODS.workspaceRecentProjectsEdit, { operations, dryRun: !!dryRun }, options),
+        );
+      },
+      /**
+       * Sets the unpinned retention capacity (1-200); answers
+       * `{ capacity, removed }`. `dryRun` computes without saving or
+       * publishing. Permission `workspace.recentProjects.write`.
+       */
+      recentProjectsSetCapacity: async (capacity, dryRun, options) => {
+        if (!Number.isInteger(capacity) || capacity < 1 || capacity > LIMITS.maxRecentProjectCapacity) {
+          throw new PluginSdkError('sdk.host.invalidParams', 'capacity is 1-200.');
+        }
+        return recentProjectsCapacity(
+          await request(HOST_METHODS.workspaceRecentProjectsSetCapacity, { capacity, dryRun: !!dryRun }, options),
         );
       },
       processRoots: async (context, options) => {
@@ -522,39 +545,60 @@ function localFolders(folders) {
   return folders.map(({ rootID, path }) => ({ rootID, path }));
 }
 
-/** 1-1024 entries of a 1-4096 byte path without NUL and a non-negative millisecond time. */
-function checkRecentProjectEntries(entries) {
-  const valid =
-    Array.isArray(entries) &&
-    entries.length > 0 &&
-    entries.length <= LIMITS.maxRecentProjectImportEntries &&
-    entries.every(
-      (entry) =>
-        typeof entry?.path === 'string' &&
-        entry.path.length > 0 &&
-        Buffer.byteLength(entry.path) <= LIMITS.maxRecentProjectPathBytes &&
-        !entry.path.includes('\0') &&
-        Number.isInteger(entry?.lastOpenedAt) &&
-        entry.lastOpenedAt >= 0,
-    );
-  if (!valid) {
-    throw new PluginSdkError(
-      'sdk.host.invalidParams',
-      'entries is 1-1024 objects of a 1-4096 byte path without NUL and a non-negative millisecond time.',
-    );
-  }
-}
-
-/** `{ added, removed }` path lists of an import answer. */
-function recentProjectsImport(result) {
-  const paths = (value) => Array.isArray(value) && value.every((path) => typeof path === 'string');
-  if (!paths(result?.added) || !paths(result?.removed)) {
+/** `{ capacity, defaultCapacity, entries }` of a list answer; a remote entry keeps only its name. */
+function recentProjectsList(result) {
+  const entries = result?.entries;
+  if (
+    !Number.isInteger(result?.capacity) ||
+    !Number.isInteger(result?.defaultCapacity) ||
+    !Array.isArray(entries)
+  ) {
     throw new PluginSdkError(
       'sdk.host.invalidResult',
-      'The host answered recentProjects.importEntries without added and removed path lists.',
+      'The host answered recentProjects.list without capacity, defaultCapacity and entries.',
     );
   }
-  return { added: [...result.added], removed: [...result.removed] };
+  return {
+    capacity: result.capacity,
+    defaultCapacity: result.defaultCapacity,
+    entries: entries.map((entry) => ({
+      path: entry.path,
+      lastOpenedAt: entry.lastOpenedAt ?? 0,
+      pinned: !!entry.pinned,
+      tags: Array.isArray(entry.tags) ? [...entry.tags] : [],
+      remote: entry.remote ? { name: entry.remote.name } : undefined,
+    })),
+  };
+}
+
+function recentProjectsPathList(result, key, method) {
+  const value = result?.[key];
+  if (!Array.isArray(value) || !value.every((path) => typeof path === 'string')) {
+    throw new PluginSdkError(
+      'sdk.host.invalidResult',
+      `The host answered ${method} without a ${key} path list.`,
+    );
+  }
+  return [...value];
+}
+
+/** `{ added, removed }` of an edit answer. */
+function recentProjectsChange(result) {
+  return {
+    added: recentProjectsPathList(result, 'added', 'recentProjects.edit'),
+    removed: recentProjectsPathList(result, 'removed', 'recentProjects.edit'),
+  };
+}
+
+/** `{ capacity, removed }` of a setCapacity answer. */
+function recentProjectsCapacity(result) {
+  if (!Number.isInteger(result?.capacity)) {
+    throw new PluginSdkError(
+      'sdk.host.invalidResult',
+      'The host answered recentProjects.setCapacity without capacity and removed.',
+    );
+  }
+  return { capacity: result.capacity, removed: recentProjectsPathList(result, 'removed', 'recentProjects.setCapacity') };
 }
 
 function checkCredentialKey(key) {

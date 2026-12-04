@@ -1,40 +1,49 @@
-# 最近项目导入 / Recent projects import
+# 最近项目管理 / Recent projects management
 
 [中文](#中文) · [English](#english)
 
 ## 中文
 
-插件可以把其他工具最近打开的项目并入 Lithe 的最近项目列表。插件自己读取并理解来源工具的记录格式，把规范化的条目交给宿主；宿主负责合并、去重、排序、容量和持久化，插件不读写宿主的历史存储。来源格式、目录发现和路径宏展开都是插件的工具知识，Core 与宿主不按工具名加分支。
+插件可以读取并管理 Lithe 起始页的最近项目列表：读取列表、批量修改、调整保留上限。宿主拥有列表、排序、去重、容量与持久化；插件不读写宿主的历史存储。来源工具（IDEA、VS Code 等）的格式解析在插件内，Core 与宿主只见规范化数据，不按工具名加分支。
 
 | 项目 | 内容 |
 | --- | --- |
-| 宿主方法 | `lithe/host/workspace/recentProjects.importEntries`：`{entries: [{path, lastOpenedAt}]}` → `{added, removed}` |
-| 能力版本 | 无新版本；方法在现有协议内增加，经 `getCapabilities` 发现 |
+| 宿主方法 | `lithe/host/workspace/recentProjects.list`、`.edit`、`.setCapacity` |
+| 能力版本 | 无新版本；现有协议内增加，经 `getCapabilities` 发现 |
 | API 编号 | API-05（工作区上下文） |
-| 权限 | `workspace.recentProjects.import`（单独的方法授权，不随 `workspace` 服务授予），需要 `backend` 声明 |
-| 激活事件 | 没有专用激活；后端按插件自己的声明启动（如 `onWorkspaceOpen`），导入由用户运行插件命令发起 |
-| Lithe 桌面端 | 接线中；未注册处理器的宿主在 `getCapabilities` 中不列出该方法 |
-| 官方 SDK | Rust、Go、Node、Java 随本扩展的下一次发布提供调用封装 |
+| 权限 | `workspace.recentProjects.read`（list）、`workspace.recentProjects.write`（edit、setCapacity）；都是单独方法授权，不随 `workspace` 服务授予，需 `backend` |
+| 激活事件 | 无专用；后端按插件声明启动，操作由用户运行插件命令发起 |
+| Lithe 桌面端 | 接线中；未注册处理器的宿主不列出方法 |
+| 官方 SDK | Rust、Go、Node、Java 随本扩展下一次发布提供 |
 
-### 请求与合并规则
+### list
 
-| 部分 | 规则 |
-| --- | --- |
-| `entries` | 1–1024 个对象，每个恰好两个字段：`path` 与 `lastOpenedAt` |
-| `path` | 非空绝对本地路径，最多 4096 UTF-8 字节，不含 NUL；是运行 Lithe 的机器上的路径 |
-| `lastOpenedAt` | 非负整数，Unix 毫秒 |
-| 合并 | 已列出的路径保留两者中较新的时间；新路径加入；保留列表按宿主容量排序裁剪 |
-| 回答 | `added` 为新增保留的路径，`removed` 为合并与裁剪后不再保留的路径；不返回其余历史 |
-| 限额 | 整个请求另受 `hostRequestBytes`（1 MiB）约束 |
-| 作用域 | 列表是应用全局的，不绑定工作区上下文；请求不带 `context`，合并经宿主自己的发布到达每个窗口 |
+请求 `{}`。回答 `{capacity, defaultCapacity, entries}`：`capacity` 当前未置顶保留上限，`defaultCapacity` 恢复默认值（20）。`entries` 按起始页顺序、置顶在前，每项含 `path`、`lastOpenedAt`、`pinned`、`tags`；远程项目只含 `remote: {name}`（显示名），**不返回连接 ID、SSH 指纹、WSL、容器**。
+
+### edit
+
+请求 `{operations, dryRun?}`，`operations` 非空：
+
+| op | 字段 | 说明 |
+| --- | --- | --- |
+| `upsert` | `entries: [{path, lastOpenedAt}]` | 只接受本地绝对路径；已有路径取较新时间，保留置顶与标签；不能新建远程项目 |
+| `remove` | `paths` | 本地路径或远程标识 |
+| `setPinned` | `path, pinned` | |
+| `setTags` | `path, tags` | ≤16 个、每个 ≤64 字节 |
+
+整批原子：按顺序作用于最新列表，排序裁剪只在末尾一次。不存在的路径忽略。路径总数 ≤1024，另受 `hostRequestBytes`。回答 `{added, removed}`。`dryRun: true` 只算不存不发。
+
+### setCapacity
+
+请求 `{capacity, dryRun?}`，`capacity` 1–200；传 `list` 的 `defaultCapacity` 恢复默认。回答 `{capacity, removed}`。调低立即裁剪超出上限的未置顶项目（置顶不受影响），宿主丢弃其元数据；插件应先 `dryRun` 让用户确认 `removed`。宿主持久化该值，用于所有 reduce 调用，改动发布到各窗口。
 
 ### 错误
 
-复用既有稳定码，不新增：未知顶层选项 `plugin.host.unsupportedOption`（`-32018`，`details.option`）；条目缺字段、多字段或越界 `plugin.host.invalidParams`（`-32602`）；未授权 `plugin.host.permissionDenied`（`-32010`）；宿主无处理器 `plugin.host.unavailable`（`-32601`）；存储失败 `plugin.host.failed`（`-32603`），原子写入失败保留原列表。旧 Core 在安装时以 `plugin.permission.unknown` 拒绝未知权限。
+复用既有码：未知顶层选项 `plugin.host.unsupportedOption`（`-32018`，`details.option`）；请求畸形 `plugin.host.invalidParams`（`-32602`）；未授权 `plugin.host.permissionDenied`（`-32010`）；无处理器 `plugin.host.unavailable`（`-32601`）；存储失败 `plugin.host.failed`（`-32603`），原子写入失败保留原列表。旧 Core 安装时 `plugin.permission.unknown` 拒绝未知权限。
 
 ### 第二个使用场景
 
-任何迁移类插件都用同一方法：VS Code 的最近工作区、其他 JetBrains 产品的最近项目，各自在插件内解析自己的格式，规范化后调用本方法。宿主与 Core 不需要知道来源是谁。
+IDEA 导入、VS Code 导入、清理失效项目、导出列表都用同一组方法；各自在插件内解析格式，宿主与 Core 无需知道来源。
 
 ### 契约章节
 
@@ -46,44 +55,53 @@
 
 | 文件 | 内容 |
 | --- | --- |
-| [`backend/recent-projects-import.plugin.json`](../../contract/v1/fixtures/backend/recent-projects-import.plugin.json) | 声明 `workspace.recentProjects.import` 与 `window.messages` 的后端插件 |
-| [`backend/function-protocol.json`](../../contract/v1/fixtures/backend/function-protocol.json) | `hostRequests` 中本方法的转发、授权与拒绝用例 |
+| [`backend/recent-projects-import.plugin.json`](../../contract/v1/fixtures/backend/recent-projects-import.plugin.json) | 声明读写两权限与 `window.messages` 的后端插件 |
+| [`backend/function-protocol.json`](../../contract/v1/fixtures/backend/function-protocol.json) | `hostRequests` 中三方法的转发、授权与拒绝用例 |
 
 ---
 
 ## English
 
-A plugin can merge the projects another tool recently opened into Lithe's recent projects list. The plugin reads and understands the source tool's record format itself and hands normalized entries to the host; the host owns merging, deduplication, ordering, capacity and persistence, and the plugin never reads or writes the host's history store. The source format, directory discovery and path-macro expansion are the plugin's tool knowledge; Core and the host add no branch per tool name.
+A plugin can read and manage Lithe's welcome-screen recent projects list: read the list, edit it in batches, and adjust the retention capacity. The host owns the list, ordering, deduplication, capacity and persistence; the plugin never reads or writes the host's history store. Source-tool format parsing (IDEA, VS Code, …) lives in the plugin; Core and the host see only normalized data and add no branch per tool name.
 
 | Item | Value |
 | --- | --- |
-| Host method | `lithe/host/workspace/recentProjects.importEntries`: `{entries: [{path, lastOpenedAt}]}` → `{added, removed}` |
-| Capability versions | No new version; the method is added within the existing protocol and discovered through `getCapabilities` |
+| Host methods | `lithe/host/workspace/recentProjects.list`, `.edit`, `.setCapacity` |
+| Capability versions | No new version; added within the existing protocol, discovered through `getCapabilities` |
 | API IDs | API-05 (workspace contexts) |
-| Permissions | `workspace.recentProjects.import` (a method grant of its own, not granted with the `workspace` service), requires a `backend` declaration |
-| Activation events | None dedicated; the backend starts on the plugin's own declaration (such as `onWorkspaceOpen`), and the import is started by the user running a plugin command |
-| Lithe desktop | Integration in progress; a host without a registered handler does not list the method in `getCapabilities` |
-| Official SDKs | Rust, Go, Node and Java ship the call wrapper in their next release after this extension |
+| Permissions | `workspace.recentProjects.read` (list), `workspace.recentProjects.write` (edit, setCapacity); each a method grant of its own, not granted with the `workspace` service, requires `backend` |
+| Activation events | None dedicated; the backend starts on the plugin's declaration, operations start when the user runs a plugin command |
+| Lithe desktop | Integration in progress; a host without a handler does not list the methods |
+| Official SDKs | Rust, Go, Node and Java ship them in their next release after this extension |
 
-### Request and merge rules
+### list
 
-| Part | Rule |
-| --- | --- |
-| `entries` | 1-1024 objects of exactly two fields each: `path` and `lastOpenedAt` |
-| `path` | A non-empty absolute local path of at most 4096 UTF-8 bytes without NUL, on the machine that runs Lithe |
-| `lastOpenedAt` | A non-negative integer of Unix milliseconds |
-| Merge | A listed path keeps the newer of the two times; a new path is added; the retained list is ordered and capped by the host's capacity |
-| Answer | `added` names the newly retained paths, `removed` the paths no longer retained after the merge and the cap; no other history is returned |
-| Limits | The whole request also obeys `hostRequestBytes` (1 MiB) |
-| Scope | The list is global to the application, not bound to a workspace context; the request names no `context`, and the merge reaches every window through the host's own publication |
+Request `{}`. Answer `{capacity, defaultCapacity, entries}`: `capacity` is the current unpinned retention limit, `defaultCapacity` restores the default (20). `entries` are in welcome-screen order, pinned first, each with `path`, `lastOpenedAt`, `pinned`, `tags`; a remote project carries only `remote: {name}` (its display name), **never the connection ID, SSH fingerprint, WSL or container route**.
+
+### edit
+
+Request `{operations, dryRun?}`, `operations` non-empty:
+
+| op | Fields | Notes |
+| --- | --- | --- |
+| `upsert` | `entries: [{path, lastOpenedAt}]` | Local absolute paths only; a listed path keeps the newer time, its pin and tags; cannot create a remote project |
+| `remove` | `paths` | Local paths or remote identities |
+| `setPinned` | `path, pinned` | |
+| `setTags` | `path, tags` | ≤16 labels of ≤64 bytes |
+
+The batch is atomic: operations run in order on the latest list, ordering and capacity apply once at the end. Unknown paths are ignored. Total paths ≤1024, plus `hostRequestBytes`. Answer `{added, removed}`. `dryRun: true` computes without saving or publishing.
+
+### setCapacity
+
+Request `{capacity, dryRun?}`, `capacity` 1-200; pass `defaultCapacity` from `list` to restore the default. Answer `{capacity, removed}`. Lowering trims the unpinned projects beyond the limit at once (pinned unaffected) and the host discards their metadata; a plugin should preview with `dryRun` and let the user confirm `removed`. The host persists the value, uses it for every reduction, and publishes the change to every window.
 
 ### Errors
 
-Existing stable codes are reused, none added: an unknown top-level option is `plugin.host.unsupportedOption` (`-32018`, `details.option`); an entry with a missing, extra or out-of-range field is `plugin.host.invalidParams` (`-32602`); no grant is `plugin.host.permissionDenied` (`-32010`); a host without a handler is `plugin.host.unavailable` (`-32601`); a storage failure is `plugin.host.failed` (`-32603`), and the atomic write keeps the previous list on failure. An older Core refuses the unknown permission at install with `plugin.permission.unknown`.
+Existing codes reused: unknown top-level option `plugin.host.unsupportedOption` (`-32018`, `details.option`); malformed request `plugin.host.invalidParams` (`-32602`); no grant `plugin.host.permissionDenied` (`-32010`); no handler `plugin.host.unavailable` (`-32601`); storage failure `plugin.host.failed` (`-32603`), atomic write keeps the previous list on failure. An older Core refuses an unknown permission at install with `plugin.permission.unknown`.
 
 ### A second use case
 
-Any migration plugin uses the same method: VS Code's recent workspaces, other JetBrains products' recent projects, each parsing its own format inside the plugin and calling this method with normalized entries. The host and Core need not know which tool the entries came from.
+IDEA import, VS Code import, cleaning dead projects, exporting the list all use the same methods; each parses its format inside the plugin, and the host and Core need not know the source.
 
 ### Contract sections
 
@@ -95,5 +113,5 @@ Any migration plugin uses the same method: VS Code's recent workspaces, other Je
 
 | File | Content |
 | --- | --- |
-| [`backend/recent-projects-import.plugin.json`](../../contract/v1/fixtures/backend/recent-projects-import.plugin.json) | A backend plugin declaring `workspace.recentProjects.import` and `window.messages` |
-| [`backend/function-protocol.json`](../../contract/v1/fixtures/backend/function-protocol.json) | Forward, grant and refusal cases of the method in `hostRequests` |
+| [`backend/recent-projects-import.plugin.json`](../../contract/v1/fixtures/backend/recent-projects-import.plugin.json) | A backend plugin declaring the read and write permissions and `window.messages` |
+| [`backend/function-protocol.json`](../../contract/v1/fixtures/backend/function-protocol.json) | Forward, grant and refusal cases of the three methods in `hostRequests` |
