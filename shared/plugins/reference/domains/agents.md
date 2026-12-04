@@ -58,13 +58,28 @@ Core 区分三种输入：默认 `send` 在空闲且队列为空时开始新轮�
 宿主的 Agent 资源库把指令、技能、MCP 服务器和 Hooks 存一份，用户按 Agent 开关后，Core 写进每个 CLI 自己的配置。插件只声明 `configuration`：
 
 - `instructions`、`skills`：CLI 读取的用户指令文件和用户技能目录。Core 自己读写它们：指令文件里 Core 只写自己的一块（见下面的“指令文件”），块外的文字都是用户的、逐字节保留；技能以符号链接放进技能目录，资源库外的技能只显示、不改。
-- `files` 和 `read`、`edit`：保存 MCP 服务器和 Hooks 的 CLI 配置文件。只有后端认识它们的格式：`read` 报告文件里有哪些服务器和 Hooks（环境变量和请求头只给名称），`edit` 只改 Core 给的暂存副本，并保留文件里其他内容；Core 校验后用原子替换写回，文件在此期间被改动就拒绝。
+- `files` 和 `read`、`edit`：保存 MCP 服务器和 Hooks 的 CLI 配置文件。只有后端认识它们的格式：`read` 报告文件里有哪些服务器和 Hooks，`edit` 只改 Core 给的暂存副本，并保留文件里其他内容；Core 校验后用原子替换写回，文件在此期间被改动就拒绝。
+- `mcpServers`：CLI 的 MCP 服务器能保存什么。`transports` 是 CLI 支持的连接方式（`stdio`、`http`、`sse`，不写就是全部）；`fields` 是 CLI 能保存的额外字段：`environment`（环境变量）、`headers`（请求头）、`enabled`（开关）、`disabledTools`（禁用的工具）、`startupTimeout`、`callTimeout`（启动和单次调用超时），不写就是一个都不保存。Core 只往 Agent 里写它声明的字段，见下面的“MCP 服务器”。
 - CLI 自己装的内容（比如 CLI 插件带来的 MCP 服务器、Hooks 和技能）标为 `origin: "agent"`，宿主只显示、不改。
 - 宿主按插件声明的 `displayName` 和 `icon` 显示每个 Agent，不按名字特殊处理。
 
 所有改动都只能由用户的操作发起；Core 只读写声明的路径；插件没有获得 `agents.configuration` 授权时，它的 Agent 以 `mayConfigure: false` 列出，Core 什么都不读、不改。Core 替换指令文件或配置文件之前都先备份，见下面的“修改前备份与恢复”。命令见 Rust Core API 的 `agentLibrary.*`。
 
-`agentLibrary.read` 可以带可选参数 `query`（名称、描述等文字，忽略大小写）、`agent` 加 `presence`（`present` 或 `missing`，两者一起给）和 `sort`（`name` 或 `agentCount`）。不带参数时结果和以前完全一样；带了参数，资源库本身仍完整返回（`save` 要整份替换），另加 `matches`，按顺序列出留下的 MCP 服务器名、Hook `id` 和技能名。
+`agentLibrary.read` 可以带可选参数 `query`（名称、备注、描述等文字，忽略大小写）、`agent` 加 `presence`（`present` 或 `missing`，两者一起给）和 `sort`（`name` 或 `agentCount`）。不带参数时结果和以前完全一样；带了参数，资源库本身仍完整返回（`save` 要整份替换），另加 `matches`，按顺序列出留下的 MCP 服务器名、Hook `id` 和技能名。`read` 还回答资源库目录 `directory`、每一项按 Agent 的状态原因 `stateDetails`，以及 Agent 里有、资源库里没有的条目分组 `found`（见下面的“只在 Agent 里的条目”）。
+
+### MCP 服务器
+
+资源库的服务器除了名称、连接方式、命令、参数和 URL，还可以有环境变量 `environment` 或请求头 `headers`（`{name, value?}`）、备注 `note`、开关 `enabled`、`pausedAgents`（关掉时被拿掉的 Agent，打开时再放回）、禁用的工具 `disabledTools`、启动和单次调用超时（秒），以及图标 `icon`（`{type, data}`，PNG、JPEG、GIF 或 WebP，Base64 解码后不超过 32 KiB，Core 不联网取图标）。备注、图标和 `pausedAgents` 只留在资源库里。
+
+- **值只写不读**：环境变量和请求头的值存在 `library.json`（只有所有者可读写）。`read` 只给 `{name, valueSet}`；`save` 里不带 `value` 的变量沿用资源库里同名服务器同名变量的值，改名的服务器用 `renamedFrom` 给出原名。`put` 时把值交给插件的 `edit`，插件的 `read` 也报告值，这样 Core 才能判断 Agent 里是不是资源库的那一份，也能把值一起导入。除了 `parseServers` 的回答，任何回答、拒绝和日志都不带值。
+- **按声明写入**：Agent 不支持的连接方式不写（`agentLibrary.transportUnsupported`）；带环境变量或请求头的服务器只写进能保存它们的 Agent（`agentLibrary.fieldUnsupported`），且每个都要有值（`agentLibrary.valueMissing`）；关掉的服务器只以 `enabled: false` 写进能保存开关的 Agent，别的 Agent 不写（`agentLibrary.serverOff`），由宿主 `remove` 并记进 `pausedAgents`；禁用的工具和超时只写给能保存的 Agent，否则略过，并在 `stateDetails` 的 `unsupportedFields` 里列出。
+- **状态**：`on` 是 Agent 里同名服务器就是 `put` 会写的那一份（只比较 Agent 能保存的字段）；`conflict` 是同名但不同；`unsupported` 是 Agent 没有、也放不进去（`reason` 给出原因）；其余是 `off`。
+- **从 Agent 导入**：`apply` 的 `{category: "mcpServers", op: "import", name, revision}` 把 Agent 的服务器连同值一起放进资源库，不改 Agent 的文件；资源库已有同名是 `agentLibrary.serverExists`，满了是 `agentLibrary.libraryFull`。
+- **粘贴解析**：`agentLibrary.parseServers {text}` 把用户粘贴的 JSON（可带注释和末尾逗号，也可以只是一个 `"名称": {…}` 成员）解析成 `save` 用的服务器，不保存。支持 `mcpServers`、`servers`、`context_servers`、`mcp` 下的服务器表、单个服务器对象、服务器数组和名称到服务器的对象；语法错误给出行和列（按字符计），条目问题给出 JSON 指针和原因。
+
+### 只在 Agent 里的条目
+
+`read` 的 `found` 把 Agent 里有、资源库里没有的条目按项归组，宿主不用自己再比：MCP 服务器按名称，Hooks 按事件、匹配器、命令和超时，技能按名称（先是技能目录里的，再是 CLI 自己装的）。每组列出各 Agent 的副本和它是第几种写法（`variant`），资源库有同名项时标出副本和资源库那份是否不同（`differsFromLibrary`），并说明能否导入、从哪个 Agent 导入（`importFrom`）或为什么不能（`reason`）。两个副本只差在值上也算两种写法，但组里不带值。
 
 ### 指令文件
 
@@ -121,6 +136,9 @@ Core 替换 Agent 的任何一个文件之前，都先把它备份到资源库�
 | [Native sessions](../../contract/v1/README.md#native-sessions) | 启动流程、通知、宿主方法、会话事件 |
 | [Session records](../../contract/v1/README.md#session-records) | 会话来源、`scan` 与 `read` 函数、汇总和拒绝码 |
 | [Agent configuration](../../contract/v1/README.md#agent-configuration) | `configuration` 声明、资源库的存储、命令和筛选、`read` 与 `edit` 函数、限制和拒绝码 |
+| [MCP servers](../../contract/v1/README.md#mcp-servers) | 服务器的额外字段、值的只写规则、按声明写入、状态和从 Agent 导入 |
+| [Found items](../../contract/v1/README.md#found-items) | 只在 Agent 里的条目怎么分组、比较和导入 |
+| [Pasted servers](../../contract/v1/README.md#pasted-servers) | `agentLibrary.parseServers` 支持的写法和问题原因 |
 | [Instruction files](../../contract/v1/README.md#instruction-files) | 指令文件里 Lithe 的块、状态、保存后同步、并入资源库和已有数据的迁移 |
 | [Models and providers](../../contract/v1/README.md#models-and-providers) | `configuration.providers`、`agentProviders.*` 命令、快照与修改、隐私规则和拒绝码 |
 | [Backups and restore](../../contract/v1/README.md#backups-and-restore) | 资源库和供应商修改前的备份、`backup` 状态、`agentProviders.restore` 与拒绝码 |
@@ -214,13 +232,28 @@ and the [shared Core/desktop fixture](../../../../rust/fixtures/agents/turn-inte
 The host's agent library keeps one copy of instructions, skills, MCP servers and hooks; once the user turns them on per agent, Core writes them into each CLI's own configuration. The plugin only declares `configuration`:
 
 - `instructions` and `skills`: the user instruction file and the user skills directory the CLI reads. Core reads and writes them itself: in the instruction file it writes only its own block (see "Instruction files" below), and every line outside it is the user's and kept byte for byte; it puts skills into the skills directory as symbolic links. Skills outside the library are shown and never changed.
-- `files` with `read` and `edit`: the CLI configuration files that hold MCP servers and hooks. Only the backend knows their format. `read` reports the servers and hooks a file holds (names only for environment variables and headers), and `edit` changes only the staged copy Core gives it and keeps everything else in the file. Core checks the copy and replaces the file atomically, refusing when the file changed meanwhile.
+- `files` with `read` and `edit`: the CLI configuration files that hold MCP servers and hooks. Only the backend knows their format. `read` reports the servers and hooks a file holds, and `edit` changes only the staged copy Core gives it and keeps everything else in the file. Core checks the copy and replaces the file atomically, refusing when the file changed meanwhile.
+- `mcpServers`: what the CLI's MCP servers can hold. `transports` lists the transports the CLI connects with (`stdio`, `http`, `sse`; absent is all), and `fields` the further fields it keeps: `environment` (environment variables), `headers`, `enabled` (the switch), `disabledTools`, `startupTimeout` and `callTimeout`; absent is none. Core writes into the agent only the fields it declares; see "MCP servers" below.
 - What the CLI installed itself, such as the MCP servers, hooks and skills a CLI plugin brings, has `origin: "agent"`; the host shows it and never changes it.
 - The host shows each agent by the `displayName` and `icon` its plugin declares and never special-cases agents by name.
 
 Every change comes only from a user action. Core reads and writes only the declared paths. An agent whose plugin is not granted `agents.configuration` is listed with `mayConfigure: false`, and Core reads and changes nothing of it. Core backs up an instruction or configuration file before replacing it; see "Backups before a change, and restore" below. The commands are the `agentLibrary.*` commands of the Rust Core API.
 
-`agentLibrary.read` takes optional `query` (text in a name, description and so on, ignoring case), `agent` with `presence` (`present` or `missing`, given together) and `sort` (`name` or `agentCount`). Without them the answer is exactly as before; with them the library still comes whole, since `save` replaces all of it, and `matches` lists the kept MCP server names, hook `id`s and skill names in order.
+`agentLibrary.read` takes optional `query` (text in a name, note, description and so on, ignoring case), `agent` with `presence` (`present` or `missing`, given together) and `sort` (`name` or `agentCount`). Without them the answer is exactly as before; with them the library still comes whole, since `save` replaces all of it, and `matches` lists the kept MCP server names, hook `id`s and skill names in order. `read` also answers the library directory `directory`, why each item is in its state for each agent (`stateDetails`), and the groups of what agents hold outside the library (`found`; see "Items only in agents" below).
+
+### MCP servers
+
+Beyond its name, transport, command, arguments and URL, a library server may have environment variables `environment` or headers `headers` (`{name, value?}`), a note `note`, a switch `enabled`, `pausedAgents` (the agents it was taken out of when switched off, to put it back into when switched on), the tools agents leave out `disabledTools`, startup and per-call timeouts in seconds, and an icon `icon` (`{type, data}`: PNG, JPEG, GIF or WebP, at most 32 KiB decoded from Base64; Core fetches no icon). The note, the icon and `pausedAgents` stay in the library.
+
+- **Values are write-only**: the values of variables and headers are kept in `library.json`, owner-only. `read` gives only `{name, valueSet}`; in a `save`, a variable without `value` keeps the value the library has for the same variable of the server of the same name, and a renamed server gives its old name as `renamedFrom`. A `put` hands the values to the plugin's `edit`, and the plugin's `read` reports them too, so Core can tell whether the agent holds the library's server and can import it with its values. No answer but that of `parseServers`, no refusal and no log carries a value.
+- **Written as declared**: a server whose transport the agent does not take is not written (`agentLibrary.transportUnsupported`); one with variables or headers goes only to an agent that keeps them (`agentLibrary.fieldUnsupported`), and only when each has a value (`agentLibrary.valueMissing`); a switched-off server goes as `enabled: false` only to an agent that keeps the switch and to no other (`agentLibrary.serverOff`), which the host takes it out of with `remove` and notes in `pausedAgents`; tools left out and timeouts go only to an agent that keeps them, are left out otherwise, and are listed in `unsupportedFields` of `stateDetails`.
+- **States**: `on` when the agent's server of that name is what a `put` writes (comparing only the fields the agent keeps); `conflict` when it differs; `unsupported` when the agent has none and cannot take it (`reason` says why); otherwise `off`.
+- **Importing from an agent**: `apply` with `{category: "mcpServers", op: "import", name, revision}` takes the agent's server with its values into the library without changing the agent's files; a server of that name already in the library is `agentLibrary.serverExists`, a full library `agentLibrary.libraryFull`.
+- **Pasted text**: `agentLibrary.parseServers {text}` reads the JSON the user pasted (comments and trailing commas allowed, or just one `"name": {…}` member) into servers in the shape `save` takes, and saves nothing. It reads the server maps under `mcpServers`, `servers`, `context_servers` and `mcp`, one server object, an array of servers, and an object of servers by name; a syntax error gives its line and column (in characters), and a problem with an entry its JSON pointer and reason.
+
+### Items only in agents
+
+`found` in `read` groups what agents hold outside the library, so the host compares nothing itself: MCP servers by name, hooks by event, matcher, command and timeout, skills by name (the skills directories first, then what the CLIs installed). Each group lists each agent's copy and which distinct copy it is (`variant`), marks, when the library has an item of the name, whether the copy differs from it (`differsFromLibrary`), and says whether the library can import it and from which agent (`importFrom`) or why not (`reason`). Two copies that differ only in a value are two variants, and no group carries a value.
 
 ### Instruction files
 
@@ -277,6 +310,9 @@ Before Core replaces any of an agent's files, it backs the file up under `backup
 | [Native sessions](../../contract/v1/README.md#native-sessions) | Launch flow, notifications, host methods, session events |
 | [Session records](../../contract/v1/README.md#session-records) | Session sources, the `scan` and `read` functions, totals, and refusal codes |
 | [Agent configuration](../../contract/v1/README.md#agent-configuration) | The `configuration` declaration, the library's storage, commands and filters, the `read` and `edit` functions, limits, and refusal codes |
+| [MCP servers](../../contract/v1/README.md#mcp-servers) | A server's further fields, write-only values, writing by declaration, states, and importing from an agent |
+| [Found items](../../contract/v1/README.md#found-items) | How items only in agents are grouped, compared and imported |
+| [Pasted servers](../../contract/v1/README.md#pasted-servers) | The shapes `agentLibrary.parseServers` reads and its problem reasons |
 | [Instruction files](../../contract/v1/README.md#instruction-files) | Lithe's block in the instruction file, its states, the sync after a save, import, and how existing data is migrated |
 | [Models and providers](../../contract/v1/README.md#models-and-providers) | `configuration.providers`, the `agentProviders.*` commands, snapshots and changes, privacy rules, and refusal codes |
 | [Backups and restore](../../contract/v1/README.md#backups-and-restore) | Backups before library and providers changes, the `backup` status, `agentProviders.restore` and its refusal codes |

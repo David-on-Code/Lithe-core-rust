@@ -1,5 +1,7 @@
 //! The agent library: saving with revisions, MCP servers and hooks through a
-//! staged copy the synthetic plugin edits, instructions, skills and grants.
+//! staged copy the synthetic plugin edits, instructions, skills and grants;
+//! the `servers` tests cover server fields, values, imports, found groups
+//! and pasted text.
 
 use super::*;
 
@@ -54,6 +56,8 @@ fn configuration_read(params: &Value) -> Result<Value, AgentCallFailure> {
         .and_then(|files| files.iter().find(|file| file["id"] == "main"))
         .ok_or_else(|| failure("plugin.params.invalid"))?;
     let config = read_file(Path::new(file["path"].as_str().unwrap()));
+    // `extraServers` lists servers as reported, for a second server of a
+    // name, which the map cannot hold.
     let servers: Vec<Value> = config["servers"]
         .as_object()
         .map(|servers| {
@@ -67,9 +71,17 @@ fn configuration_read(params: &Value) -> Result<Value, AgentCallFailure> {
                     }
                     row
                 })
-                .collect()
+                .collect::<Vec<_>>()
         })
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .into_iter()
+        .chain(
+            config["extraServers"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default(),
+        )
+        .collect();
     let hooks: Vec<Value> = config["hooks"]
         .as_array()
         .cloned()
@@ -719,6 +731,18 @@ fn malformed_requests_and_a_damaged_library_file_are_refused_each_with_its_own_c
             .refused("agentLibrary.removeSkill", json!({ "name": "absent" })),
         "agentLibrary.unknownItem"
     );
+    // A library Core could not read back is never written.
+    let sets: Vec<Value> = (0..33)
+        .map(|index| json!({ "id": format!("s{index}"), "name": "S", "text": "x".repeat(256 * 1024) }))
+        .collect();
+    assert_eq!(
+        test.harness.refused(
+            "agentLibrary.save",
+            json!({ "revision": "empty", "library": { "instructions": { "sets": sets } } }),
+        ),
+        "agentLibrary.libraryTooLarge"
+    );
+    assert!(!test.library.join("library.json").exists());
     fs::create_dir_all(&test.library).unwrap();
     fs::write(
         test.library.join("library.json"),
@@ -733,3 +757,4 @@ fn malformed_requests_and_a_damaged_library_file_are_refused_each_with_its_own_c
 
 mod backups;
 mod instructions;
+mod servers;

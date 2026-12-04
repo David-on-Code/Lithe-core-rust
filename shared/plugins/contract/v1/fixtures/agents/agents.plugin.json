@@ -86,6 +86,18 @@
         ],
         "read": "example.configuration.read",
         "edit": "example.configuration.edit",
+        "mcpServers": {
+          "transports": [
+            "stdio",
+            "http"
+          ],
+          "fields": [
+            "environment",
+            "headers",
+            "enabled",
+            "disabledTools"
+          ]
+        },
         "providers": {
           "read": "example.providers.read",
           "edit": "example.providers.edit",

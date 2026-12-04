@@ -512,7 +512,8 @@
       "dependentRequired": {
         "read": ["files"],
         "edit": ["read"],
-        "providers": ["files"]
+        "providers": ["files"],
+        "mcpServers": ["read"]
       },
       "if": {"required": ["files"], "properties": {"files": {"minItems": 1}}},
       "then": {"anyOf": [{"required": ["read"]}, {"required": ["providers"]}]},
@@ -583,6 +584,26 @@
             "listKeptBy": {
               "description": "Added within agents 0. Who keeps the list of custom providers. cli (the default): the CLI's configuration holds every provider, each with its key if one is set. lithe: the CLI's configuration holds one active custom endpoint, Lithe keeps the list of providers the user saved (without keys; the plugin keeps each key through credentials), and setProvider hands the plugin the chosen provider's whole definition.",
               "enum": ["cli", "lithe"]
+            }
+          }
+        },
+        "mcpServers": {
+          "description": "Added within agents 0. What the CLI's MCP servers can hold, as read reports them and edit writes them; needs read. Absent, the CLI takes every transport and none of the fields. Core never writes a server whose transport, environment variables or headers the CLI cannot keep, writes a switched-off server only into a CLI that keeps enabled, and leaves out disabledTools and timeouts the CLI does not keep.",
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "transports": {
+              "description": "The transports the CLI connects with; absent is all of them.",
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": {"enum": ["stdio", "http", "sse"]}
+            },
+            "fields": {
+              "description": "The server fields beyond name, transport, command, args and url that the CLI keeps. environment and headers: read reports each variable's value and edit writes it. enabled: the CLI keeps a server switched off. disabledTools: tools the CLI leaves out. startupTimeout and callTimeout: startupTimeoutSeconds and callTimeoutSeconds.",
+              "type": "array",
+              "uniqueItems": true,
+              "items": {"enum": ["environment", "headers", "enabled", "disabledTools", "startupTimeout", "callTimeout"]}
             }
           }
         }
