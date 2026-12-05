@@ -395,6 +395,12 @@ fn invalid_records_fail_their_file_only() {
         &valid,
         &(session_line("s5", "/w", 1_000) + &call_line("ok", 2, "m", 1, 2)),
     );
+    let prompt_after = fixture.file("f.jsonl");
+    append(
+        &prompt_after,
+        &(session_line("s6", "/w", 1_000)
+            + &line(json!({ "type": "call", "key": "c6", "at": 1, "badPrompt": true }))),
+    );
 
     let report = fixture.sync(&[
         sentence_label.clone(),
@@ -402,8 +408,9 @@ fn invalid_records_fail_their_file_only() {
         text_id.clone(),
         control_cwd.clone(),
         valid,
+        prompt_after.clone(),
     ]);
-    assert_eq!(report.files_failed, 4);
+    assert_eq!(report.files_failed, 5);
     let failed: Vec<&Path> = report
         .failures
         .iter()
@@ -411,7 +418,13 @@ fn invalid_records_fail_their_file_only() {
         .collect();
     assert_eq!(
         failed,
-        [&sentence_label, &outside_range, &text_id, &control_cwd]
+        [
+            &sentence_label,
+            &outside_range,
+            &text_id,
+            &control_cwd,
+            &prompt_after
+        ]
     );
     assert!(report
         .failures
@@ -422,6 +435,43 @@ fn invalid_records_fail_their_file_only() {
         session_ids(&sessions(&fixture.store, every_session())),
         ["s5"]
     );
+}
+
+/// A call names the prompt of its turn even when the prompt was read in an
+/// earlier sync, and carries how much of its file the cache read and under
+/// which generation, so a viewer can page to it.
+#[test]
+fn calls_keep_their_prompt_range_and_their_file_reading() {
+    let mut fixture = Fixture::new("prompt-ranges");
+    fixture.store.limits = LINE_CHUNKS;
+    let path = fixture.file("a.jsonl");
+    let session = session_line("s1", "/w", 1_000);
+    let prompt = format!("{}\n", json!({ "type": "prompt" }));
+    append(&path, &(session.clone() + &prompt));
+    fixture.sync(std::slice::from_ref(&path));
+    append(
+        &path,
+        &(call_line("c1", 1_100, "m", 1, 2) + &call_line("c2", 1_200, "m", 3, 4)),
+    );
+    let report = fixture.sync(std::slice::from_ref(&path));
+    assert_eq!(report.files_failed, 0);
+
+    let start = session.len() as u64;
+    let expected = Some(ByteRange {
+        start,
+        end: start + prompt.len() as u64,
+    });
+    let entries = fixture.calls();
+    assert_eq!(keys(&entries), ["c1", "c2"]);
+    assert!(entries
+        .iter()
+        .all(|entry| entry.call.prompt_range == expected));
+    let size = fs::metadata(&path).expect("the file").len();
+    let listed = sessions(&fixture.store, every_session());
+    for entry in &entries {
+        assert_eq!(entry.read_bytes, size);
+        assert_eq!(entry.generation, listed[0].generation);
+    }
 }
 
 #[test]
@@ -675,15 +725,17 @@ fn a_rebuild_with_other_chunks_gives_the_same_records() {
     let mut whole = SessionStore::open(&dir.path().join("whole")).expect("open");
     sync_as(&mut whole, AGENT, &files);
 
-    assert_eq!(
-        calls(&incremental, &CallFilter::default()),
-        calls(&whole, &CallFilter::default())
-    );
+    // Each cache reads a file under its own generation; the records are the same.
+    let same_reading = |store: &SessionStore| {
+        let mut entries = calls(store, &CallFilter::default());
+        entries.iter_mut().for_each(|entry| entry.generation = 0);
+        entries
+    };
+    assert_eq!(same_reading(&incremental), same_reading(&whole));
     assert_eq!(
         keys(&calls(&whole, &CallFilter::default())),
         ["c1", "c2", "c3", "c4"]
     );
-    // Each cache reads a file under its own generation; the records are the same.
     let records = |store: &SessionStore| {
         let mut entries = sessions(store, every_session());
         entries.iter_mut().for_each(|entry| entry.generation = 0);
@@ -1217,6 +1269,7 @@ fn daily_overview_tracks_replaced_and_forgotten_copies() {
         today_ms: 5 * DAY,
         initial_offset: 0,
         offsets: vec![],
+        speeds: false,
     };
     let filter = CallFilter {
         agents: vec![AGENT.into()],
@@ -1326,6 +1379,7 @@ fn warm_overview_answers_from_saved_days_and_busy_writer_keeps_precise_results()
         today_ms: 3 * DAY,
         initial_offset: 0,
         offsets: vec![],
+        speeds: false,
     };
     let expected = |filter: &CallFilter| {
         let mut sums = Summarizer::new(GroupBy::All, None).detailed();
@@ -1475,6 +1529,7 @@ fn overview_reuses_only_days_with_identical_calendar_bounds() {
             today_ms: 4 * DAY - i64::from(offset) * 1000,
             initial_offset: offset,
             offsets: vec![],
+            speeds: false,
         };
         let answer = f
             .store

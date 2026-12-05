@@ -7,7 +7,8 @@
 //! and nothing downstream fills it in.
 //!
 //! None of these records carries conversation text except [`IndexSpan::text`],
-//! which the store splits into index terms and drops.
+//! which the store splits into index terms and drops. Titles, thread tasks and
+//! prompts are byte ranges, read again from the file when they are shown.
 
 use std::path::Path;
 
@@ -121,8 +122,39 @@ pub struct CallRecord {
     /// names it (for example `rateLimited`). Never the error message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_category: Option<String>,
+    /// The account that made the request, as the agent names it, for example
+    /// a login or an organization ID. A label: Core groups and filters by it
+    /// and never interprets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    /// What the request was for, as the agent names it, for example the main
+    /// conversation, a subagent or a title. A label: Core groups and filters
+    /// by it and never interprets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<String>,
+    /// Whether the request was cancelled before it finished, by the user or
+    /// the agent. A cancelled request is not a failed one: it carries no
+    /// `error_category`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cancelled: bool,
+    /// How many tool calls the response asked for, when the agent records it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_uses: Option<u64>,
     /// The bytes of the session file that record the request.
     pub range: ByteRange,
+    /// The bytes of the same file that hold the prompt the user sent to start
+    /// the turn this request belongs to: what the user typed, never a tool
+    /// result or context the agent added. Every request of a turn may carry the
+    /// same range, which may lie in an earlier chunk, and it ends at or before
+    /// `range.end`. A prompt is conversation text, so the cache keeps where it
+    /// is, and a viewer reads it like a message. A parser reports it only when
+    /// Core asks for prompt ranges, and leaves it out when it cannot tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_range: Option<ByteRange>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// What a session file says about a session. A parser reports it whenever

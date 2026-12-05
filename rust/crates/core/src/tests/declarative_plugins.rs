@@ -308,7 +308,10 @@ fn agents_are_reviewed_programs() {
         .filter(|program| {
             matches!(
                 program["kind"].as_str(),
-                Some("agent") | Some("agentSessions") | Some("agentConfiguration")
+                Some("agent")
+                    | Some("agentLatestVersion")
+                    | Some("agentSessions")
+                    | Some("agentConfiguration")
             )
         })
         .cloned()
@@ -327,8 +330,23 @@ fn agents_are_reviewed_programs() {
                 "editable": true,
                 "instructions": ["${env:EXAMPLE_HOME}/INSTRUCTIONS.md", "${userHome}/.example/INSTRUCTIONS.md"],
                 "skills": ["${userHome}/.example/skills"],
-                "providers": {"operations": ["addProvider", "updateProvider", "removeProvider", "setModel", "setEffort", "setSpeed", "setModelMenu", "setProvider"]}
+                "providers": {
+                    "operations": ["addProvider", "updateProvider", "removeProvider", "setModel", "setEffort", "setSpeed", "setModelMenu", "setProvider"],
+                    "probes": ["fetchModels", "testConnection"],
+                    "editsHeaders": true
+                },
+                "mcpServers": {"transports": ["stdio", "http"], "fields": ["environment", "headers", "enabled", "disabledTools"]},
+                "hooks": {"events": {
+                    "turn-end": {"event": "TurnEnded"},
+                    "before-tool": {"event": "ToolStarting", "matchers": {"shell": "shell_exec", "edit": "file_write|file_patch"}},
+                    "after-tool": {"event": "ToolFinished", "matchers": {"shell": "shell_exec", "edit": "file_write|file_patch"}},
+                    "session-start": {"event": "SessionOpened", "matchers": {"startup": "new", "resume": "resumed"}}
+                }},
+                "subagents": {"roots": ["${userHome}/.example/agents"], "extension": "md"},
+                "commands": {"roots": ["${userHome}/.example/commands"], "extension": "md"},
+                "rules": {"roots": ["${userHome}/.example/rules"], "extension": "md"}
             }),
+            json!({"kind": "agentLatestVersion", "agentID": "example", "tool": "example-agent", "function": "example.latestVersion"}),
             json!({
                 "kind": "agentSessions",
                 "agentID": "example",

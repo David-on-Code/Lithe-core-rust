@@ -29,7 +29,12 @@ fn record(key: &str, at: i64) -> CallRecord {
         compaction: false,
         request_id: None,
         error_category: None,
+        account: None,
+        purpose: None,
+        cancelled: false,
+        tool_uses: None,
         range: ByteRange { start: 0, end: 1 },
+        prompt_range: None,
     }
 }
 
@@ -37,6 +42,8 @@ fn entry(call: CallRecord) -> CallEntry {
     CallEntry {
         agent: "test-agent".to_string(),
         path: "/sessions/a.jsonl".to_string(),
+        read_bytes: 1,
+        generation: 1,
         cwd: Some("/w".to_string()),
         call,
     }

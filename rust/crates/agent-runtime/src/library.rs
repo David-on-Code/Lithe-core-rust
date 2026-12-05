@@ -1,32 +1,48 @@
-//! Lithe's agent library (plan API-45): MCP servers, hooks, skills and
-//! instruction sets the user keeps once and turns on for each agent.
+//! Lithe's agent library (plan API-45): MCP servers, hooks, skills,
+//! instruction sets, subagents, slash commands, rules and environment
+//! variables the user keeps once and turns on for each agent.
 //!
 //! The library is Lithe's own data, in a directory of the platform's
 //! application data that the host names with `agentLibrary.configure`:
-//! `library.json` holds the servers, hooks and instruction sets,
-//! `skills/<name>/` holds one directory per skill, `state.json` records what
-//! Core last wrote to each agent's instruction file, `staging/` holds the
-//! copies plugins edit, `backups/` the agents' files as they were before
-//! Lithe changed them (`backups` module), `saved-providers.json` the
-//! providers Lithe keeps for an agent whose CLI holds one endpoint, and
-//! `models.json` the models the user hid from Lithe's pickers
-//! (`providers` module).
+//! `library.json`, owner-only, holds the servers with the values of their
+//! environment variables and headers (`servers` module), the hooks with their
+//! names and descriptions, which no agent is given (`hooks` module), the
+//! subagents, commands and rules (`documents` module), the environment
+//! variables with their values (`environment` module), and the instruction
+//! sets, `skills/<name>/` holds one directory per skill, `sources.json`,
+//! owner-only, the folder each skill copied in from this machine came from,
+//! when, and the digest of what was copied (`skills` module), written when
+//! such a skill is installed or reinstalled and dropped with the skill,
+//! `state.json` records what Core last wrote to each agent's instruction file
+//! and each document file, `staging/` holds the copies plugins edit and the
+//! skills being copied in, `backups/` the agents' files as they were before
+//! Lithe changed them and the versions of a skill Lithe replaced (`backups`
+//! module), `saved-providers.json` the providers Lithe keeps for an agent
+//! whose CLI holds one endpoint, `models.json` the models the user hid from
+//! Lithe's pickers (`providers` module), and `plans.json` the plans the user
+//! saved: each agent's model and library switches, applied in one step
+//! (`plans` module).
 //!
 //! What an agent has is read from the agent's own files every time and never
 //! kept. An agent plugin declares where they are (`configuration` in the
 //! manifest). Core reads the instruction file and the skills directory
-//! itself; the plugin backend reads the MCP servers and hooks from the CLI's
+//! itself and lists the document directories; the plugin backend reads the
+//! MCP servers, hooks, environment variables and documents from the CLI's
 //! own formats. A library item is on for an agent when the agent's files hold
-//! an identical item.
+//! an identical item; a document, when its file still holds what Core wrote
+//! for the library's document as it is now.
 //!
 //! Core changes an agent's files only for a user request, only for a plugin
 //! granted `agents.configuration`, and only in these ways:
 //!
-//! - MCP servers and hooks: Core copies the file into `staging/`, the plugin
-//!   edits only the copy, the plugin reads the copy back to show the change
-//!   took effect, and Core replaces the file with the copy if the file has
-//!   not changed since it was copied. The replacement is a new file, with the
-//!   old file's permissions, renamed over it.
+//! - MCP servers, hooks and environment variables: Core copies the file into
+//!   `staging/`, the plugin edits only the copy, the plugin reads the copy
+//!   back to show the change took effect, and Core replaces the file with the
+//!   copy if the file has not changed since it was copied. The replacement is
+//!   a new file, with the old file's permissions, renamed over it.
+//! - Subagents, commands and rules (`documents` module): one file each, made
+//!   the same way through a staged copy of that file; removing one removes
+//!   its file.
 //! - Skills: a library skill is turned on as a symbolic link in the agent's
 //!   skills directory; turning it off removes only a link into the library.
 //! - Instructions (`instructions` module): Core writes only its own block of
@@ -37,34 +53,67 @@
 //! - Model, providers and profiles (`providers` module): the same staged
 //!   copy, for the operations the manifest declares.
 //!
-//! Every file Core replaces, the instruction file included, is backed up
-//! first, and the change fails unwritten when it cannot be; a skill link
-//! replaces nothing. A restore puts the agent's files back whichever kind of
+//! Every file Core replaces or removes, the instruction file included, is
+//! backed up first, and the change fails unwritten when it cannot be; a
+//! skill link replaces nothing. A restore puts the agent's files back whichever kind of
 //! change wrote them.
 //!
+//! The library's own skills are made, edited, copied in from a folder and
+//! installed again from it by the `skills` module; Core changes no file of
+//! a skill outside the library for that.
+//!
+//! `agentLibrary.read` also answers, for the host to show without rules of
+//! its own, why a server cannot be put into an agent and which of its
+//! fields the agent does not keep, and the items agents hold that the
+//! library does not, grouped (`found` module). `agentLibrary.parseServers`
+//! reads servers out of JSON the user pasted (`paste` module).
+//!
+//! `agentLibrary.checkServer` starts or reaches a library server the way an
+//! agent does and lists its tools (`health` module);
+//! `agentLibrary.serverProcesses` and `agentLibrary.endServerProcess` list
+//! the processes of this machine that run a library server and end one the
+//! user chose (`processes` module).
+//!
 //! Logs carry plugin and agent IDs, categories, counts and codes, never
-//! names, commands, paths or text.
+//! names, commands, paths, text or a variable's value.
 
 mod backups;
+mod documents;
+mod environment;
+mod found;
+mod health;
+mod hooks;
 mod instructions;
+mod paste;
+mod plans;
+mod processes;
 mod providers;
 mod saved;
+mod servers;
+mod skills;
 
 #[cfg(test)]
 pub(crate) use providers::is_endpoint_for_test;
 
 use crate::backend::BackendLink;
 use crate::catalog::CatalogAgent;
-use crate::{log, Runtime};
-use lithe_plugin_agents::{resolve_root, ConfigurationDeclaration};
+use crate::files::{
+    read_bounded, replace_file, replace_file_owner_only, sibling_temporary, ReadFailure,
+};
+use crate::{log, refusal, require_user, Runtime};
+use documents::{AgentDocument, Directory, Document, DocumentParam, DocumentRecord, Kind};
+use environment::{AgentVariable, LibraryVariable};
+use lithe_plugin_agents::{
+    is_cli_hook_event, resolve_root, ConfigurationDeclaration, HooksDeclaration, McpServerSupport,
+};
 use lithe_protocol::{CoreError, ErrorCode};
-use lithe_request_context::Source;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use servers::{AgentServer, Blocked, Plan, Server};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError, RwLock};
@@ -89,7 +138,6 @@ const FUNCTION_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_SERVERS: usize = 256;
 const MAX_HOOKS: usize = 256;
 const MAX_HOOK_EVENTS: usize = 64;
-const MAX_EVENT_BYTES: usize = 64;
 const MAX_SKILLS: usize = 512;
 const MAX_NAME_CHARS: usize = 128;
 const MAX_TEXT_BYTES: usize = 4096;
@@ -125,37 +173,15 @@ pub(crate) struct Library {
     writing: Mutex<()>,
     /// The models each agent's plugin last listed.
     catalogs: providers::Catalogs,
+    /// The server checks running now.
+    checks: health::Checks,
 }
 
 // ---------------------------------------------------------------------------
 // The library's data.
 
-/// How a client reaches an MCP server.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum Transport {
-    Stdio,
-    Http,
-    Sse,
-}
-
-/// An MCP server of the library. A server with environment variables or
-/// headers is not kept in version 0: their values are secrets Lithe does not
-/// store.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Server {
-    name: String,
-    transport: Transport,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    command: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    args: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    url: Option<String>,
-}
-
-/// A hook command as the agents run it.
+/// A hook command as an agent's files hold it: the CLI's own event and
+/// matcher.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Hook {
@@ -178,28 +204,27 @@ impl Hook {
     }
 }
 
-/// A hook of the library, with an ID the host chose.
+/// A hook of the library, with an ID the host chose; the `hooks` module
+/// checks it and writes it into agents.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct LibraryHook {
     id: String,
+    /// What the user calls the hook; only the library keeps it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    /// What the hook is for; only the library keeps it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+    /// A portable event of `HOOK_EVENTS`, or an event as the CLIs name it.
     event: String,
+    /// For a portable event, one of the matchers it takes; for a CLI's
+    /// event, the CLI's own matcher. Empty is none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     matcher: Option<String>,
     command: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     timeout_seconds: Option<u32>,
-}
-
-impl LibraryHook {
-    fn hook(&self) -> Hook {
-        Hook {
-            event: self.event.clone(),
-            matcher: self.matcher.clone().filter(|m| !m.is_empty()),
-            command: self.command.clone(),
-            timeout_seconds: self.timeout_seconds,
-        }
-    }
 }
 
 /// A named instruction text, and which agents get it.
@@ -286,6 +311,34 @@ struct LibraryData {
     hooks: Vec<LibraryHook>,
     #[serde(default)]
     instructions: Instructions,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    subagents: Vec<Document>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    commands: Vec<Document>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    rules: Vec<Document>,
+    /// Environment variables with their values, which are secrets.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    environment: Vec<LibraryVariable>,
+}
+
+impl LibraryData {
+    /// The library's documents of `kind`.
+    fn documents(&self, kind: Kind) -> &[Document] {
+        match kind {
+            Kind::Subagents => &self.subagents,
+            Kind::Commands => &self.commands,
+            Kind::Rules => &self.rules,
+        }
+    }
+
+    fn documents_mut(&mut self, kind: Kind) -> &mut Vec<Document> {
+        match kind {
+            Kind::Subagents => &mut self.subagents,
+            Kind::Commands => &mut self.commands,
+            Kind::Rules => &mut self.rules,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -315,6 +368,10 @@ struct StateFile {
     /// reads as text Lithe did not write.
     #[serde(default)]
     instructions: BTreeMap<String, String>,
+    /// What Core last wrote of each library document into each agent, by
+    /// agent key and then by `<category>/<name>` (`documents` module).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    documents: BTreeMap<String, BTreeMap<String, DocumentRecord>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -328,42 +385,6 @@ struct StateFile {
 enum Origin {
     User,
     Agent,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct AgentServer {
-    name: String,
-    transport: Transport,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    command: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    args: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    url: Option<String>,
-    /// Names of the environment variables the server is given; never values.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    environment_names: Vec<String>,
-    /// Names of the HTTP headers the server is sent; never values.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    header_names: Vec<String>,
-    origin: Origin,
-    /// What installed it when `origin` is `agent`, such as a CLI plugin.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    provider: Option<String>,
-}
-
-impl AgentServer {
-    /// Whether it is exactly `server`, with nothing Lithe does not keep.
-    fn is(&self, server: &Server) -> bool {
-        self.environment_names.is_empty()
-            && self.header_names.is_empty()
-            && self.name == server.name
-            && self.transport == server.transport
-            && self.command == server.command
-            && self.args == server.args
-            && self.url == server.url
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -405,6 +426,8 @@ struct Targets {
     mcp_servers: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     hooks: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    environment: Option<String>,
 }
 
 /// The answer of a configuration `read` function.
@@ -424,10 +447,34 @@ struct Snapshot {
     skills: Vec<ProvidedSkill>,
     #[serde(default)]
     targets: Targets,
+    #[serde(default)]
+    subagents: Vec<AgentDocument>,
+    #[serde(default)]
+    commands: Vec<AgentDocument>,
+    #[serde(default)]
+    rules: Vec<AgentDocument>,
+    /// The environment variables the CLI gives the processes it starts.
+    #[serde(default)]
+    environment: Vec<AgentVariable>,
+}
+
+impl Snapshot {
+    /// The agent's documents of `kind`, in the order `read` reported them.
+    fn documents(&self, kind: Kind) -> &[AgentDocument] {
+        match kind {
+            Kind::Subagents => &self.subagents,
+            Kind::Commands => &self.commands,
+            Kind::Rules => &self.rules,
+        }
+    }
 }
 
 /// Whether a re-read staged copy shows the change the plugin was asked for.
 type ShowsChange = Box<dyn Fn(&Snapshot) -> bool>;
+
+/// One item's state for one agent: the agent key, the state and its
+/// details when there is something to say.
+type AgentState<'a> = (&'a str, &'static str, Option<Value>);
 
 /// The answer of a configuration `edit` function.
 #[derive(Debug, Deserialize)]
@@ -489,13 +536,6 @@ fn is_item_id(id: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
 
-/// A hook event as the CLIs name them: ASCII letters, digits and `_`.
-fn is_event(event: &str) -> bool {
-    !event.is_empty()
-        && event.len() <= MAX_EVENT_BYTES
-        && event.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
-
 /// An environment variable or header name: ASCII letters, digits, `_` and
 /// `-`, 1 to 128 bytes.
 fn is_variable_name(name: &str) -> bool {
@@ -517,48 +557,14 @@ fn is_skill_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
 }
 
-fn check_transport(
-    transport: Transport,
-    command: Option<&str>,
-    args: &[String],
-    url: Option<&str>,
-    field: &str,
-) -> Check {
-    check_optional_text(command, &format!("{field}.command"))?;
-    check_optional_text(url, &format!("{field}.url"))?;
-    if args.len() > MAX_ARGUMENTS {
-        return Err(format!("{field}.args"));
-    }
-    for (index, argument) in args.iter().enumerate() {
-        check_text(argument, &format!("{field}.args[{index}]"), false)?;
-    }
-    match transport {
-        Transport::Stdio => {
-            if command.is_none_or(|command| command.trim().is_empty()) || url.is_some() {
-                return Err(format!("{field}.command"));
-            }
-        }
-        Transport::Http | Transport::Sse => {
-            let web =
-                url.is_some_and(|url| url.starts_with("http://") || url.starts_with("https://"));
-            if !web || command.is_some() || !args.is_empty() {
-                return Err(format!("{field}.url"));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn check_hook_fields(
-    event: &str,
+/// Checks the matcher, command and timeout of a hook at `field`; its event
+/// is checked by the caller, since a library hook may name a portable one.
+fn check_hook_body(
     matcher: Option<&str>,
     command: &str,
     timeout: Option<u32>,
     field: &str,
 ) -> Check {
-    if !is_event(event) {
-        return Err(format!("{field}.event"));
-    }
     check_optional_text(matcher, &format!("{field}.matcher"))?;
     check_text(command, &format!("{field}.command"), true)?;
     if timeout.is_some_and(|seconds| seconds == 0 || seconds > MAX_HOOK_TIMEOUT_SECONDS) {
@@ -567,20 +573,26 @@ fn check_hook_fields(
     Ok(())
 }
 
-impl Server {
-    fn check(&self, field: &str) -> Check {
-        check_name(&self.name, &format!("{field}.name"))?;
-        check_transport(
-            self.transport,
-            self.command.as_deref(),
-            &self.args,
-            self.url.as_deref(),
-            field,
-        )
-    }
-}
-
 impl LibraryData {
+    /// The library as `agentLibrary.read` answers it: what a save sends
+    /// back, with each variable's name and whether it has a value in place
+    /// of the value.
+    fn answer(&self) -> Value {
+        json!({
+            "mcpServers": self.mcp_servers.iter().map(Server::answer).collect::<Vec<_>>(),
+            "hooks": self.hooks,
+            "instructions": self.instructions,
+            "subagents": self.subagents,
+            "commands": self.commands,
+            "rules": self.rules,
+            "environment": self
+                .environment
+                .iter()
+                .map(LibraryVariable::answer)
+                .collect::<Vec<_>>(),
+        })
+    }
+
     fn check(&self) -> Check {
         if self.mcp_servers.len() > MAX_SERVERS {
             return Err("mcpServers".into());
@@ -602,13 +614,7 @@ impl LibraryData {
             if !is_item_id(&hook.id) || !ids.insert(hook.id.as_str()) {
                 return Err(format!("{field}.id"));
             }
-            check_hook_fields(
-                &hook.event,
-                hook.matcher.as_deref(),
-                &hook.command,
-                hook.timeout_seconds,
-                &field,
-            )?;
+            hooks::check(hook, &field)?;
         }
         let instructions = &self.instructions;
         if instructions.sets.len() > MAX_SETS {
@@ -652,7 +658,10 @@ impl LibraryData {
                 return Err(format!("{field}.extra"));
             }
         }
-        Ok(())
+        for kind in Kind::ALL {
+            documents::check_all(self.documents(kind), kind)?;
+        }
+        environment::check_all(&self.environment)
     }
 
     /// The instruction text of the agent `key`: the text of each set on for
@@ -690,7 +699,10 @@ fn is_agent_key(key: &str) -> bool {
 }
 
 impl Snapshot {
-    fn check(&self, file_ids: &BTreeSet<&str>) -> Check {
+    /// Checks the answer of a `read` that was given the declared files of
+    /// `file_ids` and the document files `listed`, asking for their content
+    /// when `content`.
+    fn check(&self, file_ids: &BTreeSet<&str>, listed: &[DocumentParam], content: bool) -> Check {
         if self.format != READ_FORMAT || self.version != 0 {
             return Err("format".into());
         }
@@ -698,32 +710,17 @@ impl Snapshot {
             return Err("mcpServers".into());
         }
         for (index, server) in self.mcp_servers.iter().enumerate() {
-            let field = format!("mcpServers[{index}]");
-            check_name(&server.name, &format!("{field}.name"))?;
-            check_transport(
-                server.transport,
-                server.command.as_deref(),
-                &server.args,
-                server.url.as_deref(),
-                &field,
-            )?;
-            for (list, names) in [
-                ("environmentNames", &server.environment_names),
-                ("headerNames", &server.header_names),
-            ] {
-                if names.len() > MAX_VARIABLE_NAMES || !names.iter().all(|n| is_variable_name(n)) {
-                    return Err(format!("{field}.{list}"));
-                }
-            }
-            check_optional_name(server.provider.as_deref(), &format!("{field}.provider"))?;
+            server.check(&format!("mcpServers[{index}]"))?;
         }
         if self.hooks.len() > MAX_HOOKS {
             return Err("hooks".into());
         }
         for (index, hook) in self.hooks.iter().enumerate() {
             let field = format!("hooks[{index}]");
-            check_hook_fields(
-                &hook.event,
+            if !is_cli_hook_event(&hook.event) {
+                return Err(format!("{field}.event"));
+            }
+            check_hook_body(
                 hook.matcher.as_deref(),
                 &hook.command,
                 hook.timeout_seconds,
@@ -732,7 +729,10 @@ impl Snapshot {
             check_optional_name(hook.provider.as_deref(), &format!("{field}.provider"))?;
         }
         if self.hook_events.len() > MAX_HOOK_EVENTS
-            || !self.hook_events.iter().all(|event| is_event(event))
+            || !self
+                .hook_events
+                .iter()
+                .all(|event| is_cli_hook_event(event))
             || self.hook_events.iter().collect::<BTreeSet<_>>().len() != self.hook_events.len()
         {
             return Err("hookEvents".into());
@@ -749,9 +749,14 @@ impl Snapshot {
             )?;
             check_optional_name(skill.provider.as_deref(), &format!("{field}.provider"))?;
         }
+        for kind in Kind::ALL {
+            documents::check_reported(self.documents(kind), kind, listed, content)?;
+        }
+        environment::check_reported(&self.environment)?;
         for (name, target) in [
             ("targets.mcpServers", &self.targets.mcp_servers),
             ("targets.hooks", &self.targets.hooks),
+            ("targets.environment", &self.targets.environment),
         ] {
             if target.as_deref().is_some_and(|id| !file_ids.contains(id)) {
                 return Err(name.into());
@@ -768,39 +773,6 @@ impl Snapshot {
 // ---------------------------------------------------------------------------
 // Files.
 
-/// Why a bounded read failed.
-#[derive(Debug)]
-enum ReadFailure {
-    TooLarge,
-    Io,
-}
-
-/// The bytes of the file at `path`, following links; `None` when nothing is
-/// there.
-fn read_bounded(path: &Path, max: u64) -> Result<Option<Vec<u8>>, ReadFailure> {
-    let mut file = match fs::File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(ReadFailure::Io),
-    };
-    let metadata = file.metadata().map_err(|_| ReadFailure::Io)?;
-    if !metadata.is_file() {
-        return Err(ReadFailure::Io);
-    }
-    if metadata.len() > max {
-        return Err(ReadFailure::TooLarge);
-    }
-    let mut bytes = Vec::new();
-    Read::by_ref(&mut file)
-        .take(max + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| ReadFailure::Io)?;
-    if bytes.len() as u64 > max {
-        return Err(ReadFailure::TooLarge);
-    }
-    Ok(Some(bytes))
-}
-
 fn digest(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
         .iter()
@@ -808,51 +780,20 @@ fn digest(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// A new name next to `target` for a file that replaces it.
-fn sibling_temporary(target: &Path, purpose: &str) -> Option<PathBuf> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let parent = target.parent()?;
-    let name = target.file_name()?.to_string_lossy();
-    Some(parent.join(format!(
-        ".{name}.lithe-{purpose}-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    )))
+/// [`replace_file`] for the library: a new file left behind by a failed
+/// write is logged as a [`Leftover::Temporary`].
+fn write_replacing(target: &Path, bytes: &[u8]) -> io::Result<()> {
+    replace_file(target, bytes, |error| {
+        leftover_kept(Leftover::Temporary, error)
+    })
 }
 
-/// Replaces the file at `target` with `bytes`: a new file next to it, with
-/// the old file's permissions (owner-only for a new file), written to disk,
-/// then renamed over it. `target` is never a link; callers resolve links
-/// first.
-fn write_replacing(target: &Path, bytes: &[u8]) -> io::Result<()> {
-    let temporary = sibling_temporary(target, "write")
-        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
-    let existing = fs::metadata(target).ok();
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let mode = existing
-            .as_ref()
-            .map_or(0o600, |metadata| metadata.permissions().mode() & 0o7777);
-        options.mode(mode);
-    }
-    let result = (|| {
-        let mut file = options.open(&temporary)?;
-        file.write_all(bytes)?;
-        if let Some(metadata) = &existing {
-            // The mode given to `open` is narrowed by the umask.
-            fs::set_permissions(&temporary, metadata.permissions())?;
-        }
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temporary, target)
-    })();
-    if result.is_err() {
-        remove_leftover(&temporary, Leftover::Temporary);
-    }
-    result
+/// [`replace_file_owner_only`] for the library: the library file holds
+/// secrets, so it stays owner-only whatever the old file allowed.
+fn write_owner_only(target: &Path, bytes: &[u8]) -> io::Result<()> {
+    replace_file_owner_only(target, bytes, |error| {
+        leftover_kept(Leftover::Temporary, error)
+    })
 }
 
 /// What the library leaves behind when it cannot clean up after itself,
@@ -863,12 +804,21 @@ enum Leftover {
     Temporary,
     /// A staged copy of an agent's configuration file.
     Staging,
-    /// A skill directory copied in part before its import failed.
+    /// A skill directory copied in part before its import failed, or one
+    /// made or copied whole that did not go into the library.
     SkillImport,
     /// A backup baseline or history entry.
     Backup,
     /// The backup record, not put back after a failure.
     BackupRecord,
+    /// The backups of a skill removed from the library, or the version a
+    /// reinstall replaced before the one before it.
+    SkillBackup,
+    /// The source record of a skill removed from the library.
+    SkillSource,
+    /// The version of a skill a reinstall replaced, not put back after the
+    /// new version could not go into the library.
+    SkillReplaced,
 }
 
 impl Leftover {
@@ -879,7 +829,18 @@ impl Leftover {
             Leftover::SkillImport => "skillImport",
             Leftover::Backup => "backup",
             Leftover::BackupRecord => "backupRecord",
+            Leftover::SkillBackup => "skillBackup",
+            Leftover::SkillSource => "skillSource",
+            Leftover::SkillReplaced => "skillReplaced",
         }
+    }
+
+    /// Whether what stays behind is a directory.
+    fn directory(self) -> bool {
+        matches!(
+            self,
+            Leftover::SkillImport | Leftover::SkillBackup | Leftover::SkillReplaced
+        )
     }
 }
 
@@ -899,11 +860,11 @@ fn leftover_kept(leftover: Leftover, error: &io::Error) {
 }
 
 /// Removes `path`, a file the library no longer needs, or a directory for
-/// a [`Leftover::SkillImport`]. Nothing at `path` is what removing wants;
-/// any other failure leaves it there and is logged, since it is a fact no
-/// other record holds.
+/// a leftover that is one ([`Leftover::directory`]). Nothing at `path` is
+/// what removing wants; any other failure leaves it there and is logged,
+/// since it is a fact no other record holds.
 fn remove_leftover(path: &Path, leftover: Leftover) {
-    let removed = if leftover == Leftover::SkillImport {
+    let removed = if leftover.directory() {
         fs::remove_dir_all(path)
     } else {
         fs::remove_file(path)
@@ -962,8 +923,37 @@ fn links_into(link: &Path, directory: &Path) -> bool {
 // Skills.
 
 /// A skill's `name` and `description` from the YAML front matter of its
-/// `SKILL.md`. Only plain, quoted and block scalars are read.
+/// `SKILL.md`, the description cut to [`MAX_DESCRIPTION_CHARS`]. Only plain,
+/// quoted and block scalars are read, without the comments YAML leaves out
+/// ([`scalar`]); front matter without its closing line is read to the end
+/// of the text.
 fn front_matter(text: &str) -> (Option<String>, Option<String>) {
+    let fields = parse_front_matter(text);
+    let description = fields
+        .description
+        .map(|text| text.chars().take(MAX_DESCRIPTION_CHARS).collect());
+    (fields.name, description)
+}
+
+/// The fields of a `SKILL.md`'s front matter Core reads.
+#[derive(Debug, Default)]
+struct FrontMatter {
+    name: Option<String>,
+    /// Whole, never cut.
+    description: Option<String>,
+    /// Whether a `---` line closes the front matter.
+    closed: bool,
+}
+
+/// The front matter of a `SKILL.md` as a write must give it: opened and
+/// closed by `---` lines; `None` without both.
+fn front_matter_fields(text: &str) -> Option<FrontMatter> {
+    let fields = parse_front_matter(text);
+    fields.closed.then_some(fields)
+}
+
+/// Reads `name` and `description` from the front matter that opens `text`.
+fn parse_front_matter(text: &str) -> FrontMatter {
     /// A block scalar being read: its key, whether it folds its lines, and
     /// the lines so far.
     type Block = (&'static str, bool, Vec<String>);
@@ -981,12 +971,14 @@ fn front_matter(text: &str) -> (Option<String>, Option<String>) {
 
     let mut lines = text.lines();
     if lines.next().map(str::trim_end) != Some("---") {
-        return (None, None);
+        return FrontMatter::default();
     }
     let mut values: BTreeMap<&'static str, String> = BTreeMap::new();
     let mut block: Option<Block> = None;
+    let mut closed = false;
     for line in lines {
         if line.trim_end() == "---" {
+            closed = true;
             break;
         }
         let indented = line.starts_with(' ') || line.starts_with('\t');
@@ -1012,64 +1004,168 @@ fn front_matter(text: &str) -> (Option<String>, Option<String>) {
         if value.starts_with('|') || value.starts_with('>') {
             block = Some((key, value.starts_with('>'), Vec::new()));
         } else {
-            values.insert(key, unquote(value));
+            values.insert(key, scalar(value));
         }
     }
     finish(&mut values, block.take());
     let mut take = |key| values.remove(key).filter(|value| !value.is_empty());
-    let name = take("name");
-    let description =
-        take("description").map(|text| text.chars().take(MAX_DESCRIPTION_CHARS).collect());
-    (name, description)
+    FrontMatter {
+        name: take("name"),
+        description: take("description"),
+        closed,
+    }
 }
 
-fn unquote(value: &str) -> String {
-    let bytes = value.as_bytes();
-    if bytes.len() >= 2 {
-        let (first, last) = (bytes[0], bytes[bytes.len() - 1]);
-        if first == last && (first == b'"' || first == b'\'') {
-            let inner = &value[1..value.len() - 1];
-            return if first == b'"' {
-                inner.replace("\\\"", "\"")
-            } else {
-                inner.replace("''", "'")
-            };
+/// A one-line YAML scalar as YAML reads it. A quoted scalar is its text
+/// between the quotes, `#` and all, and may be followed by a comment; a
+/// plain scalar ends where a comment starts, at a `#` that opens the value
+/// or follows a space or tab. Quotes that do not close the value leave it
+/// as written.
+fn scalar(value: &str) -> String {
+    let quoted = match value.chars().next() {
+        Some('\'') => single_quoted(&value[1..]),
+        Some('"') => double_quoted(&value[1..]),
+        _ => return plain_scalar(value),
+    };
+    quoted.unwrap_or_else(|| value.to_string())
+}
+
+/// A plain scalar without the comment after it.
+fn plain_scalar(value: &str) -> String {
+    let mut blank = true;
+    for (index, character) in value.char_indices() {
+        if character == '#' && blank {
+            return value[..index].trim_end().to_string();
         }
+        blank = character == ' ' || character == '\t';
     }
     value.to_string()
 }
 
-/// The description in the `SKILL.md` of `directory`, if it has one; `None`
-/// as the outer value when there is no readable `SKILL.md`.
-fn skill_description(directory: &Path) -> Option<Option<String>> {
-    let bytes = match read_bounded(&directory.join(SKILL_FILE), MAX_SKILL_FILE_BYTES) {
-        Ok(Some(bytes)) => bytes,
-        Ok(None) | Err(ReadFailure::Io) => return None,
-        // A skill too large to read for its description is still a skill.
-        Err(ReadFailure::TooLarge) => return Some(None),
-    };
-    Some(front_matter(&String::from_utf8_lossy(&bytes)).1)
+/// Whether what follows a closing quote is nothing or a comment.
+fn ends_scalar(rest: &str) -> bool {
+    let trimmed = rest.trim_start_matches([' ', '\t']);
+    trimmed.is_empty() || (trimmed.len() < rest.len() && trimmed.starts_with('#'))
 }
 
-/// The skills of the library, by name.
-fn library_skills(directory: &Path) -> Vec<(String, Option<String>)> {
+/// The text of a single-quoted scalar after its opening quote, where `''`
+/// is one quote; `None` when it does not close or more than a comment
+/// follows.
+fn single_quoted(rest: &str) -> Option<String> {
+    let mut text = String::new();
+    let mut characters = rest.char_indices().peekable();
+    while let Some((index, character)) = characters.next() {
+        if character != '\'' {
+            text.push(character);
+        } else if characters.next_if(|(_, next)| *next == '\'').is_some() {
+            text.push('\'');
+        } else {
+            return ends_scalar(&rest[index + 1..]).then_some(text);
+        }
+    }
+    None
+}
+
+/// The text of a double-quoted scalar after its opening quote, with the
+/// escapes `\\`, `\"`, `\/`, `\t` and `\n` read and any other kept as
+/// written; `None` when it does not close or more than a comment follows.
+fn double_quoted(rest: &str) -> Option<String> {
+    let mut text = String::new();
+    let mut characters = rest.char_indices();
+    while let Some((index, character)) = characters.next() {
+        match character {
+            '"' => return ends_scalar(&rest[index + 1..]).then_some(text),
+            '\\' => match characters.next()?.1 {
+                escaped @ ('\\' | '"' | '/') => text.push(escaped),
+                't' => text.push('\t'),
+                'n' => text.push('\n'),
+                other => {
+                    text.push('\\');
+                    text.push(other);
+                }
+            },
+            _ => text.push(character),
+        }
+    }
+    None
+}
+
+/// What Core reads of a skill directory's `SKILL.md`.
+struct SkillFile {
+    description: Option<String>,
+    /// SHA-256 of the file, which tells two copies of a skill apart; `None`
+    /// for a file too large to read.
+    digest: Option<String>,
+}
+
+/// The `SKILL.md` of `directory`; `None` when there is no readable one.
+fn skill_file(directory: &Path) -> Option<SkillFile> {
+    let bytes = match read_bounded(&directory.join(SKILL_FILE), MAX_SKILL_FILE_BYTES) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) | Err(ReadFailure::Io(_)) => return None,
+        // A skill too large to read for its description is still a skill.
+        Err(ReadFailure::TooLarge) => {
+            return Some(SkillFile {
+                description: None,
+                digest: None,
+            })
+        }
+    };
+    Some(SkillFile {
+        description: front_matter(&String::from_utf8_lossy(&bytes)).1,
+        digest: Some(digest(&bytes)),
+    })
+}
+
+/// A skill of the library.
+struct LibrarySkill {
+    name: String,
+    description: Option<String>,
+    /// SHA-256 of its `SKILL.md`, as [`SkillFile::digest`].
+    digest: Option<String>,
+}
+
+/// The skills of the library, by name: each directory of `skills/`, not a
+/// link, whose name is a skill name and whose `SKILL.md` Core can open. Of
+/// more than [`MAX_SKILLS`], the first by name, so every read lists the
+/// same ones.
+fn library_skills(directory: &Path) -> Vec<LibrarySkill> {
     let Ok(entries) = fs::read_dir(directory.join(SKILLS_DIRECTORY)) else {
         return Vec::new();
     };
-    let mut skills: Vec<(String, Option<String>)> = entries
+    let mut candidates: Vec<(String, PathBuf)> = entries
         .filter_map(Result::ok)
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
         .filter_map(|entry| {
             let name = entry.file_name().into_string().ok()?;
-            if !is_skill_name(&name) {
-                return None;
-            }
-            Some((name, skill_description(&entry.path())?))
+            is_skill_name(&name).then(|| (name, entry.path()))
+        })
+        .collect();
+    candidates.sort_by(|left, right| left.0.cmp(&right.0));
+    candidates
+        .into_iter()
+        .filter_map(|(name, path)| {
+            let file = skill_file(&path)?;
+            Some(LibrarySkill {
+                name,
+                description: file.description,
+                digest: file.digest,
+            })
         })
         .take(MAX_SKILLS)
-        .collect();
-    skills.sort_by(|left, right| left.0.cmp(&right.0));
-    skills
+        .collect()
+}
+
+/// The name of every entry of the library's `skills/` that is UTF-8,
+/// whatever it is: the names a new skill must not take.
+fn skill_entry_names(directory: &Path) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(directory.join(SKILLS_DIRECTORY)) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .collect()
 }
 
 /// What one entry of an agent's skills directory is.
@@ -1096,6 +1192,8 @@ impl SkillKind {
 struct AgentSkill {
     name: String,
     description: Option<String>,
+    /// SHA-256 of its `SKILL.md`, as [`SkillFile::digest`].
+    digest: Option<String>,
     kind: SkillKind,
 }
 
@@ -1104,21 +1202,24 @@ fn agent_skills(root: &Path, library: &Path) -> Result<Vec<AgentSkill>, ReadFail
     let entries = match fs::read_dir(root) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(_) => return Err(ReadFailure::Io),
+        Err(error) => return Err(ReadFailure::Io(error.kind())),
     };
     let library_skills = library.join(SKILLS_DIRECTORY);
+    let mut candidates: Vec<(String, PathBuf, fs::FileType)> = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            if name.starts_with('.') || check_name(&name, "").is_err() {
+                return None;
+            }
+            Some((name, entry.path(), entry.file_type().ok()?))
+        })
+        .collect();
+    // Of more than MAX_SKILLS, the first by name, so every read lists the
+    // same ones.
+    candidates.sort_by(|left, right| left.0.cmp(&right.0));
     let mut skills = Vec::new();
-    for entry in entries.filter_map(Result::ok) {
-        let Ok(name) = entry.file_name().into_string() else {
-            continue;
-        };
-        if name.starts_with('.') || check_name(&name, "").is_err() {
-            continue;
-        }
-        let path = entry.path();
-        let Ok(kind) = entry.file_type() else {
-            continue;
-        };
+    for (name, path, kind) in candidates {
         let kind = if kind.is_symlink() {
             if links_into(&path, &library_skills) {
                 SkillKind::Library
@@ -1130,68 +1231,24 @@ fn agent_skills(root: &Path, library: &Path) -> Result<Vec<AgentSkill>, ReadFail
         } else {
             continue;
         };
-        let Some(description) = skill_description(&path) else {
+        let Some(file) = skill_file(&path) else {
             continue;
         };
         skills.push(AgentSkill {
             name,
-            description,
+            description: file.description,
+            digest: file.digest,
             kind,
         });
         if skills.len() == MAX_SKILLS {
             break;
         }
     }
-    skills.sort_by(|left, right| left.name.cmp(&right.name));
     Ok(skills)
-}
-
-/// Counts of a tree copy.
-#[derive(Default)]
-struct Copied {
-    files: usize,
-    bytes: u64,
-    skipped: usize,
-}
-
-/// Copies the regular files and directories of `from` into the new directory
-/// `to`, skipping links and other entries, within the import bounds.
-fn copy_tree(from: &Path, to: &Path, depth: usize, copied: &mut Copied) -> Result<(), CoreError> {
-    if depth > MAX_IMPORT_DEPTH {
-        return Err(too_large_skill());
-    }
-    fs::create_dir(to).map_err(|_| write_failed())?;
-    let entries = fs::read_dir(from).map_err(|_| unreadable_file())?;
-    for entry in entries {
-        let entry = entry.map_err(|_| unreadable_file())?;
-        let kind = entry.file_type().map_err(|_| unreadable_file())?;
-        let target = to.join(entry.file_name());
-        if kind.is_dir() {
-            copy_tree(&entry.path(), &target, depth + 1, copied)?;
-        } else if kind.is_file() {
-            copied.files += 1;
-            if copied.files > MAX_IMPORT_FILES {
-                return Err(too_large_skill());
-            }
-            let length = entry.metadata().map_err(|_| unreadable_file())?.len();
-            copied.bytes += length;
-            if copied.bytes > MAX_IMPORT_BYTES {
-                return Err(too_large_skill());
-            }
-            fs::copy(entry.path(), &target).map_err(|_| write_failed())?;
-        } else {
-            copied.skipped += 1;
-        }
-    }
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
 // Refusals.
-
-fn refusal(code: ErrorCode, details: &'static str, message: &str) -> CoreError {
-    CoreError::new(code, message).with_details(details)
-}
 
 fn not_configured() -> CoreError {
     refusal(
@@ -1225,19 +1282,19 @@ fn too_large_file() -> CoreError {
     )
 }
 
-fn too_large_skill() -> CoreError {
-    refusal(
-        ErrorCode::InvalidRequest,
-        "agentLibrary.skillTooLarge",
-        "The skill has more files, bytes or levels than Lithe copies.",
-    )
-}
-
 fn read_failure(failure: ReadFailure) -> CoreError {
     match failure {
         ReadFailure::TooLarge => too_large_file(),
-        ReadFailure::Io => unreadable_file(),
+        ReadFailure::Io(_) => unreadable_file(),
     }
+}
+
+fn no_skills() -> CoreError {
+    refusal(
+        ErrorCode::NotSupported,
+        "agentLibrary.noSkills",
+        "The agent keeps no skills directory.",
+    )
 }
 
 fn backend_unavailable() -> CoreError {
@@ -1256,16 +1313,13 @@ fn invalid_change(message: &str) -> CoreError {
     )
 }
 
-fn require_user() -> Result<(), CoreError> {
-    if lithe_request_context::trace::current().source == Source::User {
-        Ok(())
-    } else {
-        Err(refusal(
-            ErrorCode::PermissionDenied,
-            "agentLibrary.userActionRequired",
-            "Only the user can change the agent library or an agent's configuration.",
-        ))
-    }
+/// The refusal of a change the user did not make, for [`require_user`].
+fn user_action_required() -> CoreError {
+    refusal(
+        ErrorCode::PermissionDenied,
+        "agentLibrary.userActionRequired",
+        "Only the user can change the agent library or an agent's configuration.",
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1277,6 +1331,8 @@ struct AgentPaths {
     skills: Option<PathBuf>,
     /// Declared files whose path resolves, by ID.
     files: Vec<(String, PathBuf)>,
+    /// Declared document directories whose path resolves.
+    documents: Vec<(Kind, PathBuf)>,
 }
 
 impl AgentPaths {
@@ -1291,16 +1347,33 @@ impl AgentPaths {
             .to_string()
     }
 
-    /// Every file a backup of the agent may hold, by backup ID: the declared
-    /// files, then the instruction file unless a declared file is that file.
-    fn backed_up(&self) -> Vec<(String, PathBuf)> {
-        let mut files = self.files.clone();
-        if let Some(path) = &self.instructions {
-            if !files.iter().any(|(_, declared)| declared == path) {
-                files.push((INSTRUCTIONS_BACKUP_ID.to_string(), path.clone()));
-            }
+    /// The path of the file a backup of the agent keeps under `id`: a
+    /// declared file, the instruction file, or `<category>:<file>`, a file
+    /// in a declared document directory; `None` when none resolves.
+    fn backup_path(&self, id: &str) -> Option<PathBuf> {
+        if let Some((_, path)) = self.files.iter().find(|(declared, _)| declared == id) {
+            return Some(path.clone());
         }
-        files
+        if id == INSTRUCTIONS_BACKUP_ID {
+            return self.instructions.clone();
+        }
+        let (category, file) = id.split_once(':')?;
+        // A file name of a listed directory: never a path of its own.
+        if file.is_empty() || file.contains(['/', '\\']) || file == "." || file == ".." {
+            return None;
+        }
+        self.documents
+            .iter()
+            .find(|(kind, _)| kind.token() == category)
+            .map(|(_, directory)| directory.join(file))
+    }
+
+    /// The resolved directory of the document category `kind`.
+    fn document_directory(&self, kind: Kind) -> Option<&PathBuf> {
+        self.documents
+            .iter()
+            .find(|(declared, _)| *declared == kind)
+            .map(|(_, path)| path)
     }
 }
 
@@ -1319,6 +1392,10 @@ fn agent_paths(config: &Config, configuration: &ConfigurationDeclaration) -> Age
             .files
             .iter()
             .filter_map(|file| Some((file.id.clone(), resolve(&file.roots)?)))
+            .collect(),
+        documents: Kind::ALL
+            .into_iter()
+            .filter_map(|kind| Some((kind, resolve(&kind.declared(configuration)?.roots)?)))
             .collect(),
     }
 }
@@ -1358,12 +1435,16 @@ fn path_text(path: &Path) -> String {
 }
 
 /// Asks the plugin for what the agent's files hold. `files` gives each
-/// declared file's path; a staged copy stands in for a file being changed.
+/// declared file's path and `documents` each document file Core listed; a
+/// staged copy stands in for a file being changed. With `content`, the
+/// plugin also gives the body and fields of each of `documents`.
 fn read_snapshot(
     link: &dyn BackendLink,
     agent: &CatalogAgent,
     configuration: &ConfigurationDeclaration,
     files: &[(String, PathBuf)],
+    documents: &[DocumentParam],
+    content: bool,
 ) -> Result<Snapshot, CoreError> {
     let Some(function) = configuration.read.as_deref() else {
         return Ok(Snapshot {
@@ -1374,12 +1455,26 @@ fn read_snapshot(
             hook_events: Vec::new(),
             skills: Vec::new(),
             targets: Targets::default(),
+            subagents: Vec::new(),
+            commands: Vec::new(),
+            rules: Vec::new(),
+            environment: Vec::new(),
         });
     };
     let backend = link
         .session_for(&agent.plugin_id, function, None)
         .ok_or_else(backend_unavailable)?;
-    let params = json!({ "agentID": agent.agent.id, "files": files_param(files) });
+    let mut params = json!({ "agentID": agent.agent.id, "files": files_param(files) });
+    // Only a plugin that declares a document directory is sent `documents`.
+    if !configuration.declared_documents().is_empty() {
+        params["documents"] = json!(documents
+            .iter()
+            .map(DocumentParam::answer)
+            .collect::<Vec<_>>());
+        if content {
+            params["content"] = json!(true);
+        }
+    }
     let answer = link
         .call(
             &backend,
@@ -1402,9 +1497,16 @@ fn read_snapshot(
             "The agent plugin returned an invalid configuration.",
         )
     };
-    let snapshot: Snapshot = serde_json::from_value(answer).map_err(|_| invalid())?;
+    // The answer may hold the values of environment variables and headers:
+    // a refusal never carries the decoder's message, which can quote one.
+    let mut snapshot: Snapshot = serde_json::from_value(answer).map_err(|_| invalid())?;
     let ids: BTreeSet<&str> = configuration.files.iter().map(|f| f.id.as_str()).collect();
-    snapshot.check(&ids).map_err(|_| invalid())?;
+    snapshot
+        .check(&ids, documents, content)
+        .map_err(|_| invalid())?;
+    for server in &mut snapshot.mcp_servers {
+        server.normalize();
+    }
     Ok(snapshot)
 }
 
@@ -1415,6 +1517,15 @@ struct AgentView {
     entry: Value,
     snapshot: Option<Snapshot>,
     skills: Option<Vec<AgentSkill>>,
+    /// What the agent's MCP servers take, as its plugin declares.
+    support: McpServerSupport,
+    /// What the agent's CLI calls the portable hook events, as its plugin
+    /// declares; `None` when it declares none.
+    hooks: Option<HooksDeclaration>,
+    /// The agent's document directories that resolve, listed.
+    directories: Vec<Directory>,
+    /// What Core last wrote of each library document into the agent.
+    records: BTreeMap<String, DocumentRecord>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1491,6 +1602,9 @@ impl ReadRequest {
 /// One library item as the filters see it.
 struct Candidate<'a> {
     key: &'a str,
+    /// What `sort: name` orders by: the item's name, or a hook's `id` when
+    /// it has none.
+    name: &'a str,
     /// The texts `query` looks in.
     texts: Vec<&'a str>,
     /// The item's state for each readable agent.
@@ -1505,7 +1619,7 @@ fn matching(request: &ReadRequest, candidates: Vec<Candidate<'_>>) -> Vec<String
             states.values().filter(|state| *state == "on").count()
         })
     };
-    let mut kept: Vec<(&str, usize)> = candidates
+    let mut kept: Vec<(&str, &str, usize)> = candidates
         .into_iter()
         .filter(|candidate| {
             query.as_deref().is_none_or(|query| {
@@ -1523,21 +1637,28 @@ fn matching(request: &ReadRequest, candidates: Vec<Candidate<'_>>) -> Vec<String
             },
             _ => true,
         })
-        .map(|candidate| (candidate.key, on(candidate.states)))
+        .map(|candidate| (candidate.key, candidate.name, on(candidate.states)))
         .collect();
     let by_name = |left: &str, right: &str| {
         left.to_lowercase()
             .cmp(&right.to_lowercase())
             .then_with(|| left.cmp(right))
     };
+    // The key breaks a tie of names, so the order never depends on how the
+    // items came.
+    let by_label = |left: &(&str, &str, usize), right: &(&str, &str, usize)| {
+        by_name(left.1, right.1).then_with(|| left.0.cmp(right.0))
+    };
     match request.sort {
-        Some(Sort::Name) => kept.sort_by(|left, right| by_name(left.0, right.0)),
+        Some(Sort::Name) => kept.sort_by(by_label),
         Some(Sort::AgentCount) => {
-            kept.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| by_name(left.0, right.0)))
+            kept.sort_by(|left, right| right.2.cmp(&left.2).then_with(|| by_label(left, right)))
         }
         None => {}
     }
-    kept.into_iter().map(|(key, _)| key.to_string()).collect()
+    kept.into_iter()
+        .map(|(key, _, _)| key.to_string())
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -1547,6 +1668,10 @@ enum Category {
     Hooks,
     Skills,
     Instructions,
+    Subagents,
+    Commands,
+    Rules,
+    Environment,
 }
 
 impl Category {
@@ -1556,6 +1681,20 @@ impl Category {
             Category::Hooks => "hooks",
             Category::Skills => "skills",
             Category::Instructions => "instructions",
+            Category::Subagents => Kind::Subagents.token(),
+            Category::Commands => Kind::Commands.token(),
+            Category::Rules => Kind::Rules.token(),
+            Category::Environment => "environment",
+        }
+    }
+
+    /// The document kind of a subagent, command or rule change.
+    fn document(self) -> Option<Kind> {
+        match self {
+            Category::Subagents => Some(Kind::Subagents),
+            Category::Commands => Some(Kind::Commands),
+            Category::Rules => Some(Kind::Rules),
+            _ => None,
         }
     }
 }
@@ -1592,21 +1731,23 @@ impl Operation {
 struct Change {
     category: Category,
     op: Operation,
-    /// The MCP server or skill; for an instructions import, the name of the
-    /// new set.
+    /// The MCP server, skill, subagent, command, rule or environment
+    /// variable; for an instructions import, the name of the new set.
     #[serde(default)]
     name: Option<String>,
-    /// The library hook to put; for an instructions import, the set.
+    /// The library hook to put or remove; for an instructions import, the
+    /// set.
     #[serde(default)]
     id: Option<String>,
-    /// The agent's hook to remove.
+    /// The agent's hook to remove, in the CLI's own terms; a removal names
+    /// this or `id`, not both.
     #[serde(default)]
     hook: Option<Hook>,
     /// Write over a block of the instruction file that holds text Lithe did
     /// not write there.
     #[serde(default)]
     replace: bool,
-    /// The library revision an instructions import was chosen at.
+    /// The library revision an import was chosen at.
     #[serde(default)]
     revision: Option<String>,
 }
@@ -1687,7 +1828,7 @@ impl Library {
                 "The agent library file is not a library Lithe reads.",
             )
         };
-        let mut file: LibraryFile = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+        let mut file = Self::parse_library(&bytes).ok_or_else(invalid)?;
         if file.version != 0
             || file.library.instructions.migrate_active().is_err()
             || file.library.check().is_err()
@@ -1697,16 +1838,43 @@ impl Library {
         Ok((file.library, digest(&bytes)))
     }
 
+    /// `library.json` as written, if it decodes. A file holding the
+    /// `renamedFrom` only a save may give is not one Core wrote.
+    fn parse_library(bytes: &[u8]) -> Option<LibraryFile> {
+        serde_json::from_slice::<LibraryFile>(bytes)
+            .ok()
+            .filter(|file| {
+                file.library
+                    .mcp_servers
+                    .iter()
+                    .all(|server| server.renamed_from.is_none())
+                    && file
+                        .library
+                        .environment
+                        .iter()
+                        .all(|variable| variable.renamed_from.is_none())
+            })
+    }
+
     /// Replaces `library.json` with `library` and answers its new revision.
-    /// Callers hold the writing lock.
+    /// The file is owner-only, since it holds the values of servers'
+    /// environment variables and headers, and never larger than Core reads
+    /// back (`agentLibrary.libraryTooLarge`). Callers hold the writing lock.
     fn store_library(config: &Config, library: &LibraryData) -> Result<String, CoreError> {
-        ensure_private_directory(&config.directory)?;
         let file = LibraryFileOut {
             version: 0,
             library,
         };
         let bytes = serde_json::to_vec_pretty(&file).map_err(|_| write_failed())?;
-        write_replacing(&config.directory.join(LIBRARY_FILE), &bytes)
+        if bytes.len() as u64 > MAX_LIBRARY_FILE_BYTES {
+            return Err(refusal(
+                ErrorCode::InvalidRequest,
+                "agentLibrary.libraryTooLarge",
+                "The library would be larger than Lithe reads back.",
+            ));
+        }
+        ensure_private_directory(&config.directory)?;
+        write_owner_only(&config.directory.join(LIBRARY_FILE), &bytes)
             .map_err(|_| write_failed())?;
         Ok(digest(&bytes))
     }
@@ -1750,6 +1918,7 @@ impl Library {
         let (library, revision) = self.load(&config)?;
         let state = Self::load_state(&config);
         let skills = library_skills(&config.directory);
+        let sources = skills::source_answers(&config);
         let mut failed = 0u64;
         let views: Vec<AgentView> = runtime
             .catalog
@@ -1771,58 +1940,125 @@ impl Library {
                 .collect();
             Value::Object(map)
         };
-        let server_states: serde_json::Map<String, Value> = library
-            .mcp_servers
-            .iter()
-            .map(|server| {
-                let states = states_of(&|view| {
-                    let snapshot = view.snapshot.as_ref()?;
-                    Some(
-                        match snapshot.mcp_servers.iter().find(|s| s.name == server.name) {
-                            Some(found) if found.is(server) => "on",
-                            Some(_) => "conflict",
-                            None if snapshot.targets.mcp_servers.is_none() => "unsupported",
-                            None => "off",
-                        },
-                    )
-                });
-                (server.name.clone(), states)
-            })
-            .collect();
-        let hook_states: serde_json::Map<String, Value> = library
-            .hooks
-            .iter()
-            .map(|hook| {
-                let wanted = hook.hook();
-                let states = states_of(&|view| {
-                    let snapshot = view.snapshot.as_ref()?;
-                    Some(if snapshot.hooks.iter().any(|h| h.is(&wanted)) {
-                        "on"
-                    } else if snapshot.targets.hooks.is_none()
-                        || !snapshot.supports_event(&hook.event)
-                    {
-                        "unsupported"
-                    } else {
-                        "off"
+        let mut server_states = serde_json::Map::new();
+        let mut server_details = serde_json::Map::new();
+        for server in &library.mcp_servers {
+            let mut states = serde_json::Map::new();
+            let mut details = serde_json::Map::new();
+            for view in &views {
+                let Some(snapshot) = &view.snapshot else {
+                    continue;
+                };
+                let (state, detail) = servers::state(server, &view.support, snapshot);
+                states.insert(view.key.clone(), json!(state));
+                if let Some(detail) = detail {
+                    details.insert(view.key.clone(), detail);
+                }
+            }
+            server_states.insert(server.name.clone(), Value::Object(states));
+            if !details.is_empty() {
+                server_details.insert(server.name.clone(), Value::Object(details));
+            }
+        }
+        let mut hook_states = serde_json::Map::new();
+        let mut hook_details = serde_json::Map::new();
+        for hook in &library.hooks {
+            let mut states = serde_json::Map::new();
+            let mut details = serde_json::Map::new();
+            for view in &views {
+                let Some(snapshot) = &view.snapshot else {
+                    continue;
+                };
+                let (state, reason) = hooks::state(hook, view.hooks.as_ref(), snapshot);
+                states.insert(view.key.clone(), json!(state));
+                if let Some(reason) = reason {
+                    details.insert(view.key.clone(), json!({ "reason": reason }));
+                }
+            }
+            hook_states.insert(hook.id.clone(), Value::Object(states));
+            if !details.is_empty() {
+                hook_details.insert(hook.id.clone(), Value::Object(details));
+            }
+        }
+        // Documents and variables, keyed by name: each item's state for each
+        // agent that has one, and the details where there is something to say.
+        let keyed = |items: Vec<(&str, Vec<AgentState<'_>>)>| {
+            let mut states = serde_json::Map::new();
+            let mut details = serde_json::Map::new();
+            for (name, per_agent) in items {
+                let mut state = serde_json::Map::new();
+                let mut detail = serde_json::Map::new();
+                for (agent, value, extra) in per_agent {
+                    state.insert(agent.to_string(), json!(value));
+                    if let Some(extra) = extra {
+                        detail.insert(agent.to_string(), extra);
+                    }
+                }
+                states.insert(name.to_string(), Value::Object(state));
+                if !detail.is_empty() {
+                    details.insert(name.to_string(), Value::Object(detail));
+                }
+            }
+            (Value::Object(states), Value::Object(details))
+        };
+        let mut item_states = serde_json::Map::new();
+        let mut item_details = serde_json::Map::new();
+        for kind in Kind::ALL {
+            let (states, details) = keyed(
+                library
+                    .documents(kind)
+                    .iter()
+                    .map(|document| {
+                        let per_agent = views
+                            .iter()
+                            .filter_map(|view| {
+                                let (state, detail) = documents::state(document, kind, view)?;
+                                Some((view.key.as_str(), state, detail))
+                            })
+                            .collect();
+                        (document.name.as_str(), per_agent)
                     })
-                });
-                (hook.id.clone(), states)
-            })
-            .collect();
+                    .collect(),
+            );
+            item_states.insert(kind.token().into(), states);
+            item_details.insert(kind.token().into(), details);
+        }
+        let (states, details) = keyed(
+            library
+                .environment
+                .iter()
+                .map(|variable| {
+                    let per_agent = views
+                        .iter()
+                        .filter_map(|view| {
+                            let (state, detail) =
+                                environment::state(variable, view.snapshot.as_ref()?);
+                            Some((view.key.as_str(), state, detail))
+                        })
+                        .collect();
+                    (variable.name.as_str(), per_agent)
+                })
+                .collect(),
+        );
+        item_states.insert("environment".into(), states);
+        item_details.insert("environment".into(), details);
         let skill_rows: Vec<Value> = skills
             .iter()
-            .map(|(name, description)| {
+            .map(|kept| {
                 let states = states_of(&|view| {
                     let skills = view.skills.as_ref()?;
-                    Some(match skills.iter().find(|skill| skill.name == *name) {
+                    Some(match skills.iter().find(|skill| skill.name == kept.name) {
                         Some(skill) if skill.kind == SkillKind::Library => "on",
                         Some(_) => "conflict",
                         None => "off",
                     })
                 });
-                let mut row = json!({ "name": name, "agents": states });
-                if let Some(description) = description {
+                let mut row = json!({ "name": kept.name, "agents": states });
+                if let Some(description) = &kept.description {
                     row["description"] = json!(description);
+                }
+                if let Some(source) = sources.get(&kept.name) {
+                    row["source"] = source.clone();
                 }
                 row
             })
@@ -1845,10 +2081,15 @@ impl Library {
             let servers = library
                 .mcp_servers
                 .iter()
-                .map(|server| Candidate {
-                    key: &server.name,
-                    texts: vec![&server.name],
-                    states: &server_states[&server.name],
+                .map(|server| {
+                    let mut texts = vec![server.name.as_str()];
+                    texts.extend(server.note.as_deref());
+                    Candidate {
+                        key: &server.name,
+                        name: &server.name,
+                        texts,
+                        states: &server_states[&server.name],
+                    }
                 })
                 .collect();
             let hooks = library
@@ -1857,8 +2098,11 @@ impl Library {
                 .map(|hook| {
                     let mut texts = vec![hook.id.as_str(), &hook.event, &hook.command];
                     texts.extend(hook.matcher.as_deref());
+                    texts.extend(hook.name.as_deref());
+                    texts.extend(hook.description.as_deref());
                     Candidate {
                         key: &hook.id,
+                        name: hook.name.as_deref().unwrap_or(&hook.id),
                         texts,
                         states: &hook_states[&hook.id],
                     }
@@ -1871,22 +2115,76 @@ impl Library {
                     texts.extend(row["description"].as_str());
                     Candidate {
                         key: row["name"].as_str().unwrap_or_default(),
+                        name: row["name"].as_str().unwrap_or_default(),
                         texts,
                         states: &row["agents"],
                     }
                 })
                 .collect();
-            json!({
+            let mut matches = json!({
                 "mcpServers": matching(&request, servers),
                 "hooks": matching(&request, hooks),
                 "skills": matching(&request, skills),
-            })
+            });
+            for kind in Kind::ALL {
+                let documents = library
+                    .documents(kind)
+                    .iter()
+                    .map(|document| {
+                        let mut texts = vec![document.name.as_str()];
+                        texts.extend(document.description.as_deref());
+                        Candidate {
+                            key: &document.name,
+                            name: &document.name,
+                            texts,
+                            states: &item_states[kind.token()][&document.name],
+                        }
+                    })
+                    .collect();
+                matches[kind.token()] = json!(matching(&request, documents));
+            }
+            let variables = library
+                .environment
+                .iter()
+                .map(|variable| {
+                    let mut texts = vec![variable.name.as_str()];
+                    texts.extend(variable.note.as_deref());
+                    Candidate {
+                        key: &variable.name,
+                        name: &variable.name,
+                        texts,
+                        states: &item_states["environment"][&variable.name],
+                    }
+                })
+                .collect();
+            matches["environment"] = json!(matching(&request, variables));
+            matches
         });
+        let found = found::found(
+            &library,
+            &skills,
+            &skill_entry_names(&config.directory),
+            &views,
+        );
+        // Servers and hooks first, then the categories in the contract's order.
+        let ordered = |servers, hooks, rest: serde_json::Map<String, Value>| {
+            let mut map = serde_json::Map::new();
+            map.insert("mcpServers".into(), Value::Object(servers));
+            map.insert("hooks".into(), Value::Object(hooks));
+            map.extend(rest);
+            Value::Object(map)
+        };
+        let item_states = ordered(server_states, hook_states, item_states);
+        let item_details = ordered(server_details, hook_details, item_details);
         let mut answer = json!({
+            "directory": path_text(&config.directory),
             "revision": revision,
-            "library": library,
+            "library": library.answer(),
+            "portableHookEvents": hooks::portable_events(),
             "skills": skill_rows,
-            "states": { "mcpServers": server_states, "hooks": hook_states },
+            "states": item_states,
+            "stateDetails": item_details,
+            "found": found,
             "agents": views.into_iter().map(|view| view.entry).collect::<Vec<_>>(),
         });
         if let Some(matches) = matches {
@@ -1925,16 +2223,32 @@ impl Library {
             entry,
             snapshot: None,
             skills: None,
+            support: configuration.mcp_server_support(),
+            hooks: configuration.hooks.clone(),
+            directories: Vec::new(),
+            records: documents::records_of(state, &key),
         };
         if !agent.may_configure {
             return view;
         }
+        if configuration.read.is_some() {
+            view.entry["mcpServerSupport"] = json!(view.support);
+        }
+        if let Some(hooks) = &view.hooks {
+            view.entry["hookSupport"] = json!(hooks);
+        }
         let paths = agent_paths(config, &configuration);
         // The same backup `agentProviders.read` reports: an agent without
         // providers has one too once the library changed its files.
-        if let Some(backup) = backups::status(config, &key, &paths.backed_up()) {
+        if let Some(backup) = backups::status(config, &key, &|id| paths.backup_path(id)) {
             view.entry["backup"] = backup.answer();
         }
+        view.directories = documents::directories(&configuration, &paths);
+        let listed: Vec<DocumentParam> = view
+            .directories
+            .iter()
+            .flat_map(Directory::params)
+            .collect();
         if let Some(path) = &paths.instructions {
             view.entry["instructions"] = instructions::entry(
                 path,
@@ -1964,35 +2278,46 @@ impl Library {
             view.entry["skills"] = skills;
         }
         if configuration.read.is_some() {
-            match read_snapshot(&*runtime.link, agent, &configuration, &paths.files) {
+            match read_snapshot(
+                &*runtime.link,
+                agent,
+                &configuration,
+                &paths.files,
+                &listed,
+                false,
+            ) {
                 Ok(snapshot) => {
                     let servers: Vec<Value> = snapshot
                         .mcp_servers
                         .iter()
                         .map(|server| {
-                            let mut row = json!(server);
-                            row["inLibrary"] =
-                                json!(library.mcp_servers.iter().any(|kept| server.is(kept)));
+                            let mut row = server.answer();
+                            row["inLibrary"] = json!(servers::in_library(
+                                server,
+                                &library.mcp_servers,
+                                &view.support
+                            ));
                             row
                         })
                         .collect();
                     let hooks: Vec<Value> = snapshot
                         .hooks
                         .iter()
-                        .map(|hook| {
-                            let mut row = json!(hook);
-                            row["inLibrary"] =
-                                json!(library.hooks.iter().any(|kept| hook.is(&kept.hook())));
-                            row
-                        })
+                        .map(|hook| hooks::agent_row(hook, &library.hooks, view.hooks.as_ref()))
                         .collect();
                     view.entry["mcpServers"] = json!(servers);
                     view.entry["hooks"] = json!(hooks);
                     view.entry["hookEvents"] = json!(snapshot.hook_events);
                     view.entry["providedSkills"] = json!(snapshot.skills);
+                    view.entry["environment"] = json!(snapshot
+                        .environment
+                        .iter()
+                        .map(|copy| environment::agent_row(copy, &library.environment))
+                        .collect::<Vec<_>>());
                     view.entry["targets"] = json!({
                         "mcpServers": snapshot.targets.mcp_servers.is_some(),
                         "hooks": snapshot.targets.hooks.is_some(),
+                        "environment": snapshot.targets.environment.is_some(),
                     });
                     view.snapshot = Some(snapshot);
                 }
@@ -2013,94 +2338,112 @@ impl Library {
                 }
             }
         }
+        for (category, entry) in documents::agent_entries(&view, library) {
+            view.entry[category] = entry;
+        }
         view
     }
 
     /// `agentLibrary.save`: replaces the library if it is still at
     /// `revision`, then brings the instruction block of every agent that
-    /// follows the library up to date (`instructions` module).
+    /// follows the library up to date (`instructions` module). A variable
+    /// sent without a value keeps the value the library had for it
+    /// ([`Server::keep_values`]).
     pub fn save(&self, runtime: &Runtime, payload: Value) -> Result<Value, CoreError> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase", deny_unknown_fields)]
         struct SaveRequest {
             revision: String,
-            library: LibraryData,
+            library: Value,
         }
-        require_user()?;
+        require_user(user_action_required)?;
         let request: SaveRequest = crate::decode(payload)?;
+        // The library may hold the values of environment variables and
+        // headers: the refusal never carries the decoder's message, which
+        // can quote one.
+        let mut library: LibraryData = serde_json::from_value(request.library).map_err(|_| {
+            refusal(
+                ErrorCode::InvalidRequest,
+                "agents.invalidPayload",
+                "Invalid agent command payload: the library does not have the fields a library takes.",
+            )
+        })?;
         let config = self.config()?;
-        if let Err(field) = request.library.check() {
-            return Err(invalid_library(&field));
-        }
         let path = config.directory.join(LIBRARY_FILE);
         let revision = {
             let _writing = self.lock_writing();
             let current = match read_bounded(&path, MAX_LIBRARY_FILE_BYTES) {
-                Ok(Some(bytes)) => digest(&bytes),
-                Ok(None) => EMPTY_REVISION.to_string(),
+                Ok(Some(bytes)) => Some(bytes),
+                Ok(None) => None,
                 // An unreadable library is replaced only by a save that read it.
                 Err(_) => return Err(unreadable_file()),
             };
-            if current != request.revision {
+            let current_revision = current
+                .as_deref()
+                .map_or_else(|| EMPTY_REVISION.to_string(), digest);
+            if current_revision != request.revision {
                 return Err(revision_changed());
             }
-            Self::store_library(&config, &request.library)?
+            // A library Core cannot read keeps no values to carry over.
+            let kept = current
+                .as_deref()
+                .and_then(Self::parse_library)
+                .map(|file| file.library)
+                .unwrap_or_default();
+            for server in &mut library.mcp_servers {
+                server.keep_values(&kept.mcp_servers);
+            }
+            environment::keep_values(&mut library.environment, &kept.environment);
+            if let Err(field) = library.check() {
+                return Err(invalid_library(&field));
+            }
+            Self::store_library(&config, &library)?
         };
         log(
             "agent.library.updated",
             [
-                ("servers", json!(request.library.mcp_servers.len())),
-                ("hooks", json!(request.library.hooks.len())),
-                ("sets", json!(request.library.instructions.sets.len())),
+                ("servers", json!(library.mcp_servers.len())),
+                ("hooks", json!(library.hooks.len())),
+                ("sets", json!(library.instructions.sets.len())),
+                ("subagents", json!(library.subagents.len())),
+                ("commands", json!(library.commands.len())),
+                ("rules", json!(library.rules.len())),
+                ("variables", json!(library.environment.len())),
             ],
         );
         // Each agent is written under the writing lock of its own, so a
         // change elsewhere never waits for every agent's file.
-        let instructions = self.sync_instructions(runtime, &config, &request.library, None);
+        let instructions = self.sync_instructions(runtime, &config, &library, None);
         Ok(json!({ "revision": revision, "instructions": instructions }))
+    }
+
+    /// `agentLibrary.parseServers`: the MCP servers a text the user pasted
+    /// describes, in the shape a save takes, without saving them.
+    pub fn parse_servers(&self, payload: Value) -> Result<Value, CoreError> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct ParseRequest {
+            text: String,
+        }
+        // The text may hold values: the refusal never quotes the decoder.
+        let request: ParseRequest = serde_json::from_value(payload).map_err(|_| {
+            refusal(
+                ErrorCode::InvalidRequest,
+                "agents.invalidPayload",
+                "Invalid agent command payload: parseServers takes the text alone.",
+            )
+        })?;
+        paste::parse(&request.text)
     }
 
     /// `agentLibrary.apply`: one change to one agent's configuration.
     pub fn apply(&self, runtime: &Runtime, payload: Value) -> Result<Value, CoreError> {
-        require_user()?;
+        require_user(user_action_required)?;
         let request: ApplyRequest = crate::decode(payload)?;
         let started = Instant::now();
         let agent = configurable_agent(runtime, &request.agent)?;
-        let category = request.change.category;
-        let op = request.change.op;
         let outcome = self.apply_checked(runtime, &agent, &request.change);
-        match &outcome {
-            Ok(answer) => log(
-                "agent.library.change_applied",
-                [
-                    ("plugin", json!(agent.plugin_id)),
-                    ("agent", json!(agent.agent.id)),
-                    ("category", json!(category.token())),
-                    ("change", json!(op.token())),
-                    ("changed", answer["changed"].clone()),
-                    (
-                        "duration_ms",
-                        json!(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)),
-                    ),
-                ],
-            ),
-            Err(error) => log(
-                "agent.library.change_failed",
-                [
-                    ("plugin", json!(agent.plugin_id)),
-                    ("agent", json!(agent.agent.id)),
-                    ("category", json!(category.token())),
-                    ("change", json!(op.token())),
-                    (
-                        "reason",
-                        json!(error
-                            .details
-                            .as_deref()
-                            .unwrap_or("agentLibrary.applyFailed")),
-                    ),
-                ],
-            ),
-        }
+        log_change(&agent, &request.change, started, &outcome);
         outcome
     }
 
@@ -2120,8 +2463,27 @@ impl Library {
             .expect("configurable agents declare configuration");
         let paths = agent_paths(&config, configuration);
         let changed = |changed: bool| json!({ "changed": changed });
+        if let Some(kind) = change.category.document() {
+            return match change.op {
+                Operation::Put | Operation::Remove | Operation::Import => self.apply_document(
+                    runtime,
+                    &config,
+                    agent,
+                    configuration,
+                    &paths,
+                    kind,
+                    change,
+                ),
+                _ => Err(invalid_change(
+                    "Subagents, commands and rules take put, remove and import.",
+                )),
+            };
+        }
         match (change.category, change.op) {
-            (Category::McpServers | Category::Hooks, Operation::Put | Operation::Remove) => self
+            (
+                Category::McpServers | Category::Hooks | Category::Environment,
+                Operation::Put | Operation::Remove,
+            ) => self
                 .apply_file(runtime, &config, agent, configuration, &paths, change)
                 .map(changed),
             (Category::Skills, Operation::Link | Operation::Unlink) => {
@@ -2139,10 +2501,76 @@ impl Library {
             (Category::Instructions, Operation::Import) => {
                 self.import_instructions(runtime, &config, agent, &paths, change)
             }
+            (Category::McpServers, Operation::Import) => {
+                self.import_server(runtime, &config, agent, configuration, &paths, change)
+            }
+            (Category::Environment, Operation::Import) => {
+                self.import_variable(runtime, &config, agent, configuration, &paths, change)
+            }
             _ => Err(invalid_change(
-                "MCP servers and hooks take put and remove, skills link and unlink, instructions write and import.",
+                "MCP servers and environment variables take put, remove and import, hooks put and remove, skills link and unlink, instructions write and import.",
             )),
         }
+    }
+
+    /// Takes the agent's MCP server `name` into the library, values
+    /// included: the agent's fittest copy of the name
+    /// ([`servers::import_rank`]), if the library is still at `revision` and
+    /// holds no server of the name. The agent's files are not changed.
+    fn import_server(
+        &self,
+        runtime: &Runtime,
+        config: &Config,
+        agent: &CatalogAgent,
+        configuration: &ConfigurationDeclaration,
+        paths: &AgentPaths,
+        change: &Change,
+    ) -> Result<Value, CoreError> {
+        let (Some(name), Some(revision)) = (change.name.as_deref(), change.revision.as_deref())
+        else {
+            return Err(invalid_change(
+                "Importing an MCP server names the server and the library revision.",
+            ));
+        };
+        let snapshot = read_snapshot(
+            &*runtime.link,
+            agent,
+            configuration,
+            &paths.files,
+            &[],
+            false,
+        )?;
+        let copy = snapshot
+            .mcp_servers
+            .iter()
+            .filter(|copy| copy.name == name)
+            .min_by_key(|copy| servers::import_rank(copy))
+            .ok_or_else(not_in_agent)?;
+        let _writing = self.lock_writing();
+        let (mut library, current) = self.load(config)?;
+        if current != revision {
+            return Err(revision_changed());
+        }
+        if library.mcp_servers.iter().any(|server| server.name == name) {
+            return Err(refusal(
+                ErrorCode::InvalidRequest,
+                "agentLibrary.serverExists",
+                "The library already has an MCP server of this name.",
+            ));
+        }
+        if library.mcp_servers.len() >= MAX_SERVERS {
+            return Err(refusal(
+                ErrorCode::InvalidRequest,
+                "agentLibrary.libraryFull",
+                "The library holds as many items of this kind as it can.",
+            ));
+        }
+        library.mcp_servers.push(copy.library_server());
+        if let Err(field) = library.check() {
+            return Err(invalid_library(&field));
+        }
+        let revision = Self::store_library(config, &library)?;
+        Ok(json!({ "changed": true, "revision": revision }))
     }
 
     /// Changes an MCP server or hook through the plugin, on a staged copy.
@@ -2156,16 +2584,13 @@ impl Library {
         change: &Change,
     ) -> Result<bool, CoreError> {
         let Some(edit) = configuration.edit.as_deref() else {
-            return Err(refusal(
-                ErrorCode::NotSupported,
-                "agentLibrary.notEditable",
-                "The agent plugin does not edit this agent's configuration.",
-            ));
+            return Err(not_editable());
         };
         let link = &*runtime.link;
-        let snapshot = read_snapshot(link, agent, configuration, &paths.files)?;
+        let snapshot = read_snapshot(link, agent, configuration, &paths.files, &[], false)?;
         let target = match change.category {
             Category::McpServers => snapshot.targets.mcp_servers.as_deref(),
+            Category::Environment => snapshot.targets.environment.as_deref(),
             _ => snapshot.targets.hooks.as_deref(),
         };
         let Some((target_id, target_path)) = target
@@ -2182,6 +2607,12 @@ impl Library {
         // What the plugin is asked to do, and how a staged copy shows it.
         let (library, _) = self.load(config)?;
         let (plugin_change, applied): (Value, ShowsChange) = match (change.category, change.op) {
+            (Category::Environment, op) => environment::change(
+                &library,
+                &snapshot,
+                op == Operation::Put,
+                change.name.as_deref().unwrap_or_default(),
+            )?,
             (Category::McpServers, Operation::Put) => {
                 let name = change.name.as_deref().unwrap_or_default();
                 let server = library
@@ -2190,11 +2621,16 @@ impl Library {
                     .find(|server| server.name == name)
                     .cloned()
                     .ok_or_else(unknown_item)?;
-                let wanted = server.clone();
+                let support = configuration.mcp_server_support();
+                let written = Plan::of(&server, &support)
+                    .map_err(Blocked::refusal)?
+                    .change();
                 (
-                    json!({ "category": "mcpServers", "op": "put", "server": server }),
+                    json!({ "category": "mcpServers", "op": "put", "server": written }),
                     Box::new(move |snapshot: &Snapshot| {
-                        snapshot.mcp_servers.iter().any(|s| s.is(&wanted))
+                        Plan::of(&server, &support).is_ok_and(|plan| {
+                            snapshot.mcp_servers.iter().any(|copy| plan.holds(copy))
+                        })
                     }),
                 )
             }
@@ -2219,19 +2655,11 @@ impl Library {
                 )
             }
             (_, Operation::Put) => {
-                let id = change.id.as_deref().unwrap_or_default();
-                let hook = library
-                    .hooks
-                    .iter()
-                    .find(|hook| hook.id == id)
-                    .map(LibraryHook::hook)
-                    .ok_or_else(unknown_item)?;
+                let hook = library_hook(&library, change.id.as_deref())?;
+                let hook = hooks::written(hook, configuration.hooks.as_ref())
+                    .map_err(hooks::Blocked::refusal)?;
                 if !snapshot.supports_event(&hook.event) {
-                    return Err(refusal(
-                        ErrorCode::NotSupported,
-                        "agentLibrary.unsupportedEvent",
-                        "The agent does not run hooks for this event.",
-                    ));
+                    return Err(hooks::Blocked::Event.refusal());
                 }
                 let wanted = hook.clone();
                 (
@@ -2242,10 +2670,19 @@ impl Library {
                 )
             }
             (_, _) => {
-                let hook = change
-                    .hook
-                    .clone()
-                    .ok_or_else(|| invalid_change("Removing a hook names the hook."))?;
+                // The library hook is removed as its agent holds it.
+                let hook =
+                    match (change.id.as_deref(), &change.hook) {
+                        (Some(id), None) => hooks::written(
+                            library_hook(&library, Some(id))?,
+                            configuration.hooks.as_ref(),
+                        )
+                        .map_err(hooks::Blocked::refusal)?,
+                        (None, Some(hook)) => hook.clone(),
+                        _ => return Err(invalid_change(
+                            "Removing a hook names the library hook or the agent's hook, not both.",
+                        )),
+                    };
                 if !snapshot
                     .hooks
                     .iter()
@@ -2267,9 +2704,6 @@ impl Library {
         };
 
         let edit_file = |staging: &Path, exists: bool| -> Result<bool, CoreError> {
-            let backend = link
-                .session_for(&agent.plugin_id, edit, None)
-                .ok_or_else(backend_unavailable)?;
             let params = json!({
                 "agentID": agent.agent.id,
                 "file": {
@@ -2279,40 +2713,17 @@ impl Library {
                 },
                 "change": plugin_change,
             });
-            let answer = link
-                .call(&backend, &agent.plugin_id, edit, params, FUNCTION_TIMEOUT)
-                .map_err(|_| {
-                    refusal(
-                        ErrorCode::ProcessFailed,
-                        "agentLibrary.editFailed",
-                        "The agent plugin could not change the agent's configuration.",
-                    )
-                })?;
-            let answer: EditAnswer = serde_json::from_value(answer)
-                .ok()
-                .filter(|answer: &EditAnswer| answer.format == EDIT_FORMAT && answer.version == 0)
-                .ok_or_else(|| {
-                    refusal(
-                        ErrorCode::ParseFailed,
-                        "agentLibrary.invalidEdit",
-                        "The agent plugin returned an invalid edit answer.",
-                    )
-                })?;
-            Ok(answer.changed)
+            call_edit(link, agent, edit, params)
         };
         // The plugin reads the staged copy in place of the file, which shows
         // it can read what it wrote and that the change is there.
         let shows_change = |staging: &Path| -> Result<(), CoreError> {
             let staged_files = with_staged(&paths.files, &target_id, staging);
-            let staged = read_snapshot(link, agent, configuration, &staged_files)?;
+            let staged = read_snapshot(link, agent, configuration, &staged_files, &[], false)?;
             if applied(&staged) {
                 Ok(())
             } else {
-                Err(refusal(
-                    ErrorCode::ParseFailed,
-                    "agentLibrary.editNotApplied",
-                    "The agent plugin's edit did not make the change.",
-                ))
+                Err(edit_not_applied())
             }
         };
         let agent_key = agent.record_key();
@@ -2320,54 +2731,73 @@ impl Library {
         self.edit_staged(
             config,
             &target_path,
-            (&agent_key, &backup_id),
+            StagedBackup {
+                agent: &agent_key,
+                file: &backup_id,
+                failed: backups::BackupFailed::library,
+            },
             edit_file,
             shows_change,
         )
+        .map(|written| written.is_some())
     }
 
     /// Changes the file at `target` through a plugin: copies it into
     /// `staging/`, lets `edit` change only the copy and report whether it
     /// changed, lets `shows_change` confirm the copy holds the change, and
     /// replaces the file with the copy if the file is unchanged meanwhile.
-    /// The staged copy is removed whatever happens. Before the file is
-    /// replaced its bytes are backed up under `backup` (the agent's record
-    /// key and the file's backup ID), and the change fails, unwritten, if
-    /// they cannot be. Answers whether the file changed.
+    /// When `edit` reports no change, or leaves the copy as the file was,
+    /// nothing is written, but `shows_change` must still confirm that the
+    /// file as it is holds the change: a plugin that ignores part of a
+    /// change cannot pass it off as already made. The staged copies are
+    /// removed whatever happens. Before the file is replaced its bytes are
+    /// backed up as `backup` says, and the change fails, unwritten, with the
+    /// refusal `backup.failed` gives if they cannot be. Answers the digest of
+    /// the bytes written, `None` when the file needed no change.
     fn edit_staged(
         &self,
         config: &Config,
         target: &Path,
-        backup: (&str, &str),
+        backup: StagedBackup<'_>,
         edit: impl FnOnce(&Path, bool) -> Result<bool, CoreError>,
         shows_change: impl FnOnce(&Path) -> Result<(), CoreError>,
-    ) -> Result<bool, CoreError> {
+    ) -> Result<Option<String>, CoreError> {
         let real = real_file(target)?;
         let original = read_bounded(&real, MAX_CONFIGURATION_FILE_BYTES).map_err(read_failure)?;
         let staging = self.stage(config, &real, original.as_deref())?;
         let outcome = (|| {
             if !edit(&staging, original.is_some())? {
-                return Ok(false);
+                // Whatever the plugin left in its copy is dropped: the
+                // plugin reads a fresh copy of the file, which must already
+                // hold the change.
+                let fresh = self.stage(config, &real, original.as_deref())?;
+                let shown = shows_change(&fresh);
+                remove_leftover(&fresh, Leftover::Staging);
+                return shown.map(|()| None);
             }
             let edited = read_bounded(&staging, MAX_CONFIGURATION_FILE_BYTES)
                 .map_err(read_failure)?
                 .unwrap_or_default();
             if original.as_deref() == Some(edited.as_slice()) {
-                return Ok(false);
+                // The copy is the file byte for byte.
+                shows_change(&staging)?;
+                return Ok(None);
             }
             shows_change(&staging)?;
 
             let _writing = self.lock_writing();
             let now = read_bounded(&real, MAX_CONFIGURATION_FILE_BYTES).map_err(read_failure)?;
             if now != original {
-                return Err(refusal(
-                    ErrorCode::InvalidRequest,
-                    "agentLibrary.fileChanged",
-                    "The configuration file changed while it was being edited.",
-                ));
+                return Err(file_changed());
             }
-            let (agent, file) = backup;
-            let taken = backups::take(config, agent, file, now.as_deref(), &edited)?;
+            let taken = backups::take(
+                config,
+                backup.agent,
+                backup.file,
+                now.as_deref(),
+                Some(&edited),
+            )
+            .map_err(backup.failed)?;
             let written = real
                 .parent()
                 .map_or(Ok(()), ensure_directory)
@@ -2376,7 +2806,7 @@ impl Library {
                 backups::undo(taken);
                 return Err(error);
             }
-            Ok(true)
+            Ok(Some(digest(&edited)))
         })();
         remove_leftover(&staging, Leftover::Staging);
         outcome
@@ -2424,11 +2854,7 @@ impl Library {
         name: &str,
     ) -> Result<bool, CoreError> {
         let Some(root) = &paths.skills else {
-            return Err(refusal(
-                ErrorCode::NotSupported,
-                "agentLibrary.noSkills",
-                "The agent keeps no skills directory.",
-            ));
+            return Err(no_skills());
         };
         let library_skills = config.directory.join(SKILLS_DIRECTORY);
         let skill = library_skills.join(name);
@@ -2481,192 +2907,128 @@ impl Library {
             },
         }
     }
+}
 
-    /// `agentLibrary.importSkill`: copies a skill into the library, from an
-    /// agent's skills directory or from a directory the user chose.
-    pub fn import_skill(&self, runtime: &Runtime, payload: Value) -> Result<Value, CoreError> {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase", deny_unknown_fields)]
-        struct ImportRequest {
-            #[serde(default)]
-            agent: Option<String>,
-            #[serde(default)]
-            name: Option<String>,
-            #[serde(default)]
-            directory: Option<String>,
-        }
-        require_user()?;
-        let request: ImportRequest = crate::decode(payload)?;
-        let config = self.config()?;
-        let source = match (&request.agent, &request.name, &request.directory) {
-            (Some(agent), Some(name), None) => {
-                let agent = configurable_agent(runtime, agent)?;
-                let configuration = agent
-                    .agent
-                    .configuration
-                    .as_ref()
-                    .expect("configurable agents declare configuration");
-                let root = agent_paths(&config, configuration).skills.ok_or_else(|| {
-                    refusal(
-                        ErrorCode::NotSupported,
-                        "agentLibrary.noSkills",
-                        "The agent keeps no skills directory.",
-                    )
-                })?;
-                if !is_skill_name(name) {
-                    return Err(invalid_skill_name());
-                }
-                let source = root.join(name);
-                if fs::symlink_metadata(&source).is_ok_and(|m| m.file_type().is_symlink()) {
-                    return Err(refusal(
-                        ErrorCode::InvalidRequest,
-                        "agentLibrary.notOwnSkill",
-                        "Only a skill directory of the agent's own is imported.",
-                    ));
-                }
-                source
-            }
-            (None, None, Some(directory)) => {
-                let directory = PathBuf::from(directory);
-                if !directory.is_absolute() {
-                    return Err(refusal(
-                        ErrorCode::InvalidRequest,
-                        "agentLibrary.invalidSkillDirectory",
-                        "The skill directory must be an absolute path.",
-                    ));
-                }
-                directory
-            }
-            _ => {
-                return Err(refusal(
-                    ErrorCode::InvalidRequest,
-                    "agentLibrary.invalidImport",
-                    "A skill is imported from an agent and a name, or from a directory.",
-                ))
-            }
-        };
-        if skill_description(&source).is_none() {
-            return Err(refusal(
-                ErrorCode::EntryNotFound,
-                "agentLibrary.notSkill",
-                "The directory has no readable SKILL.md.",
-            ));
-        }
-        let name = match request.name {
-            Some(name) => name,
-            None => {
-                let bytes = read_bounded(&source.join(SKILL_FILE), MAX_SKILL_FILE_BYTES)
-                    .ok()
-                    .flatten()
-                    .unwrap_or_default();
-                front_matter(&String::from_utf8_lossy(&bytes))
-                    .0
-                    .or_else(|| {
-                        source
-                            .file_name()
-                            .and_then(|name| name.to_str())
-                            .map(str::to_string)
-                    })
-                    .unwrap_or_default()
-            }
-        };
-        if !is_skill_name(&name) {
-            return Err(invalid_skill_name());
-        }
-
-        let skills = config.directory.join(SKILLS_DIRECTORY);
-        let destination = skills.join(&name);
-        if fs::symlink_metadata(&destination).is_ok() {
-            return Err(refusal(
-                ErrorCode::EntryExists,
-                "agentLibrary.skillExists",
-                "The library already has a skill of this name.",
-            ));
-        }
-        ensure_private_directory(&config.directory)?;
-        ensure_private_directory(&config.directory.join(STAGING_DIRECTORY))?;
-        ensure_directory(&skills)?;
-        let partial = sibling_temporary(
-            &config.directory.join(STAGING_DIRECTORY).join(&name),
-            "import",
-        )
-        .ok_or_else(write_failed)?;
-        let mut copied = Copied::default();
-        let outcome = copy_tree(&source, &partial, 0, &mut copied).and_then(|()| {
-            let _writing = self.lock_writing();
-            lithe_platform::entries::rename_no_replace(&partial, &destination).map_err(|error| {
-                if error.kind() == io::ErrorKind::AlreadyExists {
-                    refusal(
-                        ErrorCode::EntryExists,
-                        "agentLibrary.skillExists",
-                        "The library already has a skill of this name.",
-                    )
-                } else {
-                    write_failed()
-                }
-            })
-        });
-        if outcome.is_err() {
-            remove_leftover(&partial, Leftover::SkillImport);
-        }
-        outcome?;
-        log(
-            "agent.library.skill_import_finished",
+/// Logs the outcome of one change to an agent's configuration, as
+/// `agentLibrary.apply` and a plan make it.
+fn log_change(
+    agent: &CatalogAgent,
+    change: &Change,
+    started: Instant,
+    outcome: &Result<Value, CoreError>,
+) {
+    match outcome {
+        Ok(answer) => log(
+            "agent.library.change_applied",
             [
-                ("files", json!(copied.files)),
-                ("skipped", json!(copied.skipped)),
+                ("plugin", json!(agent.plugin_id)),
+                ("agent", json!(agent.agent.id)),
+                ("category", json!(change.category.token())),
+                ("change", json!(change.op.token())),
+                ("changed", answer["changed"].clone()),
+                (
+                    "duration_ms",
+                    json!(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)),
+                ),
             ],
-        );
-        Ok(json!({ "name": name, "files": copied.files, "skipped": copied.skipped }))
+        ),
+        Err(error) => log(
+            "agent.library.change_failed",
+            [
+                ("plugin", json!(agent.plugin_id)),
+                ("agent", json!(agent.agent.id)),
+                ("category", json!(change.category.token())),
+                ("change", json!(change.op.token())),
+                (
+                    "reason",
+                    json!(error
+                        .details
+                        .as_deref()
+                        .unwrap_or("agentLibrary.applyFailed")),
+                ),
+            ],
+        ),
     }
+}
 
-    /// `agentLibrary.removeSkill`: removes a library skill and every link to
-    /// it in the agents' skills directories.
-    pub fn remove_skill(&self, runtime: &Runtime, payload: Value) -> Result<Value, CoreError> {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase", deny_unknown_fields)]
-        struct RemoveRequest {
-            name: String,
-        }
-        require_user()?;
-        let request: RemoveRequest = crate::decode(payload)?;
-        let config = self.config()?;
-        if !is_skill_name(&request.name) {
-            return Err(invalid_skill_name());
-        }
-        let skill = config.directory.join(SKILLS_DIRECTORY).join(&request.name);
-        if !skill.is_dir() {
-            return Err(unknown_item());
-        }
-        let mut unlinked = 0u64;
-        let _writing = self.lock_writing();
-        for agent in runtime.catalog.configurable() {
-            if !agent.may_configure {
-                continue;
-            }
-            let configuration = agent
-                .agent
-                .configuration
-                .as_ref()
-                .expect("configurable agents declare configuration");
-            let Some(root) = agent_paths(&config, configuration).skills else {
-                continue;
-            };
-            let link = root.join(&request.name);
-            if fs::symlink_metadata(&link).is_ok_and(|m| m.file_type().is_symlink())
-                && links_into(&link, &skill)
-            {
-                remove_link(&link).map_err(|_| write_failed())?;
-                unlinked += 1;
-            }
-        }
-        fs::remove_dir_all(&skill).map_err(|_| write_failed())?;
-        log(
-            "agent.library.skill_removed",
-            [("unlinked", json!(unlinked))],
-        );
-        Ok(json!({ "unlinked": unlinked }))
-    }
+/// The library hook `id`, `agentLibrary.unknownItem` when there is none.
+fn library_hook<'a>(
+    library: &'a LibraryData,
+    id: Option<&str>,
+) -> Result<&'a LibraryHook, CoreError> {
+    let id = id.unwrap_or_default();
+    library
+        .hooks
+        .iter()
+        .find(|hook| hook.id == id)
+        .ok_or_else(unknown_item)
+}
+
+/// What [`Library::edit_staged`] backs a file up as before replacing it.
+struct StagedBackup<'a> {
+    /// The record key of the agent whose file it is.
+    agent: &'a str,
+    /// The file's backup ID.
+    file: &'a str,
+    /// The refusal a failed backup gives in the command's own domain.
+    failed: fn(backups::BackupFailed) -> CoreError,
+}
+
+/// Calls the agent plugin's `edit` function with `params` and answers
+/// whether it reports the staged copy changed.
+fn call_edit(
+    link: &dyn BackendLink,
+    agent: &CatalogAgent,
+    edit: &str,
+    params: Value,
+) -> Result<bool, CoreError> {
+    let backend = link
+        .session_for(&agent.plugin_id, edit, None)
+        .ok_or_else(backend_unavailable)?;
+    let answer = link
+        .call(&backend, &agent.plugin_id, edit, params, FUNCTION_TIMEOUT)
+        .map_err(|_| {
+            refusal(
+                ErrorCode::ProcessFailed,
+                "agentLibrary.editFailed",
+                "The agent plugin could not change the agent's configuration.",
+            )
+        })?;
+    let answer: EditAnswer = serde_json::from_value(answer)
+        .ok()
+        .filter(|answer: &EditAnswer| answer.format == EDIT_FORMAT && answer.version == 0)
+        .ok_or_else(|| {
+            refusal(
+                ErrorCode::ParseFailed,
+                "agentLibrary.invalidEdit",
+                "The agent plugin returned an invalid edit answer.",
+            )
+        })?;
+    Ok(answer.changed)
+}
+
+fn not_editable() -> CoreError {
+    refusal(
+        ErrorCode::NotSupported,
+        "agentLibrary.notEditable",
+        "The agent plugin does not edit this agent's configuration.",
+    )
+}
+
+fn edit_not_applied() -> CoreError {
+    refusal(
+        ErrorCode::ParseFailed,
+        "agentLibrary.editNotApplied",
+        "The agent plugin's edit did not make the change.",
+    )
+}
+
+fn file_changed() -> CoreError {
+    refusal(
+        ErrorCode::InvalidRequest,
+        "agentLibrary.fileChanged",
+        "The configuration file changed while it was being edited.",
+    )
 }
 
 fn unknown_item() -> CoreError {
@@ -2689,7 +3051,7 @@ fn invalid_skill_name() -> CoreError {
     refusal(
         ErrorCode::InvalidRequest,
         "agentLibrary.invalidSkillName",
-        "A skill name uses ASCII letters, digits, `.`, `_` and `-`.",
+        "A skill name is 1 to 64 ASCII letters, digits, `.`, `_` and `-`, not starting with `.`; a new one also does not end with `.` and is no Windows device name.",
     )
 }
 
@@ -2738,10 +3100,21 @@ fn configurable_agent(runtime: &Runtime, key: &str) -> Result<CatalogAgent, Core
     Ok(agent)
 }
 
+/// The field a library breaks a rule at, as `save` would refuse it.
+#[cfg(test)]
+pub(crate) fn check_library_for_test(library: Value) -> Result<(), String> {
+    let library: LibraryData =
+        serde_json::from_value(library).map_err(|error| error.to_string())?;
+    library.check()
+}
+
 #[cfg(test)]
 pub(crate) fn front_matter_for_test(text: &str) -> (Option<String>, Option<String>) {
     front_matter(text)
 }
+
+#[cfg(test)]
+pub(crate) use skills::yaml_scalar_for_test;
 
 /// The instruction text of the agent `key` for `library`, read as `load`
 /// reads `library.json`, so a library with `active` is migrated first.
@@ -2758,6 +3131,8 @@ pub(crate) fn compose_for_test(library: Value, key: &str) -> String {
 
 #[cfg(test)]
 pub(crate) use instructions::{rewrite_for_test, state_tokens, sync_result_tokens};
+#[cfg(test)]
+pub(crate) use plans::{item_tokens, withheld_tokens};
 
 /// Removes a backup file the way the library removes what it no longer
 /// needs, logging a failure.

@@ -49,6 +49,12 @@
           "update"
         ]
       },
+      "latestVersion": {
+        "function": "example.latestVersion"
+      },
+      "install": {
+        "url": "https://example.com/agent/install"
+      },
       "sessionSources": [
         {
           "id": "projects",
@@ -86,6 +92,74 @@
         ],
         "read": "example.configuration.read",
         "edit": "example.configuration.edit",
+        "mcpServers": {
+          "transports": [
+            "stdio",
+            "http"
+          ],
+          "fields": [
+            "environment",
+            "headers",
+            "enabled",
+            "disabledTools"
+          ]
+        },
+        "hooks": {
+          "events": {
+            "turn-end": {
+              "event": "TurnEnded"
+            },
+            "before-tool": {
+              "event": "ToolStarting",
+              "matchers": {
+                "shell": "shell_exec",
+                "edit": "file_write|file_patch"
+              }
+            },
+            "after-tool": {
+              "event": "ToolFinished",
+              "matchers": {
+                "shell": "shell_exec",
+                "edit": "file_write|file_patch"
+              }
+            },
+            "session-start": {
+              "event": "SessionOpened",
+              "matchers": {
+                "startup": "new",
+                "resume": "resumed"
+              }
+            }
+          }
+        },
+        "subagents": {
+          "roots": [
+            "${userHome}/.example/agents"
+          ],
+          "extension": "md",
+          "fields": [
+            "model",
+            "tools"
+          ]
+        },
+        "commands": {
+          "roots": [
+            "${userHome}/.example/commands"
+          ],
+          "extension": "md",
+          "fields": [
+            "argumentHint"
+          ]
+        },
+        "rules": {
+          "roots": [
+            "${userHome}/.example/rules"
+          ],
+          "extension": "md",
+          "fields": [
+            "paths"
+          ]
+        },
         "providers": {
           "read": "example.providers.read",
           "edit": "example.providers.edit",
@@ -98,8 +172,20 @@
             "setSpeed",
             "setModelMenu",
             "setProvider"
+          ],
+          "editsHeaders": true,
+          "probe": "example.providers.probe",
+          "probes": [
+            "fetchModels",
+            "testConnection"
           ]
         }
+      },
+      "usage": {
+        "rateLimits": "example.usage.rateLimits",
+        "exchangeRates": "example.usage.exchangeRates",
+        "customPrices": true,
+        "rateLimitAlerts": true
       }
     }
   ],

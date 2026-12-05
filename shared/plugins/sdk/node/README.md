@@ -661,16 +661,40 @@ every SDK version can serve them. Core calls them only for the agent library
 and gives each call 10 seconds.
 
 - `read` receives `{agentID, files: [{id, path, exists}]}` and answers the
-  `litheAgentConfiguration` snapshot: the MCP servers, hooks, hook events and
-  self-installed skills the files hold, and which declared file takes the
-  changes of each category. Report environment variable and header names,
-  never their values.
-- `edit` receives `{agentID, file: {id, staging, exists}, change}`, changes
-  only the file at `staging` in the CLI's own format, keeps everything else
-  the file holds, and answers
+  `litheAgentConfiguration` snapshot: the MCP servers, hooks, hook events,
+  environment variables and self-installed skills the files hold, and which
+  declared file takes the changes of each category. For the server fields
+  the agent declares in
+  [`configuration.mcpServers`](../../contract/v1/README.md#mcp-servers)
+  report what the files hold, the values of environment variables and
+  headers included, and report the value of each
+  [environment variable](../../contract/v1/README.md#environment-variables);
+  never log a value or put one in an error.
+- An agent that declares `configuration.subagents`, `commands` or `rules`
+  also gets `documents: [{category, file, path}]` in `read`, one per file
+  Core listed in those directories, and answers what each file holds as one
+  document `{file, name, description?, origin: "user"}` of its category,
+  leaving out a file it cannot read as one; with `content: true` it also
+  gives the document's `body` and `fields`. Only the backend reads the CLI's
+  format (Markdown with front matter, TOML, ...); Core lists the directories
+  and removes files itself (see
+  [Subagents, commands and rules](../../contract/v1/README.md#subagents-commands-and-rules)).
+- `edit` receives `{agentID, file: {id, staging, exists}, change}`, or
+  `{agentID, document: {category, file, staging, exists}, change}` for a
+  document file, changes only the file at `staging` in the CLI's own format,
+  keeps everything else the file holds (a server `put` carries only the
+  declared fields, values included; a document `put` only the fields the
+  agent keeps), and answers
   `{format: "litheAgentConfigurationEdit", version: 0, changed}`. Core checks
   the staged copy and moves it into place; the backend never writes the real
-  file.
+  file. With `changed: false`, Core reads the file as it is and the change
+  must already be there.
+- Hooks stay in the CLI's own terms: `read` reports each hook under the
+  CLI's event and matcher, and a hook `put` or `remove` arrives under them,
+  never with the hook's library name or description. The manifest's
+  [`configuration.hooks`](../../contract/v1/README.md#hooks) maps the
+  portable events the library offers to those names; the backend translates
+  nothing.
 - Both need `agents.configuration`. `read` reads the declared files at the
   paths Core passes, which may be staged copies, and may also read what the
   CLI installed itself, such as its plugins, to report it with
@@ -680,8 +704,10 @@ and gives each call 10 seconds.
 An agent may also declare
 [`configuration.providers`](../../contract/v1/README.md#models-and-providers)
 with a `read` function, an optional `edit` function and the `operations`
-`edit` makes. They are ordinary plugin functions too, registered the same
-way, with the same 10 seconds and the same `agents.configuration` permission:
+`edit` makes, and an optional `probe` function with the `probes` it answers.
+They are ordinary plugin functions too, registered the same way, under the
+same `agents.configuration` permission, `read` and `edit` with the same 10
+seconds:
 
 - `providers.read` receives `{agentID, files: [{id, path, exists}]}` and
   answers `{format: "litheAgentProviders", version: 0, ...}`: the model,
@@ -691,25 +717,69 @@ way, with the same 10 seconds and the same `agents.configuration` permission:
   speeds it takes and its context window), the `efforts` and `speeds` the CLI
   offers, the `effort` and `speed` in use and the CLI's own model menu
   (`modelMenu`); Core checks a pick against them before calling `edit`.
+  It may also list `presets`, the providers the user can add, and report a
+  provider's `headers` as `{name, valueSet?, variable?}` in place of
+  `headerNames`.
 - `providers.edit` receives `{agentID, file: {id, staging, exists}, change}`,
   where `change.op` is one of the declared `operations`, changes only the
   file at `staging` and answers
-  `{format: "litheAgentProvidersEdit", version: 0, changed}`.
+  `{format: "litheAgentProvidersEdit", version: 0, changed}`; with
+  `changed: false` the change must already be in the file.
 - `setModel` may carry `effort` and `speed`, beside `setEffort` and
-  `setSpeed`. A plugin that declares `setModelMenu` receives
+  `setSpeed`. Core also puts them in itself when the effort or speed in
+  use is one the new model does not list: it carries the new model's
+  `defaultEffort` or `defaultSpeed`. Without a listed default such a model
+  change is refused. A plugin that declares `setModelMenu` receives
   `{op: "setModelMenu", models}` from Core, never from the host, with the
   listed models Lithe shows, and writes them into the CLI's own menu.
 - Keys are write-only: a `change` may carry a `key` (or `clearKey`) for
   `edit` to write, and `read` reports only `keySet`, never the value; no
-  answer, error or log carries a key. Headers and query parameters are
-  reported by name only; a `baseUrl` has no user, password, query or
-  fragment. Neither function opens a CLI's credential files (such as
+  answer, error or log carries a key. Headers are reported by name, with
+  whether a value is set, and query parameters by name only; a `baseUrl`
+  has no user, password, query or fragment. Neither function opens a CLI's credential files (such as
   `auth.json` or `.credentials.json`) or the system keychain. Core refuses
   any answer that breaks these rules.
 - With `listKeptBy: "lithe"`, Lithe keeps the saved providers and the
   plugin keeps their keys with `lithe/host/credentials/*` under the
   `credentials.store` permission; see the contract for the extra `change`
   fields.
+- A plugin whose `edit` saves request headers declares `editsHeaders: true`
+  (with `listKeptBy: "cli"`). `addProvider` and `updateProvider` then may
+  carry `headers: [{name, value?}]`, the provider's whole list: `edit`
+  writes each value given, keeps the value it has for a header without one,
+  and removes the headers left out. Values are write-only like keys.
+- The `probe` function runs only when the user asks to list a provider's
+  models (`fetchModels`) or test the connection (`testConnection`). It
+  receives `{agentID, files, probe, provider, existing,
+  timeoutMilliseconds, maximumResponseBytes, key?, headers?}`, makes the
+  request with the plugin's own HTTP client, and answers
+  `{format: "litheAgentProvidersProbe", version: 0, result: {category,
+  status?, code?, durationMs, model?}, models?}` within 30 seconds. It
+  reaches only the endpoint's scheme, host and port, follows no redirect,
+  stays within the time and answer size it is given, and never puts a key,
+  a header value or a server's message in its answer, an error or a log;
+  see the contract's [Probes](../../contract/v1/README.md#probes) for the
+  categories.
+
+An agent may also declare
+[`latestVersion`](../../contract/v1/README.md#cli-versions-and-installation),
+a function that looks up the newest published version of the agent's CLI.
+It is an ordinary plugin function too, registered with `backend.function(id, handler)`,
+under `agents.run`; Core calls it only when the host asks
+`agents.cliVersions` and waits 30 seconds:
+
+- It receives `{agentID, installedVersion?, toolPath?, timeoutMilliseconds,
+  maximumResponseBytes}` and answers
+  `{format: "litheAgentLatestVersion", version: 0, latest, publishedAtMs?,
+  releaseNotesUrl?}`. `latest` is 1–64 bytes of ASCII letters, digits, `.`,
+  `-`, `_` and `+`; `releaseNotesUrl` is an `https` page without user,
+  password or fragment. Core refuses any other field.
+- It asks where the CLI is published, chosen from `toolPath` and
+  `installedVersion` (how the CLI was installed), within
+  `timeoutMilliseconds` for the whole exchange, reading at most
+  `maximumResponseBytes`, with the proxy and certificates the CLI itself
+  would use. It only reads: it never runs the update, and it reaches the
+  network for nothing else.
 
 ## Testing
 

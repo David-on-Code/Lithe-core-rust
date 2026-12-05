@@ -19,16 +19,19 @@
 //!
 //! Core remembers the model IDs each agent's plugin last listed, in memory
 //! ([`Catalogs`]), so a switch the user flips is checked without asking the
-//! plugin again; a plugin that writes the menu is always read again.
+//! plugin again; a plugin that writes the menu is always read again. It
+//! remembers their context windows too, which the session records use to
+//! tell how full a call's context was.
 
 use super::super::{
     agent_paths, check_name, configurable_agent, ensure_private_directory, read_bounded,
-    require_user, unreadable_file, write_failed, write_replacing, Config, Library,
-    MAX_LIBRARY_FILE_BYTES,
+    require_user, unreadable_file, user_action_required, write_failed, write_replacing, Config,
+    Library, MAX_LIBRARY_FILE_BYTES,
 };
 use super::{
     check_level_value, check_model_ids, declaration, invalid_change, log_change, not_declared,
-    prepared_change, unknown_model, writes_model_menu, ProviderChange, ProvidersSnapshot,
+    prepared_change, unknown_model, writes_model_menu, Applied, Named, ProviderChange,
+    ProvidersSnapshot,
 };
 use crate::catalog::CatalogAgent;
 use crate::Runtime;
@@ -41,7 +44,7 @@ use std::time::Instant;
 
 const MODELS_FILE: &str = "models.json";
 /// Most hidden models Core keeps for one agent.
-const MAX_HIDDEN: usize = 1024;
+pub(in crate::library) const MAX_HIDDEN: usize = 1024;
 
 // ---------------------------------------------------------------------------
 // The switches Core keeps.
@@ -139,22 +142,40 @@ pub(super) fn shown_view(view: &mut Value, hidden: &[String]) {
 // ---------------------------------------------------------------------------
 // The models each plugin last listed.
 
-/// The IDs of the models each agent's plugin last listed, by agent record
-/// key, from the last snapshot Core read for the agent itself (never from a
-/// staged copy). At most one list of at most `MAX_MODELS` IDs per agent the
+/// The models each agent's plugin last listed, by agent record key, from
+/// the last snapshot Core read for the agent itself (never from a staged
+/// copy). At most one list of at most `MAX_MODELS` models per agent the
 /// catalog has.
 #[derive(Default)]
-pub(in crate::library) struct Catalogs(Mutex<BTreeMap<String, Vec<String>>>);
+pub(in crate::library) struct Catalogs(Mutex<BTreeMap<String, Listed>>);
+
+/// The IDs of the models one snapshot listed, and the context windows of
+/// those that report one.
+#[derive(Default)]
+struct Listed {
+    ids: Vec<String>,
+    context_windows: BTreeMap<String, u64>,
+}
 
 impl Catalogs {
-    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Vec<String>>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Listed>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Remembers the models a snapshot of the agent lists.
     pub(super) fn remember(&self, agent_key: &str, snapshot: &ProvidersSnapshot) {
-        self.lock()
-            .insert(agent_key.to_string(), listed_ids(snapshot));
+        let context_windows = snapshot
+            .models
+            .iter()
+            .filter_map(|model| Some((model.id.clone(), model.context_window?)))
+            .collect();
+        self.lock().insert(
+            agent_key.to_string(),
+            Listed {
+                ids: listed_ids(snapshot),
+                context_windows,
+            },
+        );
     }
 
     /// Forgets the agents not in `keys`, such as those of a removed plugin.
@@ -163,7 +184,20 @@ impl Catalogs {
     }
 
     fn get(&self, agent_key: &str) -> Option<Vec<String>> {
-        self.lock().get(agent_key).cloned()
+        self.lock().get(agent_key).map(|listed| listed.ids.clone())
+    }
+}
+
+impl Library {
+    /// The context window in tokens of each model the agent's plugin last
+    /// listed with one, by model ID; empty when Core has not read the
+    /// agent's models in this run.
+    pub(crate) fn context_windows(&self, agent_key: &str) -> BTreeMap<String, u64> {
+        self.catalogs
+            .lock()
+            .get(agent_key)
+            .map(|listed| listed.context_windows.clone())
+            .unwrap_or_default()
     }
 }
 
@@ -179,8 +213,9 @@ fn listed_ids(snapshot: &ProvidersSnapshot) -> Vec<String> {
 // The settings as one group.
 
 /// An agent's model settings as one group: the models Lithe's pickers hide,
-/// and the model, reasoning effort and speed the CLI uses. A model plan
-/// keeps one of these and applies it whole.
+/// and the model, reasoning effort and speed the CLI uses, as
+/// `agentProviders.readModelSettings` answers it and
+/// `agentProviders.applyModelSettings` takes it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ModelSettings {
@@ -194,9 +229,36 @@ struct ModelSettings {
     speed: Option<String>,
 }
 
-impl ModelSettings {
+/// Model settings to apply as one group. A value left out stays as it is:
+/// `agentProviders.applyModelSettings` always gives `hidden`, and a plan
+/// gives only what it keeps.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(in crate::library) struct ModelGroup {
+    /// Every record the agent keeps; empty hides no model.
+    pub hidden: Option<Vec<String>>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub speed: Option<String>,
+}
+
+impl From<ModelSettings> for ModelGroup {
+    fn from(settings: ModelSettings) -> Self {
+        Self {
+            hidden: Some(settings.hidden),
+            model: settings.model,
+            effort: settings.effort,
+            speed: settings.speed,
+        }
+    }
+}
+
+impl ModelGroup {
     fn check(&self) -> Result<(), CoreError> {
-        check_model_ids(&self.hidden, "hidden", MAX_HIDDEN)
+        self.hidden
+            .as_deref()
+            .map_or(Ok(()), |hidden| {
+                check_model_ids(hidden, "hidden", MAX_HIDDEN)
+            })
             .and_then(|()| match &self.model {
                 Some(model) => check_name(model, "model"),
                 None => Ok(()),
@@ -206,10 +268,10 @@ impl ModelSettings {
             .map_err(|field| invalid_change(&format!("The settings' {field} is invalid.")))
     }
 
-    /// The changes that make the CLI use the settings' model, effort and
+    /// The changes that make the CLI use the group's model, effort and
     /// speed, in order: one `setModel` that carries the effort and speed
     /// that change with it, or a `setEffort` and a `setSpeed`. A value the
-    /// settings leave out, or that is already in use, changes nothing.
+    /// group leaves out, or that is already in use, changes nothing.
     fn selection_changes(&self, snapshot: &ProvidersSnapshot) -> Vec<(&'static str, Value)> {
         let differs = |wanted: &Option<String>, now: Option<&str>| {
             wanted.clone().filter(|wanted| Some(wanted.as_str()) != now)
@@ -269,13 +331,18 @@ impl Library {
     /// `agentProviders.showModels`: shows and hides listed models in Lithe's
     /// pickers, and in the CLI's own menu when the plugin writes it.
     pub fn show_models(&self, runtime: &Runtime, payload: Value) -> Result<Value, CoreError> {
-        require_user()?;
+        require_user(user_action_required)?;
         let request: ShowRequest = crate::decode(payload)?;
         let started = Instant::now();
         let agent = configurable_agent(runtime, &request.agent)?;
-        let outcome = self.show_models_checked(runtime, &agent, request.show, request.hide);
+        let outcome = self
+            .show_models_checked(runtime, &agent, request.show, request.hide)
+            .map(|changed| Applied {
+                changed,
+                ..Applied::default()
+            });
         log_change(&agent, "showModels", started, &outcome);
-        outcome.map(|changed| json!({ "changed": changed }))
+        outcome.map(|applied| applied.answer())
     }
 
     fn show_models_checked(
@@ -414,42 +481,54 @@ impl Library {
         runtime: &Runtime,
         payload: Value,
     ) -> Result<Value, CoreError> {
-        require_user()?;
+        require_user(user_action_required)?;
         let request: ApplySettingsRequest = crate::decode(payload)?;
         let started = Instant::now();
         let agent = configurable_agent(runtime, &request.agent)?;
-        let outcome = self.apply_model_settings_checked(runtime, &agent, request.settings);
+        let outcome = self.apply_model_group(runtime, &agent, request.settings.into());
         log_change(&agent, "applyModelSettings", started, &outcome);
-        outcome.map(|changed| json!({ "changed": changed }))
+        outcome.map(|applied| applied.answer())
     }
 
-    fn apply_model_settings_checked(
+    /// Applies `group`: every model, effort and speed change is checked
+    /// before the first is made, so a refused one leaves the configuration
+    /// as it was; then the changes are made, and the hidden models replaced
+    /// when the group gives them.
+    pub(in crate::library) fn apply_model_group(
         &self,
         runtime: &Runtime,
         agent: &CatalogAgent,
-        settings: ModelSettings,
-    ) -> Result<bool, CoreError> {
-        settings.check()?;
+        group: ModelGroup,
+    ) -> Result<Applied, CoreError> {
+        group.check()?;
         let (configuration, declared) = declaration(agent).ok_or_else(not_declared)?;
         let config = self.config()?;
         let paths = agent_paths(&config, configuration);
         let snapshot = self.read_and_remember(runtime, agent, &paths)?;
+        // An effort or speed the settings give is the user's, also when it
+        // is the one in use and so no change carries it: Core never
+        // replaces it with the new model's default.
+        let named = Named {
+            effort: group.effort.is_some(),
+            speed: group.speed.is_some(),
+        };
         // Every change is checked before the first is made, so a refused
         // one leaves the configuration as it was.
-        let changes = settings.selection_changes(&snapshot);
+        let changes = group.selection_changes(&snapshot);
         for (op, change) in &changes {
-            prepared_change(declared, op, change.clone())?.check_against(
-                &snapshot,
-                declared.list_kept_by,
-                &[],
-            )?;
+            let mut prepared = prepared_change(declared, op, change.clone())?;
+            // Checked as it will be made; the change below carries the
+            // same defaults again and answers them.
+            prepared.carry_defaults(&snapshot, declared, named);
+            prepared.check_against(&snapshot, declared.list_kept_by, &[])?;
         }
-        let mut changed = false;
+        let mut applied = Applied::default();
         for (op, change) in changes {
-            changed |= self.apply_providers_checked(runtime, agent, op, change)?;
+            applied.absorb(self.apply_providers_checked(runtime, agent, op, change, named)?);
         }
-        let hidden = settings.hidden;
-        changed |= self.change_hidden(runtime, agent, |_, _| Ok(hidden))?;
-        Ok(changed)
+        if let Some(hidden) = group.hidden {
+            applied.changed |= self.change_hidden(runtime, agent, |_, _| Ok(hidden))?;
+        }
+        Ok(applied)
     }
 }

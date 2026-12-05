@@ -479,7 +479,8 @@ or removing a command fails until the table changes in the same commit.
 | `ai.inlineEdit.plan` | Plan a credential-free inline edit request |
 | `ai.inlineEdit.decode` | Decode the replacement text of an inline edit response |
 | `agents.configure` | Load the agents enabled plugins declare, with the permissions the user granted |
-| `agents.catalog` | List the configured agents |
+| `agents.catalog` | List the configured agents, with whether each checks for a newer CLI and its `install` (`{installers, url?}`: the IDs of the command installers that provide its tool and the install page it declares) |
+| `agents.cliVersions` | Compare each named agent's installed CLI version with the newest one its plugin's `latestVersion` function reported, kept in memory per installation; `check` is `cached` (ask no plugin), `ifStale` (ask once an answer is six hours old, 15 minutes after a failure) or `now` (user requests only); answers each agent's `latest`, `comparison`, `updateAvailable` and `checkFailed`, and `updates`, the update commands of the agents behind, which the host runs in its terminal |
 | `agents.sessions` | List the live agent sessions |
 | `agents.start` | Start a native agent session the user asked for |
 | `agents.prompt` | Send, queue or steer the user's prompt and attachments, retaining queued or unconfirmed input until its outcome |
@@ -491,30 +492,55 @@ or removing a command fails until the table changes in the same commit.
 | `agents.close` | End a live agent session |
 | `agents.waitEvents` | Wait, bounded, for agent session events after a sequence |
 | `agents.projection` | Read a bounded conversation view or apply a loaded history page |
-| `agentSessions.configure` | Open the agent session record cache |
+| `agentSessions.configure` | Open the agent session record cache, and with `dataDirectory` the user's usage settings and rate-limit history in the platform's application data |
 | `agentSessions.sync` | Read one agent's changed session files through its plugin |
 | `agentSessions.forget` | Drop one agent's cached session records |
 | `agentSessions.list` | List a page of recorded agent sessions by directory and order, with their activity, whether each can be resumed, and the whole list's counts with each directory group's `category` (`root`, `temporary`, `hidden`), or find one by its ID |
 | `agentSessions.search` | Search recorded agent session text; with `snippets: true` each hit carries a `snippet` and the UTF-8 byte ranges of its matched words |
 | `agentSessions.read` | Read one recorded range as messages and where the next page starts |
 | `agentSessions.page` | Read a bounded whole-line window before or after a recorded byte cursor, growing only for a long source line |
-| `agentSessions.stats` | Sum recorded agent usage with the latest rate limits. Optional `overview` returns totals, breakdown and time series in one snapshot; `groupBy: "hour"` returns sparse `{kind: "hour", startMs}` keys aligned to the fixed UTC offset or optional `hourAnchorMs` |
-| `agentSessions.calls` | List a page of recorded agent calls, most recent first, with their cost, cache hit rate and speed |
+| `agentSessions.stats` | Sum recorded agent usage with the latest rate limits. Optional `overview` returns totals, breakdown and time series in one snapshot, and with `overview.speeds: true` also the speed ranking; `groupBy: "hour"` returns sparse `{kind: "hour", startMs}` keys aligned to the fixed UTC offset or optional `hourAnchorMs`; groups and splits by the plugin's `account` and `purpose` labels and filters by them, by `cancelled` and by whole working directories (`cwds`); `sessions: {top?}` adds figures per session (nearest-rank p50, p90, p99, mean and max of calls, tokens, cost and duration, and the costliest sessions), `messages: true` the messages per hour or day, and a chosen currency `currency {code, perUSD, atMs}` |
+| `agentSessions.calls` | List a page of recorded agent calls, most recent first, filtered like `agentSessions.stats` (`cwds` included), with their cost, cache hit rate and speed, the `generation` and `size` that open the call with `agentSessions.page`, and `context {tokens, window?, share?}`, how full the call's context was against the model's listed window, where to page to each in its session and, when asked, the start of the prompt of its turn |
 | `agentSessions.resume` | Build the arguments, directory and copyable command line that continue a recorded session in the agent's terminal form, from the plugin's `terminal.resumeArguments`; needs `agents.run` |
 | `agentSessions.export` | Export a recorded session as Markdown of at most `maxBytes`: messages, replies, one line per tool call and their times, keeping the start or the end, in words the host passes in `labels` |
 | `agentSessions.subagents` | List a recorded session's subagents, as the plugin's scan reports them, with their calls and each one's usage; empty when the plugin reports none |
+| `agentUsage.read` | Read the user's usage settings: the chosen currency, the kept exchange rates and each installed agent's prices and alerts |
+| `agentUsage.setPrice` | Set or remove the price of one model of an agent whose plugin declares `usage.customPrices` (user requests only); its calls use it before the price table |
+| `agentUsage.setAlert` | Set or remove alert thresholds on a rate-limit window of an agent whose plugin declares `usage.rateLimitAlerts` (user requests only) |
+| `agentUsage.setCurrency` | Choose the currency costs are shown in, one with an exchange rate a plugin reported, or US dollars (user requests only) |
+| `agentUsage.refreshRateLimits` | Ask the plugin's `usage.rateLimits` function for the agent's current rate limits and keep them as its latest snapshot (user requests only) |
+| `agentUsage.refreshExchangeRates` | Ask the plugin's `usage.exchangeRates` function for rates of currencies per US dollar and keep them (user requests only) |
+| `agentUsage.rateLimitHistory` | Read the kept readings of an agent's rate-limit windows in a range |
 | `agentLibrary.configure` | Open the agent library in the platform's application data |
-| `agentLibrary.read` | Read the library and what each configurable agent's instructions, skills, MCP servers and hooks hold, with the agent's `backup: {savedAtMs, modifiedSince}` while Core keeps one; an agent's `instructions` is `{path, state, ownLines?}`, `state` comparing Lithe's block in the file with the library (`absent`, `noBlock`, `current`, `stale`, `edited`, `tooLarge`, `unreadable`) and `ownLines` counting the user's own lines outside it; a library saved with `active` reads as that set `on`; optional `query`, `agent` with `presence`, and `sort` add the keys of the matching items as `matches` |
-| `agentLibrary.save` | Replace the library the user edited if it is still at the revision read (instruction sets each with `on` and `agents`; `active` is refused), then write Lithe's block in the instruction file of every agent that follows the library, never over a block edited outside Lithe, and answer each agent's `written`, `unchanged`, `skipped` or `failed` with its reason in `instructions` |
-| `agentLibrary.apply` | Apply one library change the user chose to one agent's configuration, backing up the configuration or instruction file it replaces first; an instruction `write` changes only Lithe's block and needs `replace` over an edited one, and `import` moves the user's own text outside the block into a new or existing set at the library revision read, leaving only the block, and answers `{changed, revision, instructions}` |
-| `agentLibrary.importSkill` | Copy a skill from an agent or a directory the user chose into the library |
-| `agentLibrary.removeSkill` | Remove a library skill and its links from agents |
-| `agentProviders.read` | Read each agent's model, model providers, profiles and account label through its plugin, with a key reported only as `keySet` and other secrets as variable names; adds the providers Lithe saved (`listKeptBy: "lithe"`) and the agent's `backup: {savedAtMs, modifiedSince}`; always answers `models`, the models the plugin lists (none when it lists none), each with `shown`, beside the `efforts`, `speeds`, `effort` and `speed` it reports |
-| `agentProviders.apply` | Apply one model, provider or profile change the plugin declares, through a checked staged copy of the agent's file backed up first; `addProvider`/`updateProvider` may carry a write-only `key` (or `clearKey`), handed only to the plugin's `edit`; `setModel` (which may carry `effort` and `speed`), `setEffort` and `setSpeed` are refused with `unknownModel`, `unknownEffort`, `unknownSpeed` or `unsupportedCombination` when the listed models do not take them, and `setModelMenu` is Core's own |
+| `agentLibrary.read` | Read the library `directory`, the library, its skills with the `source` of each one copied in from a folder (`{path, installedAtMs}`), and what each configurable agent's instructions, skills, MCP servers, hooks, environment variables, subagents, slash commands and rules hold, with the agent's `backup: {savedAtMs, modifiedSince}` while Core keeps one its `mcpServerSupport` (the transports and server fields its plugin declares) and its `hookSupport` (what its plugin's `configuration.hooks` calls each portable hook event and matcher), and the `portableHookEvents` a library hook may name with their matchers; each agent hook read back as a declared portable event carries it as `portable`; MCP server variables and headers, and library and agent environment variables, are `{name, valueSet}`, never a value; each agent's subagents, commands and rules are `{path, fields, items}` for the directory its plugin declares, Core listing the directory and the plugin reading each file; each server's, hook's and variable's state per agent compares what a put writes, a subagent's, command's or rule's state compares the file with what Core recorded it wrote there (file, bytes digest and document digest in `state.json`), and `stateDetails` gives the reason an item cannot be put (for a hook `noTarget`, `hooksNotDeclared`, `unsupportedEvent` or `unsupportedMatcher`; for a document `noTarget`, `fieldUnsupported` or `fileTaken`; for a variable `noTarget` or `valueMissing`) and the server or document fields the agent does not keep; `found` groups the servers, hooks (under the portable event where a copy is one), skills, subagents, commands, rules and environment variables agents hold outside the library, marking distinct copies, differences from the library and whether and from which agent each group can be imported; an agent's `instructions` is `{path, state, ownLines?}`, `state` comparing Lithe's block in the file with the library (`absent`, `noBlock`, `current`, `stale`, `edited`, `tooLarge`, `unreadable`) and `ownLines` counting the user's own lines outside it; a library saved with `active` reads as that set `on`; optional `query`, `agent` with `presence`, and `sort` add the keys of the matching items as `matches` |
+| `agentLibrary.save` | Replace the library the user edited if it is still at the revision read (hooks with a `name` and `description` kept only in the library and a portable event or a CLI's own; instruction sets each with `on` and `agents`; `active` is refused; subagents, commands and rules as `{name, description?, body, fields?}`; environment variables with write-only values; a server or environment variable without a value keeps the value the library has, a renamed server or variable naming its old name in `renamedFrom`), writing `library.json` owner-only, then write Lithe's block in the instruction file of every agent that follows the library, never over a block edited outside Lithe, and answer each agent's `written`, `unchanged`, `skipped` or `failed` with its reason in `instructions` |
+| `agentLibrary.parseServers` | Read the MCP servers a pasted JSON text describes (common client shapes, comments and trailing commas allowed) into the shape `save` takes, values included, without saving; answer `{servers, problems}`, a syntax error with its line and character column and each unreadable entry with its JSON pointer and reason |
+| `agentLibrary.apply` | Apply one library change the user chose to one agent's configuration, backing up the configuration or instruction file it replaces first; a server `put` writes only the fields the agent's plugin declares, values included, and is refused for a transport, variables or a switched-off server the agent cannot keep; a hook `put` writes a portable event under the CLI's event and matcher its plugin declares, never the hook's name or description, and is refused for a hook the agent cannot run as given; a hook `remove` names the library hook `id` or the agent's own `hook`; a server `import` takes the agent's server with its values into the library at the revision read without changing the agent, answering `{changed, revision}`; a server or hook goes through the plugin's `edit` on a checked staged copy, and an edit that reports no change is checked against the file as it is (`editNotApplied` when the change is not there); an environment variable `put`, `remove` and `import` work like a server's on the file the plugin names in `targets.environment`; a subagent, command or rule `put` has the plugin write the document into a staged copy of the agent's own file of that name or of `<name>.<extension>` (refused with `fileTaken` when that holds something else), checks it reads back with its content and records what it wrote, `remove` deletes the agent's own files that hold it after backing them up, and `import` copies the agent's own document into the library and records its file, answering `{changed, revision}`; an instruction `write` changes only Lithe's block and needs `replace` over an edited one, and `import` moves the user's own text outside the block into a new or existing set at the library revision read, leaving only the block, and answers `{changed, revision, instructions}` |
+| `agentLibrary.createSkill` | Make a library skill whose `SKILL.md` holds front matter with the `name` and one-line `description` given, then `body` or a heading of the name; refuses, ignoring case, a name a library skill holds (`skillExists`) or another entry of the skills folder holds (`skillNameTaken`), and a full library; answers `{name, revision}` |
+| `agentLibrary.readSkill` | Read a library skill's `SKILL.md` whole (at most 64 KiB, UTF-8) with its `revision`, the SHA-256 of the file, and list the skill's other regular files by `path` and `size` without reading them |
+| `agentLibrary.writeSkill` | Replace a library skill's `SKILL.md` with the whole text the user edited if the file is still at the `revision` read, after checking its front matter (`name` the skill's, nonblank `description` of at most 1024 characters), backing the file up first; answers `{changed, revision}` |
+| `agentLibrary.importSkill` | Copy a skill from an agent or a folder the user chose into the library without following any link, leaving `.git` and `.DS_Store` behind and refusing special files, under the names `createSkill` takes; a folder is recorded as the skill's source with the time and the digest of what was copied |
+| `agentLibrary.checkSkillSources` | For each library skill copied in from a folder, or those `names` lists, compare the folder with what was copied (`unchanged`, `changed`, or `unavailable` with the refusal a reinstall would give) and say whether the library's copy was `edited` since; reads every file of each folder, never the network |
+| `agentLibrary.reinstallSkill` | Copy a library skill again from the folder it was installed from, keeping the version it replaces with the skill's backups and putting it back when the new one cannot take its place; a copy edited in the library since needs `discardEdits` |
+| `agentLibrary.removeSkill` | Remove a library skill and its links from agents, with its source record and backups |
+| `agentLibrary.checkServer` | For a user request, check one library MCP server with its values and timeouts (each at most 120 s, 30 s when unset) the way an agent connects: a `stdio` server started on this machine in the user's home with the host's `environment` beneath its own, its whole process tree always ended; an `http` or `sse` server only at a loopback address, any other answering `unsupported` without a request; answer the result category, step, exit code, HTTP status or JSON-RPC code, protocol version, `serverInfo`, the listed tools each marked `disabled` when the library leaves it out, and with `stderr: true` a short summary of its standard error with the values the check passed replaced; one check per server and four at once (`agentLibrary.checkBusy`) |
+| `agentLibrary.serverProcesses` | For a user request, list the processes of this machine whose command line starts a library `stdio` server, the topmost of each tree, read through the system's own interfaces: process ID, `startKey`, start time, servers, descendant count, parent and, when it can be told, the agent (a running session's CLI, or a process running a tool path the host sent in `agentTools`); running checks and Core's own process are left out, while the processes Core's own process started, such as agents' CLIs a host running Core in its own process started, are listed |
+| `agentLibrary.endServerProcess` | For a user request, end a process the list shows, named by `processID` and `startKey`, with its descendants (Unix: `SIGTERM`, then `SIGKILL` after 2 s; Windows: `TerminateProcess`), waiting at most 5 s |
+| `agentProviders.read` | Read each agent's model, model providers, profiles and account label through its plugin, with a key reported only as `keySet` and other secrets as variable names; adds the providers Lithe saved (`listKeptBy: "lithe"`) and the agent's `backup: {savedAtMs, modifiedSince}`; always answers `models`, the models the plugin lists (none when it lists none), each with `shown`, beside the `efforts`, `speeds`, `effort` and `speed` it reports; always answers `presets`, the providers the plugin offers to add (none when it lists none), and the manifest's `editsHeaders` and `probes`; a provider reported with `headers` (names with `valueSet`, never values) also has `headerNames` |
+| `agentProviders.apply` | Apply one model, provider or profile change the plugin declares, through a checked staged copy of the agent's file backed up first (an edit that reports no change is checked against the file as it is, `editNotApplied` when the change is not there); `addProvider`/`updateProvider` may carry a write-only `key` (or `clearKey`) and, for a plugin that declares `editsHeaders`, the provider's whole list of `headers` `{name, value?}` (a header without a value keeps the provider's), all handed only to the plugin's `edit`; `setModel` (which may carry `effort` and `speed`), `setEffort` and `setSpeed` are refused with `unknownModel`, `unknownEffort`, `unknownSpeed` or `unsupportedCombination` when the listed models do not take them, and `setModelMenu` is Core's own; a `setModel` that leaves out an effort or speed the new model does not take carries the new model's default in its place (unless the value in use follows the CLI's default or an environment variable sets it) and answers `{changed, replaced: {effort?, speed?}}`, each `{from, to}` |
 | `agentProviders.restore` | Put every file of any configurable agent, with or without providers, back as it was before Lithe's first change since the last restore, whether `agentProviders.apply` or `agentLibrary.apply` changed it, and forget what Core last wrote to a restored instruction file and stop the agent following the library's instructions (`unfollowed`); refused when a file changed after Lithe's last write unless `discardLaterChanges` |
 | `agentProviders.showModels` | Show or hide listed models of an agent in Lithe's pickers (user requests only), keeping the hidden ones in `models.json` in the library directory; when the plugin declares `setModelMenu`, also has it write the shown models into the CLI's own model menu, putting the switches back when it fails; answers `{changed}` |
-| `agentProviders.readModelSettings` | Read an agent's model settings as one group, `{settings: {hidden, model?, effort?, speed?}}`, for saving as a plan |
-| `agentProviders.applyModelSettings` | Write a group from `agentProviders.readModelSettings` back (user requests only): checks every model, effort and speed change first and changes nothing when one is refused, then makes them, replaces the hidden models and has the CLI's menu follow; answers `{changed}` |
+| `agentProviders.readModelSettings` | Read an agent's model settings as one group, `{settings: {hidden, model?, effort?, speed?}}` |
+| `agentProviders.applyModelSettings` | Write a group from `agentProviders.readModelSettings` back (user requests only): checks every model, effort and speed change first and changes nothing when one is refused, then makes them, replaces the hidden models and has the CLI's menu follow; an effort or speed the group gives is never replaced, one it leaves out is replaced as for `setModel`; answers `{changed, replaced?}` |
+| `agentProviders.fetchModels` | List the models one provider serves (user requests only), through the plugin's declared `probe` function, which makes the request with its own HTTP client: Core checks the provider, fills in what the agent has, hands a key and headers the user typed only to the plugin with a 20-second budget and an 8 MiB answer limit, waits at most 30 seconds, and answers `{agent, result: {category, status?, code?, durationMs}, models?}` with a closed category and no text; nothing is kept |
+| `agentProviders.testConnection` | Send one provider the smallest request of its protocol (user requests only) through the plugin's declared `probe` function, as `agentProviders.fetchModels` does, with a 64 KiB answer limit; answers `{agent, result: {category, status?, code?, durationMs, model?}}`, a failed connection being a result and not a refusal |
+| `agentPlans.list` | List the plans the user saved, each agent's model and library switches under a name, from `plans.json` in the library directory, with the file's revision |
+| `agentPlans.capture` | Keep what every configurable agent has now as a new plan or into an existing one, if the plans are still at the revision read (user requests only): only values the plugin declares and the user set, no text and no value the shared redaction rules would change; answers `{revision, plan, skipped}` |
+| `agentPlans.update` | Rename a plan and replace its icon, if the plans are still at the revision read (user requests only) |
+| `agentPlans.delete` | Delete a plan, if the plans are still at the revision read (user requests only) |
+| `agentPlans.preview` | Answer what applying a plan would change, per agent and in the library's instruction sets, what it would skip and why, and the token `agentPlans.apply` takes |
+| `agentPlans.apply` | Apply a plan as its token previewed it (user requests only), refusing and changing nothing when the agents changed since: one agent after another through `agentProviders.*` and `agentLibrary.apply` changes, backed up first, then the library's instruction switches and a sync; one failure never stops the others, and the answer reports each agent and item |
+| `agentPlans.current` | Answer which plans the agents and the library are as now, and which agents could not be read to tell |
 | `plugins.declarative.validate` | Validate and normalize a declarative plugin manifest |
 | `plugins.ui.applyResult` | Check a backend result for a plugin view and return the whole view to draw |
 | `plugins.web.open` | Register a plugin page for a web tool window |
@@ -9477,5 +9503,75 @@ prefixes, adjacent pairs of CJK characters and single CJK characters. A hit
 over 256 KiB, hits past 4 MiB in one search and hits the backend cannot read
 carry neither field; the search does not fail.
 
-The session cache's layout version is 4: a cache of another version is deleted
-and rebuilt from the session files on the first sync.
+#### Usage features
+
+A plugin declares the usage features it implements for an agent in
+`agents[].usage {rateLimits?, exchangeRates?, customPrices?,
+rateLimitAlerts?}`; the catalog gives `usage` with each as a boolean. An
+`agentUsage.*` command for a feature the declaration leaves out refuses with
+`agentUsage.notDeclared` (`not_supported`), which the host shows as
+unsupported. Core makes no network request for any of them.
+
+- `refreshRateLimits {pluginID, agentID}` calls the plugin function with
+  `{agentID}` (15 seconds), checks the answer as a `rateLimits` session event
+  (`agentUsage.invalidAnswer`), keeps it timed now and answers `{rateLimits}`,
+  the agent's entry as `agentSessions.stats` gives it.
+- `refreshExchangeRates {pluginID, agentID, currencies}` takes 1–32 ISO 4217
+  codes other than `USD` (`agentUsage.invalidCurrency`), calls the function
+  with `{agentID, base: "USD", currencies}` and accepts exactly `{rates}`, units
+  per US dollar above 0 and at most 10000000 for asked currencies. It answers
+  every kept rate, `{currency, perUSD, atMs, pluginID, agentID}`.
+  `setCurrency {currency}` takes a code with a kept rate
+  (`agentUsage.noExchangeRate`), or `null` or `USD`. Costs stay in US dollars;
+  `agentSessions.stats` adds `currency {code, perUSD, atMs}`.
+- `setPrice {pluginID, agentID, model, price}`: `price` is `{input, output,
+  cacheRead?, cacheWrite?, reasoning?}` in US dollars per million tokens, 0 to
+  100000 each, or `null`; at most 256 models per agent
+  (`agentUsage.invalidPrice`). The agent's calls of `model` use it whatever
+  provider served them, before the price table and without one.
+- `setAlert {pluginID, agentID, window, thresholds}`: up to four percentages
+  1–100, duplicates dropped, `[]` removing them; at most eight windows per
+  agent (`agentUsage.invalidAlert`). Rate-limit windows then carry `alert
+  {thresholds, reached?}`, and Core logs `agent.usage.alert_hit` when a kept
+  snapshot reaches a higher threshold than the one before it.
+- `rateLimitHistory {pluginID, agentID, window?, sinceMs?, untilMs?}` answers
+  `{windows: [{window, label?, windowMinutes?, points: [{atMs, usedPercent,
+  resetsAtMs?}]}]}`, points oldest first (`agentUsage.invalidRange` when the
+  range ends before it starts). Every kept snapshot adds a point per window,
+  at least five minutes apart within a cycle (a closer reading replaces the
+  last value), a new cycle always starting one; points older than 35 days
+  and beyond 4000 per window are dropped, and `agentSessions.forget` removes
+  the agent's history.
+- `read {}` answers `{currency?, exchangeRates, agents: [{pluginID, agentID,
+  prices, alerts}]}`.
+
+The settings (`usage-settings.json`) and history (`rate-limit-history.json`)
+live owner-only in the `dataDirectory` of `agentSessions.configure`, which is
+absolute and not the cache directory (`agentSessions.invalidDirectory`);
+without it every command but `refreshRateLimits` refuses with
+`agentUsage.notConfigured`. A settings file Core cannot read is moved to
+`usage-settings.unreadable.json`. Changes and plugin calls run only for user
+requests (`agentUsage.userActionRequired`). Other refusals:
+`agentUsage.unknownAgent`, `agentUsage.notGranted` (the user enabled neither
+running nor reading the agent), `agentUsage.backendUnavailable`,
+`agentUsage.pluginFailed` and `agentUsage.saveFailed`.
+
+`agentSessions.calls` rows, and the calls of `agentSessions.subagents`, carry
+`readBytes` and `generation` of their file, so the host pages to a call with
+`agentSessions.page`: before `call.range.end` for the page ending with the
+call, after `call.promptRange.start` for the page starting with its prompt.
+The backend's `scan` is asked for `promptRanges: true` and may give each call
+`promptRange`, the prompt that started its turn, in the same file, ending at or
+before the call's range; another range makes the chunk's answer invalid. The
+cache keeps the range, never the text. With `previews: true`, `calls` reads
+each distinct prompt range through `read` under the snippets' bounds (256 KiB
+per range, 4 MiB per page, newest first) and gives `promptPreview`, the `user`
+messages on one line cut after 120 characters with `…`; a range left unread
+or that the backend cannot read gives none and the command does not fail. A
+failed read is logged as `agent.records.excerpts_failed` (plugin, agent,
+purpose, stable reason, number of ranges), as is one of search snippets.
+
+The session cache's layout version is 6. Version 5 added the `account`,
+`purpose`, `cancelled` and `toolUses` of calls and the daily rows that count
+them, and version 6 the calls' prompt ranges: a cache of another version is
+deleted and rebuilt from the session files on the first sync.

@@ -14,7 +14,7 @@
 //! session ID, the plugin and agent IDs and stable codes only.
 
 use crate::events::{EventQueue, ReportRefusal, SessionEvent, TurnState, MAX_EVENTS_PER_REPORT};
-use crate::{log, log_fields, Runtime};
+use crate::{log, log_fields, refusal, require_user, Runtime};
 use lithe_lsp_engine::agent_host::{AgentBackend, AgentHostFailure};
 use lithe_lsp_transport::process::{LspProcessHandle, LspProcessSpec};
 use lithe_plugin_rpc::{
@@ -22,7 +22,6 @@ use lithe_plugin_rpc::{
     AGENTS_DID_PROMPT, AGENTS_DID_SET_CONFIG_OPTION, AGENTS_DID_START,
 };
 use lithe_protocol::{CoreError, ErrorCode};
-use lithe_request_context::Source;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, VecDeque};
@@ -175,6 +174,15 @@ impl LiveSession {
     }
 }
 
+/// The CLI process of a running session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SessionProcess {
+    pub process_id: u32,
+    pub plugin_id: String,
+    pub agent_id: String,
+    pub session: String,
+}
+
 /// Every running session and the events the host reads.
 #[derive(Default)]
 pub(crate) struct Live {
@@ -207,6 +215,22 @@ impl Live {
             .values()
             .filter(|session| session.plugin_id == plugin_id && session.agent_id == agent_id)
             .count()
+    }
+
+    /// The CLI process of each running session whose system gives its ID,
+    /// for the library's process list to tell which agent started a server.
+    pub(crate) fn processes(&self) -> Vec<SessionProcess> {
+        self.lock()
+            .values()
+            .filter_map(|session| {
+                Some(SessionProcess {
+                    process_id: session.handle.process_id()?,
+                    plugin_id: session.plugin_id.clone(),
+                    agent_id: session.agent_id.clone(),
+                    session: session.id.clone(),
+                })
+            })
+            .collect()
     }
 
     /// The running sessions, for a host that opens its agent view again.
@@ -467,20 +491,14 @@ struct StartRequest {
     environment: BTreeMap<String, String>,
 }
 
-pub(crate) fn refusal(code: ErrorCode, details: &'static str, message: &str) -> CoreError {
-    CoreError::new(code, message).with_details(details)
-}
-
-pub(crate) fn require_user(action: &str) -> Result<(), CoreError> {
-    if lithe_request_context::trace::current().source == Source::User {
-        Ok(())
-    } else {
-        Err(refusal(
-            ErrorCode::PermissionDenied,
-            "agents.userActionRequired",
-            &format!("Only the user can {action} an agent session."),
-        ))
-    }
+/// The refusal of `action` on a session by anyone but the user, for
+/// [`require_user`].
+pub(crate) fn user_action_required(action: &str) -> CoreError {
+    refusal(
+        ErrorCode::PermissionDenied,
+        "agents.userActionRequired",
+        &format!("Only the user can {action} an agent session."),
+    )
 }
 
 /// `agents.start`: starts a native session of an agent.
@@ -506,7 +524,7 @@ pub(crate) fn start(runtime: &Arc<Runtime>, payload: Value) -> Result<Value, Cor
 }
 
 fn start_checked(runtime: &Arc<Runtime>, request: StartRequest) -> Result<Value, CoreError> {
-    require_user("start")?;
+    require_user(|| user_action_required("start"))?;
     if lithe_workspace::is_remote() {
         return Err(refusal(
             ErrorCode::NotSupported,
@@ -759,23 +777,28 @@ fn launch_failure_code(code: &str) -> &'static str {
 }
 
 fn check_environment(environment: &BTreeMap<String, String>) -> Result<(), CoreError> {
-    let valid = environment.len() <= MAX_ENVIRONMENT_VARIABLES
+    if is_valid_environment(environment) {
+        return Ok(());
+    }
+    Err(refusal(
+        ErrorCode::InvalidRequest,
+        "agents.invalidEnvironment",
+        "The environment for the agent CLI is invalid.",
+    ))
+}
+
+/// Whether `environment`, variables the host adds to a process Core starts,
+/// is within the bounds Core takes: at most 256 variables, each name 1–256
+/// bytes without `=` or NUL and each value at most 32 KiB without NUL.
+pub(crate) fn is_valid_environment(environment: &BTreeMap<String, String>) -> bool {
+    environment.len() <= MAX_ENVIRONMENT_VARIABLES
         && environment.iter().all(|(name, value)| {
             !name.is_empty()
                 && name.len() <= 256
                 && !name.contains(['=', '\0'])
                 && value.len() <= MAX_ENVIRONMENT_VALUE_BYTES
                 && !value.contains('\0')
-        });
-    if valid {
-        Ok(())
-    } else {
-        Err(refusal(
-            ErrorCode::InvalidRequest,
-            "agents.invalidEnvironment",
-            "The environment for the agent CLI is invalid.",
-        ))
-    }
+        })
 }
 
 #[cfg(test)]
@@ -1085,7 +1108,7 @@ fn sniffed_image_type(path: &Path) -> Option<&'static str> {
 }
 
 /// The type an image's first bytes name, if Core knows it.
-fn image_type(head: &[u8]) -> Option<&'static str> {
+pub(crate) fn image_type(head: &[u8]) -> Option<&'static str> {
     if head.starts_with(b"\x89PNG\r\n\x1a\n") {
         Some("image/png")
     } else if head.starts_with(&[0xFF, 0xD8, 0xFF]) {
@@ -1125,7 +1148,7 @@ pub(crate) fn prompt(runtime: &Arc<Runtime>, payload: Value) -> Result<Value, Co
         path: String,
     }
     let request: PromptRequest = crate::decode(payload)?;
-    require_user("prompt")?;
+    require_user(|| user_action_required("prompt"))?;
     if request.text.len() > MAX_PROMPT_BYTES
         || (request.text.trim().is_empty() && request.attachments.is_empty())
     {
@@ -1300,7 +1323,7 @@ pub(crate) fn prompt(runtime: &Arc<Runtime>, payload: Value) -> Result<Value, Co
 /// `agents.cancel`: pauses the queue and waits for the CLI's turn end.
 pub(crate) fn cancel(runtime: &Arc<Runtime>, payload: Value) -> Result<Value, CoreError> {
     let request: SessionRequest = crate::decode(payload)?;
-    require_user("stop")?;
+    require_user(|| user_action_required("stop"))?;
     let session = runtime.live.session(&request.session)?;
     let mut state = session.lock_turns();
     let Some(turn) = state.active_turn else {
@@ -1347,7 +1370,7 @@ pub(crate) fn respond_permission(
         option: String,
     }
     let request: PermissionAnswer = crate::decode(payload)?;
-    require_user("answer a permission request of")?;
+    require_user(|| user_action_required("answer a permission request of"))?;
     let session = runtime.live.session(&request.session)?;
     let turn = session
         .lock_turns()
@@ -1405,7 +1428,7 @@ pub(crate) fn set_config_option(
         value: String,
     }
     let request: ConfigAnswer = crate::decode(payload)?;
-    require_user("change a setting of")?;
+    require_user(|| user_action_required("change a setting of"))?;
     let session = runtime.live.session(&request.session)?;
     session
         .lock_turns()

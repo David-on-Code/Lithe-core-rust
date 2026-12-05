@@ -63,7 +63,7 @@ node --test scripts/rust-core/*.test.mjs                  # CI 脚本自己的�
 cargo test --manifest-path rust/Cargo.toml -p lithe-platform -p lithe-platform-tests   # 在 macOS 或 Windows 上运行平台测试
 ```
 
-手边没有 Windows 时，至少运行一次 `LIBSQLITE3_SYS_USE_PKG_CONFIG=1 cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings`，确认 Windows 代码能编译。环境变量让 SQLite 改为链接系统库、不编译自带的 C 源码：编译它需要 MSVC 工具，macOS 和 Linux 上没有；clippy 只检查不链接，不受影响。
+手边没有 Windows 时，至少运行一次 `LIBSQLITE3_SYS_USE_PKG_CONFIG=1 ZSTD_SYS_USE_PKG_CONFIG=1 PKG_CONFIG_ALLOW_CROSS=1 cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings`，确认 Windows 代码能编译。前两个环境变量让 SQLite 和 zstd（插件市场经 `zstd` crate 依赖它）改为链接系统库、不编译自带的 C 源码：编译它们需要 MSVC 工具和 Windows 头文件，macOS 和 Linux 上没有；第三个允许交叉目标使用 pkg-config。clippy 只检查不链接，不受影响。本机要装有 SQLite 和 zstd 的 pkg-config 文件（macOS 用 Homebrew 的 `sqlite`、`zstd`）。
 
 ---
 
@@ -132,4 +132,4 @@ node --test scripts/rust-core/*.test.mjs                  # the CI scripts' own 
 cargo test --manifest-path rust/Cargo.toml -p lithe-platform -p lithe-platform-tests   # platform tests on macOS or Windows
 ```
 
-Without a Windows host, at least run `LIBSQLITE3_SYS_USE_PKG_CONFIG=1 cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings` to confirm the Windows code compiles. The variable makes SQLite link a system library instead of compiling its bundled C source, which needs the MSVC tools that macOS and Linux do not have; clippy only checks and never links, so this does not matter.
+Without a Windows host, at least run `LIBSQLITE3_SYS_USE_PKG_CONFIG=1 ZSTD_SYS_USE_PKG_CONFIG=1 PKG_CONFIG_ALLOW_CROSS=1 cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings` to confirm the Windows code compiles. The first two variables make SQLite and zstd (which the plugin marketplace reaches through the `zstd` crate) link a system library instead of compiling their bundled C sources, which need the MSVC tools and Windows headers that macOS and Linux do not have; the third lets pkg-config answer for a cross target. Clippy only checks and never links, so this does not matter. The machine needs pkg-config files for SQLite and zstd (Homebrew's `sqlite` and `zstd` on macOS).

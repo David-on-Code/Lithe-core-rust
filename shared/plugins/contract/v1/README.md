@@ -21,7 +21,7 @@ This directory is the cross-platform source of truth:
 
 | Fixture folder | Contents |
 | --- | --- |
-| `fixtures/manifest/` | `hello-lithe.plugin.json`, the smallest UI plugin, and `invalid-manifests.json`: edits to a valid manifest and the rejection code every host must report |
+| `fixtures/manifest/` | `hello-lithe.plugin.json`, the smallest UI plugin, and `invalid-manifests.json`: edits to a valid manifest and the rejection code every host must report. `plugin-manifest.schema.json` rejects every case too, except those marked `coreOnly`, whose rule JSON Schema leaves to Core (the file's description lists the kinds); Core's `plugin-manifest` tests check both directions and that every fixture manifest passes the schema |
 | `fixtures/languages/` | Language support: packaged, system-command, and host-integration language servers, `node-runtime` for a runtime launch, and `language-grammar` with `grammars/`; `command-plans.json` holds golden run/test command expansions and language-server launch plans; `language-server-backend-launch.plugin.json` is a language server whose backend resolves the launch and a session policy, and `language-server-launch-resolution.json` holds its golden first-step plans and decoded answers |
 | `fixtures/backend/` | Plugin backends (`backend`, `backend-workspace`, `command-backend`, `terminal-backend`); cross-plugin calls (`plugin-functions-exporter`, `plugin-functions-caller`); `function-protocol.json` holds golden plugin-function negotiation, registration, invocation, outcome, progress, and refusal cases, `plugin-logging.json` the golden `litheLogging` negotiation and notifications |
 | `fixtures/editor/` | Editor actions served by a backend: `editor-actions.plugin.json`, icons, alternatives and click results in `editor-actions.json`; editor providers in `editor-providers.plugin.json` with registration and result cases in `editor-providers.json` |
@@ -34,7 +34,7 @@ This directory is the cross-platform source of truth:
 | `fixtures/run/` | Run sessions and console links: `tool-reference-launch` names its runtimes by tool-definition ID and declares output link matchers; `run-start.json` holds what `run.decodeStart` returns for each case, including the rejections, and `output-link-matchers.json` the golden matches and resolutions |
 | `fixtures/vcs/` | A version control provider |
 | `fixtures/keymap-import/` | Two independent shortcut import providers sharing one packaged backend |
-| `fixtures/agents/` | `agents.plugin.json`: an agent with native, terminal and update forms and a session source, served by its backend; `terminal-agent.plugin.json`: a terminal-only agent without a backend. Their rejections are in `fixtures/manifest/invalid-manifests.json`; `native-session.json` holds golden native-session notifications with the calls each session's handler receives, the reports of failed starts and prompts, and the `agents` host method requests; `record-read.json` holds session-source `read` requests and answers without and with the opt-in message IDs, tool-call details and commands; `model-catalog.json` holds the models a providers `read` answer lists, the picker view Core makes of them with the user's hidden models, and the changes `agentProviders.apply` refuses against them, with their codes |
+| `fixtures/agents/` | `agents.plugin.json`: an agent with native, terminal and update forms and a session source, served by its backend; `terminal-agent.plugin.json`: a terminal-only agent without a backend. Their rejections are in `fixtures/manifest/invalid-manifests.json`; `native-session.json` holds golden native-session notifications with the calls each session's handler receives, the reports of failed starts and prompts, and the `agents` host method requests; `record-read.json` holds session-source `read` requests and answers without and with the opt-in message IDs, tool-call details and commands; `model-catalog.json` holds the models a providers `read` answer lists, the picker view Core makes of them with the user's hidden models, and the changes `agentProviders.apply` refuses against them, with their codes; `cli-versions.json` holds how `agents.cliVersions` compares an installed version with the newest one, and the `latestVersion` answers it takes and refuses; `provider-probes.json` holds a providers `read` answer with presets and request headers and the view Core makes of it, `agentProviders.fetchModels` and `agentProviders.testConnection` requests with the fields the `probe` function receives, its answers and the host's answers, the requests Core refuses with their codes, and probe answers Core refuses |
 | `fixtures/project-generators/` | Project generators: template files (`templates/`), a scaffolding command, and an archive download; `project-generator-tool-field.plugin.json` with `templates/tool-field/` picks tool installations with `tool` fields; `project-plans.json` holds golden `project.*` form evaluations, generation plans, and name checks, and a case's optional `manifest` names the fixture it runs against (`project-generator.plugin.json` by default) |
 | `fixtures/toolchains/` | Production-shape fixtures for tool definitions and a packaged toolchain provider; they require `toolDefinitions` and `toolchainProviders`, which a host advertises only when it implements them |
 | `fixtures/package-trust/` | `publisher-bundled.plugin.json` and `signature-vectors.json`: public cross-platform vectors for the package publisher signature: the RFC 8032 test key, a fixed package with non-ASCII file names, its canonical payload, RFC 8032 deterministic signature, and content digest. Both platforms must build the same canonical payload and digest and accept the recorded signature; signers that add randomness, such as CryptoKit, check the signature by verification instead of byte comparison |
@@ -3716,6 +3716,8 @@ rejections.
   "native": { "function": "example.launch" },
   "terminal": { "arguments": [] },
   "update": { "arguments": ["update"] },
+  "latestVersion": { "function": "example.latestVersion" },
+  "install": { "url": "https://example.com/agent/install" },
   "sessionSources": [{
     "id": "projects",
     "roots": ["${env:EXAMPLE_HOME}/sessions", "${userHome}/.example/sessions"],
@@ -3739,8 +3741,11 @@ rejections.
 | `acp` | `{arguments}`: runs `tool` with these arguments as an Agent Client Protocol server. See [Limits of version 0](#limits-of-version-0). |
 | `terminal` | `{arguments, resumeArguments?}`: runs `tool` with `arguments` in a host terminal, the CLI's own interactive interface. `resumeArguments`, 1–64 arguments, continue one recorded session instead: every `${sessionID}` in them becomes the session's ID; it occurs at least once and no other `${` appears. See [Continuing a recorded session](#continuing-a-recorded-session). |
 | `update` | `{arguments}`, nonempty: runs `tool` with these arguments to update the CLI, after the user confirms. A CLI without a self-update command declares none. |
+| `latestVersion` | `{function}`: a backend function that looks up the newest published version of the CLI. See [CLI versions and installation](#cli-versions-and-installation). |
+| `install` | `{url}`: the page that explains how to install the CLI, which the host opens in the browser when the user asks. The commands that install it are the plugin's [command installers](#command-installers). |
 | `sessionSources` | Up to four [session sources](#session-records): where the CLI keeps its session files and the backend functions that parse them. |
 | `configuration` | Where the CLI keeps the instructions, skills, MCP servers and hooks the [agent library](#agent-configuration) manages, and the backend functions that read and edit its files. |
+| `usage` | `{rateLimits?, exchangeRates?, customPrices?, rateLimitAlerts?}`: the [usage features](#usage-features) the plugin implements for the agent. `rateLimits` and `exchangeRates` are backend functions; `customPrices` and `rateLimitAlerts` are `true` when the user may set prices for the agent's models or alerts on its rate-limit windows. At least one is declared; a feature left out is one the host shows as unsupported. |
 
 - A plugin declares at most eight agents; the host shows them sorted by
   `id`. Each agent declares at least one of `native`, `acp` and `terminal`.
@@ -3748,9 +3753,12 @@ rejections.
   each, without NUL. Arguments are fixed: they take no templates, except
   `${sessionID}` in `terminal.resumeArguments`.
 - A function ID is dot-separated lowerCamelCase segments, as in
-  [plugin functions](#plugin-functions). `native`, `sessionSources` and the
-  `read` and `edit` of `configuration` are served by the plugin backend, so
-  they need `backend`.
+  [plugin functions](#plugin-functions). `native`, `sessionSources`,
+  `latestVersion`, the `read` and `edit` of `configuration` and the functions
+  of `usage` are served by the plugin backend, so they need `backend`.
+- `install.url` is an `https` URL with a host, at most 2048 bytes, without a
+  user or password, fragment, space or control character; a query is
+  allowed.
 - Every rejection is `plugin.manifest.invalid` with `field` naming the
   place, such as `agents[0].tool` or `agents[0].sessionSources[1].include[0]`.
 
@@ -3758,7 +3766,9 @@ The install review lists one program per form: `kind: "agent"` with
 `agentID`, `tool`, `form` (`native`, `acp`, `terminal` or `update`), and
 `launchFunction` for `native` or the fixed `arguments` otherwise, with
 `resumeArguments` (the template, `${sessionID}` kept) for a `terminal` that
-declares them; and one
+declares them; one `kind: "agentLatestVersion"` entry per agent that
+declares `latestVersion`, with `agentID`, `tool` and `function`, since the
+function reaches the network; and one
 `kind: "agentSessions"` entry per source with `agentID`, `tool`, `source`,
 `roots` and `include`; and one `kind: "agentConfiguration"` entry per agent
 that declares `configuration`, with `agentID`, `tool`, `instructions?`,
@@ -3780,7 +3790,8 @@ A missing permission is `plugin.permission.undeclared`; a permission no
 agent needs is `plugin.manifest.invalid` (`"<permission> is declared, but no
 agent needs it."`). `agents.usage.read` is the exception, since a plugin
 without agents of its own may read the totals. Every agent that declares
-`native`, `sessionSources` or a `configuration` with `read` needs the
+`native`, `sessionSources`, `latestVersion`, a `configuration` with `read` or
+`providers`, or a `usage` with `rateLimits` or `exchangeRates` needs the
 activation event `onAgent:<id>`, and
 the event is refused for an agent that needs no backend
 (`plugin.activation.invalid` either way): a terminal-only or
@@ -3788,7 +3799,8 @@ ACP-only agent runs only its tool, and a plugin of such agents alone needs no
 `backend`. `onAgent:<id>` is one of the ways a
 [backend](#backend-lifecycle-and-workspace-contexts) starts: the host starts
 the backend before it starts a native session of the agent, syncs its
-records or reads its configuration files.
+records, reads its configuration files, checks its newest version or calls a
+usage function.
 
 ### Host commands
 
@@ -3798,15 +3810,23 @@ is installed, updated, enabled, disabled, removed or its grants change. Core
 validates each manifest itself, keeps the grants the manifest declares, and
 answers `{agents, rejected: [{pluginID, code, message}]}`. `agents.catalog`
 answers `{agents}` again. Each entry is `{pluginID, agentID, displayName,
-tool, modes, forms, readsSessions, mayRun, mayReadSessions, icon?,
-imageTypes?, terminalArguments?, update?, sessionRootVariables?,
-configuration?, mayConfigure?}`: `modes` lists `native` and `acp`, `forms`
-lists `conversation` and `terminal`, `imageTypes` is the native
-declaration's list when it has one, and `sessionRootVariables` names the
-environment variables the session and configuration roots read. An agent
+tool, modes, forms, readsSessions, checksLatestVersion, mayRun,
+mayReadSessions, icon?, imageTypes?, terminalArguments?, update?, install?,
+sessionRootVariables?, configuration?, mayConfigure?}`: `modes` lists
+`native` and `acp`, `forms` lists `conversation` and `terminal`,
+`checksLatestVersion` says whether the agent declares `latestVersion`,
+`imageTypes` is the native declaration's list when it has one, and
+`sessionRootVariables` names the environment variables the session and
+configuration roots read. `install` is `{installers, url?}` for an agent
+that declares `install` or whose `tool` a command installer of its plugin
+provides: `installers` are those installers' IDs in declaration order, and
+`url` is the declared page. An agent
 that declares `configuration` gives `configuration: {instructions, skills,
 files, editable}`, which of them it declares and whether it declares `edit`,
 and `mayConfigure`, whether its plugin is granted `agents.configuration`.
+An agent that declares `usage` gives `usage: {rateLimits, exchangeRates,
+customPrices, rateLimitAlerts}`, each `true` when the plugin implements the
+feature, without the function IDs.
 
 | Command | Payload | Result |
 | --- | --- | --- |
@@ -3819,6 +3839,7 @@ and `mayConfigure`, whether its plugin is granted `agents.configuration`.
 | `agents.setConfigOption` | `{session, option, value}` | `{}` |
 | `agents.close` | `{session}` | `{}` |
 | `agents.sessions` | `{}` | `{sessions}`: the live sessions |
+| `agents.cliVersions` | `{agents: [{agent, installedVersion?, toolPath?}], check?}` | `{agents, updates}`; see [CLI versions and installation](#cli-versions-and-installation) |
 | `agents.waitEvents` | `{after?, timeoutMilliseconds?, limit?, acknowledge?: [sequence]}` | `{events: [{sequence, session, event}], next, missed, recoveries: [{sequence, session, event}]}` |
 
 - `agents.start`, `agents.prompt`, `agents.cancel`, `agents.updateQueue`,
@@ -3940,6 +3961,149 @@ The `terminal` form needs no command: the host runs `toolPath` with
 `terminalArguments` in its own terminal, in the workspace directory, with
 the same trust and remote checks. `update` runs `toolPath` with the update
 arguments in a host terminal after the user confirms the command line.
+
+### CLI versions and installation
+
+The host shows each agent's installed CLI version, whether a newer one is
+published, and how to install a CLI that is missing. Each side does what it
+knows: the host's tool resolution finds the CLI (`toolPath`) and probes its
+version, as for any tool; the plugin's `latestVersion` function looks up the
+newest version where the CLI is published; Core decides when the plugin is
+asked, checks and keeps the answer, compares the versions and lists the
+update commands. Core runs no command and reaches no network itself.
+
+`agents.cliVersions` takes:
+
+| Field | Meaning |
+| --- | --- |
+| `agents` | 1–64 `{agent, installedVersion?, toolPath?}`, each agent once. `agent` is `<pluginID>/<agentID>`. `installedVersion` is the version the host's tool resolution read: 1–64 bytes of ASCII letters, digits, `.`, `-`, `_` and `+`. `toolPath` is the absolute path of the CLI the host resolved, at most 4096 bytes, without NUL. The host leaves both out for a CLI it did not find. |
+| `check` | `cached` (the default) answers from what Core keeps and asks no plugin. `ifStale` asks for each agent whose last answer is missing or at least six hours old, unless its last check failed less than 15 minutes ago; the host sends it when the user opens its agents page, and may let the user turn that off. `now` asks for every agent named, and is accepted only from a request whose origin is the user. Core never checks on its own or on a timer. |
+
+It answers, for example:
+
+```json
+{
+  "agents": [{
+    "agent": "dev.example.agents/example",
+    "pluginID": "dev.example.agents",
+    "agentID": "example",
+    "displayName": "Example Agent",
+    "checksLatestVersion": true,
+    "mayRun": true,
+    "installedVersion": "1.4.0",
+    "latest": {
+      "version": "1.5.0",
+      "checkedAtMs": 1764806400000,
+      "stale": false,
+      "publishedAtMs": 1764633600000,
+      "releaseNotesUrl": "https://example.com/agent/releases/1.5.0"
+    },
+    "comparison": "older",
+    "updateAvailable": true,
+    "update": { "arguments": ["update"] }
+  }],
+  "updates": [{
+    "agent": "dev.example.agents/example",
+    "displayName": "Example Agent",
+    "from": "1.4.0",
+    "to": "1.5.0",
+    "arguments": ["update"]
+  }]
+}
+```
+
+- `agents` follows the request's order. `latest` is the last answer for this
+  installation: `checkedAtMs` is when the plugin answered and `stale` turns
+  true six hours later; it is absent until a check answered and for an agent
+  without `latestVersion` (`checksLatestVersion: false`), which is never
+  asked. `comparison` and `updateAvailable` are given when both versions are
+  known. `update` is the declared update command. `checkFailed: {code, atMs}`
+  reports the last failed check; `latest` keeps the answer before it.
+- `updates` lists, in request order, every agent that is `older` than the
+  newest version, declares `update` and whose plugin is granted `agents.run`:
+  what "update all" runs. The host shows the list, and after the user
+  confirms it runs each in its terminal one after another, as an agent's
+  `update` (`toolPath` with the arguments). Core runs none of them. The host
+  then probes the versions again and reads with `cached`.
+
+Core compares the installed version with the newest one as semantic
+versions: an optional leading `v` or `V`, one to four dot-separated decimal
+numbers of at most 19 digits (a missing number is 0, so `1.5` is `1.5.0`),
+an optional `-` pre-release of dot-separated identifiers of ASCII letters,
+digits and `-`, and an optional `+` build, which is ignored. Precedence
+follows Semantic Versioning 2.0.0, section 11. `comparison` is `older` (an
+update), `same` or `newer` (such as a pre-release of the next version). When
+either version does not read this way, Core compares the two as text,
+without the `v`, and answers `same` or `different`; `different` is never an
+update. `fixtures/agents/cli-versions.json` holds the cases.
+
+Core keeps the answers in memory, for the life of the Core process, one per
+agent. An answer is valid only for the plugin version, the function and the
+`toolPath` it was asked for, so another plugin build or another installation
+of the CLI is asked again; `agents.configure` drops the answers of agents
+that are gone or no longer declare `latestVersion`. Nothing is written to
+disk. One check of an agent runs at a time: a request that finds one running
+waits for it, at most 35 seconds, and uses its answer. Checks of different
+agents run in parallel.
+
+The `latestVersion` function receives `{agentID, installedVersion?,
+toolPath?, timeoutMilliseconds, maximumResponseBytes}` and Core waits 30
+seconds for it. It looks the newest version up where the CLI is published,
+within `timeoutMilliseconds` (20000) for the whole exchange and reading at
+most `maximumResponseBytes` (1 MiB), with the proxy and certificates the CLI
+itself would use. `toolPath` and `installedVersion` tell it how the CLI was
+installed and so where it updates from, such as the registry of a package
+manager or the vendor's release feed. The function only reads: it never
+runs the update, and it reaches the network for nothing else. It answers:
+
+```json
+{
+  "format": "litheAgentLatestVersion",
+  "version": 0,
+  "latest": "1.5.0",
+  "publishedAtMs": 1764633600000,
+  "releaseNotesUrl": "https://example.com/agent/releases/1.5.0"
+}
+```
+
+`latest` is a version of 1–64 bytes as `installedVersion` is;
+`publishedAtMs` is the release time in milliseconds since the Unix epoch,
+1 to 2^53 − 1; `releaseNotesUrl` is a page under the rules of `install.url`.
+An unknown field, another `format` or another `version` breaks the answer.
+
+`agents.cliVersions` refuses the whole request with:
+
+| Code | When |
+| --- | --- |
+| `agents.invalidPayload` | The payload does not have this shape, including an unknown field or `check`. |
+| `agents.userActionRequired` | `check: "now"` from a request the user did not start. |
+| `agents.invalidVersionQuery` | `agents` is empty or names more than 64, names an agent twice, or holds a malformed `installedVersion` or `toolPath`. |
+| `agents.unknownAgent` | No configured plugin declares an agent named. |
+
+A check that fails is not a refusal: the agent's `checkFailed.code` says
+why, and `ifStale` waits 15 minutes before it asks again.
+
+| Code | When |
+| --- | --- |
+| `agents.runNotGranted` | The plugin is not granted `agents.run`, so `ifStale` and `now` do not ask it. Core reports it and does not keep it. |
+| `agents.backendUnavailable` | The plugin backend is not running. |
+| `agents.latestVersionFailed` | The function failed or did not answer in time. |
+| `agents.invalidLatestVersion` | The answer breaks the rules above. |
+
+Logs carry the plugin and agent IDs, the check, the comparison, counts,
+durations and these codes, with the plugin call's own failure code; never
+a version, a path or a URL: `agent.versions.check_finished`,
+`agent.versions.check_failed`, `agent.versions.read_finished` (debug) and
+`agent.versions.read_failed`.
+
+A CLI the host's tool resolution does not find is not installed, and the
+catalog's `install` says what the host offers for it. Each of `installers`
+goes through the [installation steps](#installation-steps):
+`plugins.commandInstallers.requirements` lists the agent with them and
+`plugins.commandInstallers.plan` expands the one the user picks, which the
+host shows and runs after the user confirms, then resolves the tool again.
+`url` is opened in the browser. An agent with neither has no `install`, and
+the host shows only that the CLI is missing.
 
 ### Native sessions
 
@@ -4190,9 +4354,13 @@ Lithe list, search and sum them without the CLI running:
   and syncs only the agents the user enabled. Core reads the files; the
   backend sees only the lines Core hands it.
 - The host opens the cache with `agentSessions.configure {cacheDirectory,
-  userHome, environment?, pricesFile?}`. `cacheDirectory` is a writable
-  platform cache directory, never in the package or the installation. The
-  answer reports `pricedModels` or `pricesError`.
+  userHome, environment?, pricesFile?, dataDirectory?}`. `cacheDirectory` is
+  a writable platform cache directory, never in the package or the
+  installation. `dataDirectory` is a directory of the platform's application
+  data, never the cache directory, for what the user sets and the rate-limit
+  history of the [usage features](#usage-features); without it Core keeps
+  neither, and one it cannot create refuses with `agentUsage.saveFailed`.
+  The answer reports `pricedModels` or `pricesError`.
 - `agentSessions.sync {pluginID, agentID}` reads the files that changed since
   the last sync and answers the counts, `truncatedSources` and
   `unreadableEntries`. Lines reach `scan` in chunks of at most 4 MiB; a line
@@ -4203,13 +4371,15 @@ Lithe list, search and sum them without the CLI running:
   sessionID?, limit}` (at most 200), `agentSessions.read {agent, path,
   range}` and `agentSessions.stats {agents?, sessionID?, sinceMs?, untilMs?,
   groupBy, splitBy?, utcOffsetSeconds, hourAnchorMs?, models?, providers?,
-  failed?, search?, detail?}` serve the host's own views; `agent` is
+  accounts?, purposes?, cwds?, failed?, cancelled?, search?, detail?,
+  sessions?, messages?}` serve the host's own views; `agent` is
   `<pluginID>/<agentID>`, and `stats` groups by `hour`, `day`, `agent`, `model`,
-  `provider`, `modelProvider`, `session`, `cwd` or `all` (every call as one
+  `provider`, `modelProvider`, `account`, `purpose`, `session`, `cwd` or `all` (every call as one
   group, for totals that cannot be summed from other groups). Hour keys and
   alignment follow the `agents/usage` rules above. The new group names are
   the host's only: `agents/usage` still accepts the names listed above.
-  - `splitBy` (`agent`, `model`, `provider` or `modelProvider`) splits every
+  - `splitBy` (`agent`, `model`, `provider`, `modelProvider`, `account` or
+    `purpose`) splits every
     group once more, so `groupBy: "day"` with `splitBy: "model"` answers one
     summary per day and model; a summary then carries the second key in
     `split`, shaped like `key`. Without `splitBy` the summaries are as before.
@@ -4217,14 +4387,56 @@ Lithe list, search and sum them without the CLI running:
   - `models` and `providers` keep only calls whose model that answered (or
     asked for) or provider is listed; the empty string stands for calls that
     name none. `failed` keeps only failed (`true`) or successful (`false`)
-    calls. `search` keeps calls whose model, requested model, provider,
-    agent, session ID or directory contains every whitespace-separated word,
-    ignoring case. All filters must hold, and they apply to the summaries and
-    to `speeds`. At most 64 models and 64 providers, each name and the search
-    text at most 256 bytes; more refuses with `agentSessions.invalidFilter`.
+    calls. `accounts` and `purposes` keep only calls with a listed `account`
+    or `purpose`, the empty string standing for calls without one;
+    `cancelled` keeps only cancelled (`true`) or only other (`false`) calls.
+    `cwds` keeps only calls whose session's working directory is listed,
+    compared whole and byte for byte, so `/work/atlas` keeps neither
+    `/work/atlas-2` nor `/work/atlas/sub`; the empty string stands for
+    sessions that record no directory. A directory is matched as the `cwd`
+    key of a `cwd` group gives it.
+    `search` keeps calls whose model, requested model, provider, account,
+    purpose, agent, session ID or directory contains every
+    whitespace-separated word, ignoring case. All filters must hold, and they
+    apply to the summaries, to `speeds` and to `sessions`. At most 64 each of
+    models, providers, accounts, purposes and directories, each name and the
+    search text at most 256 bytes and each directory at most 4096; more
+    refuses with `agentSessions.invalidFilter`.
   - A `provider` key is `{kind: "provider", provider?}` and a `modelProvider`
-    key `{kind: "modelProvider", model?, provider?}`, each field absent for
-    calls that do not name it; the `all` key is `{kind: "all"}`.
+    key `{kind: "modelProvider", model?, provider?}`, an `account` key
+    `{kind: "account", account?}` and a `purpose` key `{kind: "purpose",
+    purpose?}`, each field absent for calls that do not name it; the `all`
+    key is `{kind: "all"}`. A `cwd` key also gives the folder `category` of
+    the session list's groups (below) when the directory is not a project
+    folder, so a host groups projects the same way in both views.
+  - `sessions: {top?}` adds `sessions`, figures per session over the calls
+    the filters keep: `count`, the sessions with at least one such call, and
+    for each of `calls`, `tokens` (input, output, cache reads and writes),
+    `uncachedTokens` (input and output), `costUSD` and `durationMs` the
+    quantiles `{sessions, mean, p50, p90, p99, max}` over the sessions that
+    have the figure. A quantile is the nearest rank: the value at rank
+    `ceil(p × n / 100)` of the `n` values sorted ascending, so each is a value
+    a real session has. A session's figures add up only its calls in the
+    range, so a session that began before `sinceMs` counts from its first
+    call inside it. `costUSD` covers the sessions with at least one priced
+    call, their unpriced calls adding nothing; `durationMs` runs from the
+    first call's start to the last call's end (its start plus `durationMs`,
+    or its start). `costliest` lists at most `top` (at most 50, default 0)
+    sessions by cost, most expensive first, ties by agent and session ID,
+    each `{agent, pluginID, agentID, sessionID, cwd?, calls, tokens, cost,
+    firstStartedAtMs, lastEndedAtMs}`. A quantile without a session is
+    absent.
+  - `messages: true` adds `messages`, `[{key, messages}]` per occupied hour
+    or day, oldest first, keyed like the summaries of that grouping and, with
+    `overview`, by its calendar. A message is a searchable span `scan`
+    reported with an `atMs`, in the file the session list gives the session
+    from, so a copied file or a subagent's file is not counted twice. The
+    agent, session and time filters apply; the call filters do not, since a
+    message is not a call. Another grouping refuses with
+    `agentSessions.invalidMessagesGroup`.
+  - With a currency the user chose, the answer also gives `currency: {code,
+    perUSD, atMs}`; every cost stays in US dollars, and the host converts
+    what it shows. See [Usage features](#usage-features).
   - `detail: true` adds to each summary `speed {calls, medianTokensPerSecond,
     lowerBound}`, the median output speed over the group's calls with a
     speed and at least 100 output tokens (the rule of `speeds`), and
@@ -4233,7 +4445,8 @@ Lithe list, search and sum them without the CLI running:
     group qualifies. Without `detail` neither is present.
   - The desktop may request an overview in one read. With `groupBy: "day"`
     or `"hour"`, `splitBy` and `detail: true`, pass
-    `overview: {todayMs, initialOffset, offsets?: [{atMs, seconds}]}`.
+    `overview: {todayMs, initialOffset, offsets?: [{atMs, seconds}],
+    speeds?}`.
     `todayMs` is today's local midnight in Unix milliseconds. Offsets are
     seconds east of UTC (strictly between −86400 and 86400). Changes have
     strictly increasing UTC instants, at most 4096. Supply the offset in effect
@@ -4242,7 +4455,11 @@ Lithe list, search and sum them without the CLI running:
     `series` (time buckets split by that same dimension), and `rateLimits`.
     All three arrays respect the same readable agents, filters and database
     snapshot. Empty arrays denote no matches. Hour alignment and exact
-    median rules are unchanged. This mode omits the separate speed ranking.
+    median rules are unchanged. The separate speed ranking is left out unless
+    `overview.speeds` is `true`; then the answer also has `speeds`, the models
+    ranked over the same calls by the rule of `speeds` without an overview,
+    so a host needs no second read for it. A directory filter or `search`
+    reads the calls of every day, since saved days keep no directory or text.
     Day buckets follow the overview calendar, including offset transitions.
     For hour buckets, `utcOffsetSeconds` supplies the alignment unless an explicit
     `hourAnchorMs` is given. Equivalent cost totals may differ in their last
@@ -4252,28 +4469,63 @@ Lithe list, search and sum them without the CLI running:
     `agentSessions.invalidOverviewGroup`, and missing or false detail with
     `agentSessions.invalidOverviewDetail`. Invalid calendar offsets, ordering or
     too many changes refuse with `agentSessions.invalidCalendar`.
-    Earlier Core versions reject `overview`.
     This host command is separate from the plugin SDK method `agents/usage`.
-  - All of this was added within `agents` 0. An older Core refuses `splitBy`,
-    the filters and `detail` as unknown fields and the new group names as
-    `agentSessions.invalidGroup`.
+  - All of this was added within `agents` 0.
 - `agentSessions.calls {agents?, sessionID?, sinceMs?, untilMs?, model?,
-  models?, providers?, failed?, search?, offset?, limit}` serves the host's
-  request table: the calls the
+  models?, providers?, accounts?, purposes?, cwds?, failed?, cancelled?,
+  search?, offset?, limit, previews?}` serves
+  the host's request table: the calls the
   filter keeps, most recent first, `limit` 1–500 at an `offset` of at most
   50000, with `total`, how many the filter keeps. `model` matches the model
   that answered, or the one asked for when the answer did not name it;
-  `models`, `providers`, `search` follow the rules of `agentSessions.stats`
-  above (and refuse alike), and every filter given must hold;
+  `models`, `providers`, `accounts`, `purposes`, `cwds`, `cancelled` and
+  `search` follow the rules of `agentSessions.stats` above (and refuse alike), and
+  every filter given must hold;
   `failed` keeps only failed (`true`) or only successful (`false`) calls. Each
   row gives `agent`, `pluginID`, `agentID`, `path`, `cwd?` and `call`, the
   call as `scan` reported it, plus what Core derives: `cost {usd,
   approximate}` at API prices when the model is priced, `cacheHitRate` when
   the call reports a cache count, and `speed {kind: measured|atLeast,
   tokensPerSecond}` when its timing allows. `path` and `call.range` are what
-  `agentSessions.read` takes to show the call's messages. Another page or
+  `agentSessions.read` takes to show the call's messages, and `generation`
+  and `size` (the bytes of `path` the cache has read) with `call.range.start`
+  as the cursor are what `agentSessions.page` takes to open the file round
+  the call. `context {tokens, window?, share?}`, present when the call
+  reports its input, tells how full the call's context was: `tokens` is the
+  prompt (input, cache reads and cache writes); `window`, the model's
+  `contextWindow` from the last [listed models](#listed-models) Core read
+  from the agent's plugin in this run, and `share`, `tokens / window`, are
+  absent when Core has no window for the model. A host draws a session's
+  context curve from its rows in call order. A price the user set for the
+  model applies before the table's. Another page or
   limit refuses with `agentSessions.invalidPage`. It was added within
-  `agents` 0; an older Core refuses it as an unknown command.
+  `agents` 0.
+  - Each row also gives `readBytes` and `generation`, those of `path` (which
+    may be a subagent file of the session), as a search hit does. With them
+    the host shows the call in its session through `agentSessions.page
+    {agent, path, size: readBytes, generation, cursor, direction}`:
+    `cursor: call.range.end` with `before` answers the page that ends with
+    the call's own lines, and `cursor: call.promptRange.start` with `after`
+    the page that starts with the prompt of its turn. Both are whole-line
+    boundaries when the backend reports whole lines, as it should; otherwise
+    the page refuses with `agentSessions.invalidPage`. Rows of
+    `agentSessions.subagents` carry the same two fields.
+  - With `previews: true` a row whose call carries `promptRange` also gives
+    `promptPreview`: the `user` messages `read` makes of that range in
+    `messages` mode, joined on one line (whitespace runs become one space,
+    control characters are dropped) and cut after 120 characters with `…`.
+    The calls of one turn share a prompt, which is read once. Core reads at
+    most 256 KiB of one prompt and 4 MiB for one page, newest row first, in
+    batches like those of [search snippets](#search-snippets). A row past
+    either bound, one whose file changed, one whose range holds no `user`
+    text and one the backend cannot read give no `promptPreview`, and the
+    command does not fail; a failed read is logged as
+    `agent.records.excerpts_failed` with the plugin, agent, purpose
+    (`previews`) and stable reason, never the path or text. Core keeps no
+    copy of the preview. Without `previews` Core reads nothing and answers
+    as before.
+  - `readBytes`, `generation`, `previews` and `promptPreview` were added
+    within `agents` 0.
 - A listed session gives `readBytes`, how many bytes of `path` the cache has
   read; a read range ends at most there and spans at most 16 MiB. `read`
   answers `{changed, messages, end}`. `end` is where the next page starts: the
@@ -4289,12 +4541,9 @@ Lithe list, search and sum them without the CLI running:
   changes when the file was replaced or truncated and read again from the
   start; byte offsets taken under another generation do not apply. A search
   hit gives the `generation` and `readBytes` of its own file, which may be a
-  subagent file. Both were added within `agents` 0; an older Core does not
-  answer them.
-- `sessionID`, `readBytes` and `end` were added within `agents` 0. A Core
-  that predates them refuses `sessionID` as an unknown field, answers neither
-  `readBytes` nor `end`, and may hand `read` a range that ends inside a line;
-  the backend skips a line that is not a whole JSON value.
+  subagent file. Both were added within `agents` 0.
+- `sessionID`, `readBytes` and `end` were added within `agents` 0. The
+  backend skips a line of a range that is not a whole JSON value.
 - `cwdUnder` keeps the sessions whose `cwd` is one of at most 64 directories
   or lies below one; each is 1–4096 bytes without control characters, and a
   trailing `/` or `\` changes nothing. A session without `cwd` is under none.
@@ -4346,18 +4595,38 @@ Lithe list, search and sum them without the CLI running:
   unknown field.
 
 `scan` receives `{agentID, sourceID, path, lines: [{offset, length, text}],
-state?, threads?}` and has 30 seconds. It answers:
+state?, threads?, promptRanges?}` and has 30 seconds. It answers:
 
 - `sessions`: `{sessionID, parentSessionID?, cwd?, startedAtMs?,
   updatedAtMs?, agentVersion?, titleRange?}`;
 - `calls`: one per model call, `{key, sessionID, threadID?, startedAtMs,
   requestedModel?, model?, contextWindow?, effort?, provider?, tokens:
   {input?, output?, cacheRead?, cacheWrite5m?, cacheWrite1h?, reasoning?},
-  firstTokenMs?, durationMs?, compaction, requestID?, errorCategory?, range:
-  {start, end}}`, `key` unique in the file. A later scan of the file may
-  report a call again under its key, with a range in its own chunk, and the
-  later report replaces the earlier one: a backend that learns a call's
-  timing only when the turn ends reports the call again then;
+  firstTokenMs?, durationMs?, compaction, requestID?, errorCategory?,
+  account?, purpose?, cancelled?, toolUses?, range: {start, end}, promptRange?}`, `key`
+  unique in the file. `account` (the login or organization that made the
+  call) and `purpose` (what it was for, such as the main conversation, a
+  subagent or a title) are labels as the agent names them, 1–256 visible
+  ASCII bytes without spaces, which Core groups and filters by and never
+  interprets.
+  `cancelled: true` marks a call stopped before it finished; it carries no
+  `errorCategory`. `toolUses`, at most 1000000, counts the tool calls the
+  response asked for. A later scan of
+  the file may report a call again under its key, with a range in its own
+  chunk, and the later report replaces the earlier one: a backend that
+  learns a call's timing only when the turn ends reports the call again
+  then. `promptRange`, only when the request has `promptRanges: true`, holds
+  the prompt the user sent to start the call's turn: what the user typed,
+  never a tool result or context the agent added. Every call of a turn may
+  carry the same range. It lies in the same file, possibly in an earlier
+  chunk (a backend keeps the last prompt's range in `state`, which is not
+  conversation text), and holds `start < end <= range.end`; another range
+  makes the chunk's answer invalid. Core keeps the range, never the text,
+  and reads it back through `read` for the previews of
+  `agentSessions.calls`. A backend returns `promptRange` only when asked,
+  and leaves it out when it cannot tell which prompt started the turn.
+  Example:
+  [`fixtures/agents/record-scan.json`](fixtures/agents/record-scan.json);
 - `spans`: `{sessionID, atMs?, range, text}`, the searchable text, of which
   Core indexes at most 256 KiB per span;
 - `state`: at most 64 KiB the next scan of the file receives, never
@@ -4374,9 +4643,8 @@ state?, threads?}` and has 30 seconds. It answers:
   back through `read` in `titles` mode. A file may describe a thread again:
   the latest value of each field wins in that file, and across files the
   first by path, the earliest start and the latest change.
-  [`agentSessions.subagents`](#subagents) shows them. Core asks for
-  `threads` from this version on; an older Core neither asks nor accepts
-  them, so a backend returns `threads` only when asked. A backend that
+  [`agentSessions.subagents`](#subagents) shows them. A backend returns
+  `threads` only when Core asks for them. A backend that
   ignores the flag keeps working, and its subagents are the threads its
   calls name.
 
@@ -4388,7 +4656,7 @@ mode `{title}` (cut to 512 bytes), in `messages` mode `{messages}`, at most
 bytes. Optional `id` is 1–256 visible ASCII bytes, opaque to the host, stable
 within the source session, and equal for mirrored representations of the same
 message. Return it only when `messageIDs` is `true`; when absent or `false`,
-omit every `id` so older Core revisions keep accepting the original shape.
+omit every `id`.
 Omit it when the format has no reliable identity. Hosts may use it to
 remove mirrors across adjacent record pages; it does not identify a live turn.
 This optional field remains within `agents` 0. Core's `agentSessions.page`
@@ -4414,22 +4682,26 @@ Existing backends may ignore `messageIDs` and keep returning no IDs. This is
 a normal plugin function in all four official SDKs; no new handler or SDK
 version is required. Fixture: `fixtures/agents/record-read.json`.
 
-A summary is `{key, calls, failedCalls, compactionCalls, tokens: {input,
-output, cacheRead, cacheWrite5m, cacheWrite1h, reasoning}, cacheHitRate?,
-cost?, firstStartedAtMs, lastStartedAtMs}`. `key` is `{kind: "day", date}`,
+A summary is `{key, calls, failedCalls, compactionCalls, cancelledCalls,
+toolUses, tokens: {input, output, cacheRead, cacheWrite5m, cacheWrite1h,
+reasoning}, cacheHitRate?, cost?, firstStartedAtMs, lastStartedAtMs}`;
+`toolUses` adds up the calls that report it. `key` is `{kind: "day", date}`,
 `{kind: "agent", agent}`, `{kind: "model", model?}`, `{kind: "session",
 agent, sessionID}` or `{kind: "cwd", cwd?}`. `cost` is `{usd, basis:
 "apiPriceEquivalent", pricedCalls, unpricedCalls, approximateCalls}`: what
-the tokens would cost at the API prices of `pricesFile`, not what the user
-paid. `stats` and `usage` also answer `speeds`, the models ranked fastest
+the tokens would cost at the API prices of `pricesFile`, or at a price the
+user set for the agent's model, not what the user paid. `stats` and `usage` also answer `speeds`, the models ranked fastest
 first by the median output speed of their calls, each `{model, calls,
 medianTokensPerSecond, lowerBound}`. A call's speed is its output tokens per
 second after the first token; a call without a first-token time counts only
 with at least 1000 output tokens over at least a second, as a lower bound, and
 then `lowerBound` is true. Calls with fewer than 100 output tokens, failed
-calls and speeds above 10000 tokens per second are left out. Rate limits are
+and cancelled calls and speeds above 10000 tokens per second are left out,
+and cancelled calls stay out of the first-token average. Rate limits are
 `{atMs, windows, plan?, pluginID, agentID}`; Core keeps the latest per agent
-in `rate-limits.json` in the cache directory.
+in `rate-limits.json` in the cache directory. A window with alert
+thresholds the user set also gives `alert: {thresholds, reached?}`,
+`reached` being the highest threshold its `usedPercent` reaches.
 
 #### Search snippets
 
@@ -4579,7 +4851,7 @@ first:
       "startedAtMs": 1764720000000,
       "usage": {"calls": 2, "failedCalls": 0, "compactionCalls": 0, "tokens": {"input": 150, "output": 20, "cacheRead": 0, "cacheWrite5m": 0, "cacheWrite1h": 0, "reasoning": 0}, "firstStartedAtMs": 1764720001000, "lastStartedAtMs": 1764720002000},
       "callsTruncated": false,
-      "calls": [{"agent": "org.example.agents/example", "pluginID": "org.example.agents", "agentID": "example", "path": "/Users/me/.example/sessions/a.jsonl", "call": {"key": "c1", "sessionID": "s1", "threadID": "t1", "startedAtMs": 1764720001000, "model": "example-model", "tokens": {"input": 100, "output": 10}, "compaction": false, "range": {"start": 120, "end": 380}}}]
+      "calls": [{"agent": "org.example.agents/example", "pluginID": "org.example.agents", "agentID": "example", "path": "/Users/me/.example/sessions/a.jsonl", "readBytes": 4096, "generation": 7, "call": {"key": "c1", "sessionID": "s1", "threadID": "t1", "startedAtMs": 1764720001000, "model": "example-model", "tokens": {"input": 100, "output": 10}, "compaction": false, "range": {"start": 120, "end": 380}}}]
     }
   ],
   "subagentsTruncated": false
@@ -4609,6 +4881,90 @@ declares them only in a version that requires a host with them; it never
 asks `scan` for `threads`; and it refuses the commands as unknown. No
 operation here writes the agent's session files: Core only reads them.
 
+#### Usage features
+
+The agent's `usage` declaration names what its plugin implements; Core
+defines the shapes, checks what the plugin answers and keeps what the user
+sets. A command for a feature the declaration leaves out refuses with
+`agentUsage.notDeclared` (`not_supported`), which the host shows as "this
+plugin does not support this feature". Core makes no network request for
+any of them: how a plugin learns rate limits or exchange rates is its own
+business.
+
+| Command | Payload | Result |
+| --- | --- | --- |
+| `agentUsage.read` | `{}` | `{currency?, exchangeRates, agents}` |
+| `agentUsage.setPrice` | `{pluginID, agentID, model, price}` | `{}` |
+| `agentUsage.setAlert` | `{pluginID, agentID, window, thresholds}` | `{}` |
+| `agentUsage.setCurrency` | `{currency}` | `{}` |
+| `agentUsage.refreshRateLimits` | `{pluginID, agentID}` | `{rateLimits}` |
+| `agentUsage.refreshExchangeRates` | `{pluginID, agentID, currencies}` | `{exchangeRates}` |
+| `agentUsage.rateLimitHistory` | `{pluginID, agentID, window?, sinceMs?, untilMs?}` | `{windows}` |
+
+- A command that names an agent names an installed one
+  (`agentUsage.unknownAgent`) the user enabled to run or to read its
+  sessions (`agentUsage.notGranted`). Every command needs the
+  `dataDirectory` of `agentSessions.configure`
+  (`agentUsage.notConfigured`), except `refreshRateLimits`, whose snapshot
+  goes where any other does.
+- `setPrice`, `setAlert`, `setCurrency`, `refreshRateLimits` and
+  `refreshExchangeRates` run only for a request whose origin is the user
+  (`agentUsage.userActionRequired`).
+- **Prices** (`customPrices`). `price` is `{input, output, cacheRead?,
+  cacheWrite?, reasoning?}` in US dollars per million tokens, each 0 to
+  100000, or `null` to remove the model's price. `model` is the name calls
+  are counted under (the model that answered, or the one asked for), 1–256
+  bytes; at most 256 models per agent (`agentUsage.invalidPrice`). A price
+  applies to the agent's calls of that model whatever provider served them,
+  before the table of `pricesFile`, and without a table too; costs,
+  summaries, the daily cache and call rows change at once.
+- **Alerts** (`rateLimitAlerts`). `thresholds` is up to four percentages
+  from 1 to 100 for the window ID the agent reports, duplicates dropped;
+  `[]` removes them; at most eight windows per agent
+  (`agentUsage.invalidAlert`). The rate limits of `agentSessions.stats` and
+  `refreshRateLimits` mark each window with `alert`, and Core logs
+  `agent.usage.alert_hit` when a kept snapshot reaches a higher threshold
+  than the one before it. The host decides how to tell the user.
+- **Rate limits** (`rateLimits`). Core calls the function with `{agentID}`
+  and waits 15 seconds. It answers `{windows, plan?}` as the `rateLimits`
+  session event does; anything else is `agentUsage.invalidAnswer`. Core
+  keeps it, timed now, as the agent's latest snapshot and answers the
+  agent's entry as `agentSessions.stats` gives it.
+- **Exchange rates** (`exchangeRates`). `currencies` is 1–32 ISO 4217 codes
+  other than `USD` (`agentUsage.invalidCurrency`). Core calls the function
+  with `{agentID, base: "USD", currencies}` and waits 15 seconds; it answers
+  exactly `{rates}`, units of each currency per US dollar (above 0, at most
+  10000000) for some of the asked currencies (`agentUsage.invalidAnswer`
+  otherwise). Core keeps the last rate of each currency with the time and
+  the agent that gave it, and answers every kept rate as `{currency, perUSD,
+  atMs, pluginID, agentID}`. `setCurrency {currency}` chooses the currency
+  costs are shown in: a code with a kept rate (`agentUsage.noExchangeRate`
+  without one), or `null` or `USD` for US dollars.
+- **Rate-limit history.** Every snapshot Core keeps, from a session event,
+  a session file or `refreshRateLimits`, adds a point `{atMs, usedPercent,
+  resetsAtMs?}` per window. Within one cycle points are at least five
+  minutes apart: a closer reading replaces the last point's value and keeps
+  its time. A new cycle (the reset time moves by more than a minute, or the
+  used share drops) always starts a point, and a reading equal to the last
+  point adds none. Points older than 35 days and the oldest beyond 4000 per
+  window are dropped. `rateLimitHistory` answers `{windows: [{window,
+  label?, windowMinutes?, points}]}`, points oldest first from `sinceMs`
+  (inclusive) to `untilMs` (exclusive), only `window` when given
+  (`agentUsage.invalidRange` when the range ends before it starts).
+  `agentSessions.forget` removes the agent's history.
+- `read` answers `currency?` (absent for US dollars), `exchangeRates` and
+  `agents: [{pluginID, agentID, prices: [{model, input, output, …}],
+  alerts: [{window, thresholds}]}]` for the installed agents with any.
+- Files: `usage-settings.json` (prices, currency, rates, alerts) and
+  `rate-limit-history.json` in `dataDirectory`, owner-only, written whole
+  through a temporary file. A settings file Core cannot read is moved to
+  `usage-settings.unreadable.json` rather than overwritten. Prices and
+  alerts stay when an agent's records are forgotten.
+- Refusals of calling the plugin: `agentUsage.backendUnavailable` (its
+  backend is not running) and `agentUsage.pluginFailed` (the function
+  failed or timed out); a settings file that cannot be written is
+  `agentUsage.saveFailed`, and nothing changes.
+
 `agentSessions.*` refusals: `agentSessions.notConfigured`,
 `agentSessions.invalidDirectory`, `agentSessions.invalidEnvironment`,
 `agentSessions.unknownAgent` (always `entry_not_found`, for an `agent` key
@@ -4619,15 +4975,17 @@ under the agent's roots), `agentSessions.discoveryFailed`,
 `agentSessions.invalidScan`, `agentSessions.readFailed`,
 `agentSessions.invalidRead`, `agentSessions.invalidGroup`, `agentSessions.invalidSplit`,
 `agentSessions.invalidOverviewGroup`, `agentSessions.invalidOverviewDetail`,
-`agentSessions.invalidCalendar`, `agentSessions.unknownSession`,
+`agentSessions.invalidCalendar`, `agentSessions.invalidMessagesGroup`,
+`agentSessions.unknownSession`,
 `agentSessions.runNotGranted`, `agentSessions.toolNotFound`,
 `agentSessions.noResume`, `agentSessions.unsafeResume` and
 `agentSessions.invalidExport`.
 
 ### Agent configuration
 
-An agent's CLI keeps the user's instructions, skills, MCP servers and hooks
-in its own files. `configuration` says where, so the host's agent library
+An agent's CLI keeps the user's instructions, skills, MCP servers, hooks,
+environment variables, subagents, slash commands and rules in its own
+files. `configuration` says where, so the host's agent library
 can show what each agent has and, when the user asks, turn an item of the
 library on or off for it. The library is Lithe's own data; the host draws
 every view of it. The host shows an agent by its `displayName` and `icon`
@@ -4640,6 +4998,11 @@ and keeps no name or icon of its own for any agent.
   "files": [{"id": "main", "roots": ["${userHome}/.sample/config.json"]}],
   "read": "configuration.read",
   "edit": "configuration.edit",
+  "mcpServers": {"transports": ["stdio", "http"], "fields": ["environment", "headers", "enabled", "disabledTools"]},
+  "hooks": {"events": {"turn-end": {"event": "TurnEnded"}, "before-tool": {"event": "ToolStarting", "matchers": {"shell": "shell_exec"}}}},
+  "subagents": {"roots": ["${userHome}/.sample/agents"], "extension": "md", "fields": ["model", "tools"]},
+  "commands": {"roots": ["${userHome}/.sample/commands"], "extension": "md", "fields": ["argumentHint"]},
+  "rules": {"roots": ["${userHome}/.sample/rules"], "extension": "md", "fields": ["paths"]},
   "providers": {
     "read": "providers.read",
     "edit": "providers.edit",
@@ -4652,13 +5015,17 @@ and keeps no name or icon of its own for any agent.
 | --- | --- |
 | `instructions` | `{roots}`: the Markdown file the CLI reads as the user's own instructions. Core reads it and writes only its own block in it (see [Instruction files](#instruction-files)). |
 | `skills` | `{roots}`: the directory of the CLI's user skills, one directory with a `SKILL.md` per skill. Core reads it and links library skills into it. |
-| `files` | At most 8 `{id, roots}`: the files in the CLI's own format that hold its MCP servers, hooks, model and model providers. `id` is 1–64 bytes of lowercase ASCII letters, digits and `-`, not starting or ending with `-`, unique in the agent. Only the backend reads their format. |
-| `read` | Backend function that reports the MCP servers and hooks `files` hold. Required with `files`, unless `providers` is declared, and refused without them. |
-| `edit` | Backend function that applies one change to a staged copy of one of `files`. Needs `read`. Without it the agent's MCP servers and hooks are shown, never changed. |
-| `providers` | `{read, edit?, operations?, listKeptBy?}`: backend functions that report and change the CLI's model, model providers and profiles kept in `files`, and may list the models the agent offers (see [Models and providers](#models-and-providers)). Needs `files`. `edit` and `operations` come together; `operations` lists each change `edit` makes at most once, from `addProvider`, `updateProvider`, `removeProvider`, `setProviderEnabled`, `setModel`, `setEffort`, `setSpeed`, `setModelMenu`, `setProvider` and `setProfile`. `listKeptBy` is `cli` (the default) when the CLI's configuration holds every custom provider, or `lithe` when it holds one active custom endpoint and Lithe keeps the list the user saved (see [Providers Lithe keeps](#providers-lithe-keeps)). |
+| `files` | At most 8 `{id, roots}`: the files in the CLI's own format that hold its MCP servers, hooks, environment variables, model and model providers. `id` is 1–64 bytes of lowercase ASCII letters, digits and `-`, not starting or ending with `-`, unique in the agent. Only the backend reads their format. |
+| `read` | Backend function that reports the MCP servers, hooks and environment variables `files` hold, and the documents in the directories of `subagents`, `commands` and `rules`. Required with `files`, unless `providers` is declared, and with any of `subagents`, `commands` and `rules`; refused without `files` and without all three. |
+| `edit` | Backend function that applies one change to a staged copy of one of `files` or of one document file. Needs `read`. Without it the agent's MCP servers, hooks, environment variables and documents are shown, never changed. |
+| `mcpServers` | `{transports?, fields?}`: what the CLI's MCP servers can hold, as `read` reports them and `edit` writes them (see [MCP servers](#mcp-servers)). Needs `read`. `transports` lists the transports the CLI connects with, each of `stdio`, `http` and `sse` at most once and at least one; absent is all three. `fields` lists the server fields the CLI keeps beyond name, transport, command, arguments and URL, each at most once: `environment`, `headers`, `enabled`, `disabledTools`, `startupTimeout` and `callTimeout`; absent is none. Added within `agents` 0. |
+| `hooks` | `{events}`: what the CLI calls each portable hook event it runs and each matcher that narrows it (see [Hooks](#hooks)). Needs `read`. `events` maps at least one portable event to `{event, matchers?}`. `event` is the CLI's name for it, 1–64 ASCII letters, digits and `_`, a different one for each portable event. `matchers` maps matchers the portable event takes to the CLI's matcher for each, 1–256 characters without leading or trailing whitespace or control characters, a different one for each. A portable event or matcher left out is one the CLI does not run or cannot narrow to. Added within `agents` 0. |
+| `subagents`, `commands`, `rules` | `{roots, extension, fields?}`: the directory of the CLI's user subagents, slash commands or rules, one file per document in the CLI's own format (see [Subagents, commands and rules](#subagents-commands-and-rules)). Needs `read`. `extension` is what every document file's name ends with after a `.`, without that `.`: 1–32 bytes of lowercase ASCII letters and digits in parts joined by single dots, such as `md`, `toml` or `agent.md`. `fields` lists the fields of the category the CLI keeps, each at most once: for `subagents` `model`, `effort`, `tools`, `skills` and `mcpServers`; for `commands` `argumentHint` and `model`; for `rules` `paths`. Absent is none. Added within `agents` 0. |
+| `providers` | `{read, edit?, operations?, listKeptBy?, editsHeaders?, probe?, probes?}`: backend functions that report and change the CLI's model, model providers and profiles kept in `files`, and may list the models the agent offers and the providers it can add (see [Models and providers](#models-and-providers)). Needs `files`. `edit` and `operations` come together; `operations` lists each change `edit` makes at most once, from `addProvider`, `updateProvider`, `removeProvider`, `setProviderEnabled`, `setModel`, `setEffort`, `setSpeed`, `setModelMenu`, `setProvider` and `setProfile`. `listKeptBy` is `cli` (the default) when the CLI's configuration holds every custom provider, or `lithe` when it holds one active custom endpoint and Lithe keeps the list the user saved (see [Providers Lithe keeps](#providers-lithe-keeps)). `editsHeaders: true` says `edit` saves a provider's request headers (see [Request headers](#request-headers)); it needs `addProvider` or `updateProvider` and `listKeptBy: "cli"`. `probe` is the function that reaches a provider over the network for the user, and `probes` lists, each once, the requests it answers: `fetchModels` and `testConnection` (see [Probes](#probes)); the two come together. |
 
-- A configuration declares at least one of `instructions`, `skills` and
-  `files`. A function ID is dot-separated lowerCamelCase segments.
+- A configuration declares at least one of `instructions`, `skills`,
+  `files`, `subagents`, `commands` and `rules`. A function ID is
+  dot-separated lowerCamelCase segments.
 - Roots are written like [session roots](#session-records): 1–4 candidates,
   each `${userHome}` or `${env:NAME}` followed by at least one relative
   segment. The first candidate whose variable resolves to a nonempty value
@@ -4689,24 +5056,38 @@ application data, never in the package or the installation, and both paths
 are absolute (`agentLibrary.invalidDirectory`). `environment` gives the
 values of the catalog's `sessionRootVariables`: at most 256, each name 1–256
 bytes and each value at most 32 KiB (`agentLibrary.invalidEnvironment`). In
-`directory`, created owner-only, Core keeps `library.json` (the servers,
-hooks and instruction sets), `skills/<name>/` (one directory per skill),
+`directory`, created owner-only, Core keeps `library.json` (the servers with
+the values of their environment variables and headers, the hooks, the
+instruction sets, the subagents, commands and rules, and the environment
+variables with their values; always written owner-only), `skills/<name>/` (one
+directory per skill), `sources.json` (the folder each skill copied in from
+this machine came from; always written owner-only; see
+[Library skills](#library-skills)),
 `state.json` (a digest of what Core last put in each agent's instruction
-block), `staging/` (the copies plugins edit) and `backups/` (each agent's
-files as they were before Lithe changed them; see
+block, and of each document file Core wrote; see
+[Subagents, commands and rules](#subagents-commands-and-rules)), `staging/` (the copies plugins edit and the skills being made or
+copied in) and `backups/` (each agent's files as they were before Lithe
+changed them, and the versions of a library skill Lithe replaced; see
 [Backups and restore](#backups-and-restore)).
 
-The library is `{mcpServers, hooks, instructions}`:
+The library is `{mcpServers, hooks, instructions, subagents, commands,
+rules, environment}`; each list but `mcpServers`, `hooks` and
+`instructions` may be absent, which is empty:
 
-- `mcpServers`: at most 256 `{name, transport, command?, args?, url?}`,
-  names unique. A `stdio` server has a nonblank `command` and at most 64
-  `args`; an `http` or `sse` server has an `http://` or `https://` `url` and
-  neither. Version 0 keeps no environment variables or headers, whose values
-  are secrets.
-- `hooks`: at most 256 `{id, event, matcher?, command, timeoutSeconds?}`.
-  The host chooses `id` (1–64 bytes of lowercase ASCII letters, digits and
-  `-`, unique); `event` is 1–64 ASCII letters, digits and `_`, as the CLIs
-  name their hook events; `command` is nonblank; `timeoutSeconds` is
+- `mcpServers`: at most 256 `{name, transport, command?, args?, url?,
+  environment?, headers?, note?, enabled?, pausedAgents?, disabledTools?,
+  startupTimeoutSeconds?, callTimeoutSeconds?, icon?}`, names unique. A
+  `stdio` server has a nonblank `command`, at most 64 `args` and may have
+  `environment`; an `http` or `sse` server has an `http://` or `https://`
+  `url`, neither `command` nor `args`, and may have `headers`.
+  [MCP servers](#mcp-servers) describes the other fields.
+- `hooks`: at most 256 `{id, name?, description?, event, matcher?, command,
+  timeoutSeconds?}`. The host chooses `id` (1–64 bytes of lowercase ASCII
+  letters, digits and `-`, unique); `name` is a name as below and
+  `description` at most 1024 characters without NUL, both the library's own;
+  `event` is a portable event, whose `matcher` is one the event takes, or an
+  event as a CLI names it, 1–64 ASCII letters, digits and `_`, with any
+  matcher (see [Hooks](#hooks)); `command` is nonblank; `timeoutSeconds` is
   1–86400.
 - `instructions`: `{sets, agents}`. `sets` holds at most 64 `{id, name,
   text, on?, agents?}`, `id` like a hook's and `text` at most 256 KiB
@@ -4717,6 +5098,11 @@ The library is `{mcpServers, hooks, instructions}`:
   the agent's instruction file follows the library, and at most 64 KiB of
   text only that agent gets. An agent key is at most 512 bytes and holds a
   `/`; it need not name an agent the catalog has now.
+- `subagents`, `commands` and `rules`: at most 256 each `{name,
+  description?, body, fields?}`, names unique in the category, as
+  [Subagents, commands and rules](#subagents-commands-and-rules) describes.
+- `environment`: at most 256 `{name, value?, note?}`, names unique, as
+  [Environment variables](#environment-variables) describes.
 
 A name is 1–128 characters without leading or trailing spaces or control
 characters. A command, URL, matcher or argument is at most 4 KiB without
@@ -4742,15 +5128,30 @@ and its `agents` when not empty.
 | Command | Payload | Result |
 | --- | --- | --- |
 | `agentLibrary.configure` | `{directory, userHome, environment?}` | `{}` |
-| `agentLibrary.read` | `{query?, agent?, presence?, sort?}` | `{revision, library, skills, states, agents, matches?}` |
+| `agentLibrary.read` | `{query?, agent?, presence?, sort?}` | `{directory, revision, library, portableHookEvents, skills, states, stateDetails, found, agents, matches?}` |
 | `agentLibrary.save` | `{revision, library}` | `{revision, instructions}` |
-| `agentLibrary.apply` | `{agent, change}` | `{changed}`; `{changed, revision, instructions}` for an `import` |
+| `agentLibrary.parseServers` | `{text}` | `{servers, problems}` |
+| `agentLibrary.apply` | `{agent, change}` | `{changed}`; `{changed, revision, instructions}` for an instructions `import`, `{changed, revision}` for the `import` of a server, subagent, command, rule or environment variable |
+| `agentLibrary.createSkill` | `{name, description, body?}` | `{name, revision}` |
+| `agentLibrary.readSkill` | `{name}` | `{name, text, revision, files, truncated?}` |
+| `agentLibrary.writeSkill` | `{name, revision, text}` | `{changed, revision}` |
 | `agentLibrary.importSkill` | `{agent, name}` or `{directory}` | `{name, files, skipped}` |
+| `agentLibrary.checkSkillSources` | `{names?}` | `{skills}` |
+| `agentLibrary.reinstallSkill` | `{name, discardEdits?}` | `{name, files, skipped, changed}` |
 | `agentLibrary.removeSkill` | `{name}` | `{unlinked}` |
+| `agentLibrary.checkServer` | `{server, environment?, stderr?}` | `{server, transport, result, durationMs, toolCount, tools, toolsTruncated, …}` |
+| `agentLibrary.serverProcesses` | `{agentTools?}` | `{processes, truncated}` |
+| `agentLibrary.endServerProcess` | `{processID, startKey}` | `{ended}` |
 
-- `save`, `apply`, `importSkill` and `removeSkill` run only for a request
-  whose origin is the user (`agentLibrary.userActionRequired`): a plugin
-  never changes the library or an agent's configuration.
+- `save`, `apply`, `createSkill`, `writeSkill`, `importSkill`,
+  `reinstallSkill`, `removeSkill`, `checkServer`, `serverProcesses` and
+  `endServerProcess` run only for a request whose origin is the user
+  (`agentLibrary.userActionRequired`): a plugin never changes the library
+  or an agent's configuration, starts or reaches a server, or reads or ends
+  a process. `parseServers` only reads the text it is given (see
+  [Pasted servers](#pasted-servers)); `readSkill` and `checkSkillSources`
+  only read. [Server checks and processes](#server-checks-and-processes)
+  describes the last three of the first list.
 - `revision` is the SHA-256 of `library.json` in lowercase hex, or `empty`
   before the first save. `save` replaces the library only while the file is
   still at `revision` (`agentLibrary.revisionChanged`) and never replaces a
@@ -4764,29 +5165,63 @@ and its `agents` when not empty.
   `instructions`, as [Instruction files](#instruction-files) describes. The
   library is saved whatever happens to an agent's file.
 
-`read` answers the library, `skills`, `states` and `agents`:
+`read` answers `directory`, the library directory as configured, so the
+host can show where the library is; the library, as `save` takes it back,
+with each variable of a server and each environment variable given as
+`{name, valueSet}` (and a variable's `note`) in place of its value; and `portableHookEvents`, `skills`, `states`, `stateDetails`, `found`
+and `agents`:
 
-- `skills`: the library's skills, `{name, description?, agents}`, sorted by
-  name. `agents` maps each agent key to `on` (the agent's skills directory
-  has a link of that name into the library), `conflict` (an entry of that
-  name that is not) or `off`.
-- `states.mcpServers` maps each library server's name, and
-  `states.hooks` each library hook's `id`, to the same kind of map. A server
-  is `on` when the agent has a server of that name that is the same server
-  (transport, `command`, `args` and `url`) with no environment variables or
-  headers, `conflict` when its server of that name differs, `unsupported`
-  when the plugin names no file for servers, otherwise `off`. A hook is `on`
-  when the agent has a hook with the same `event`, `matcher` and `command`
-  (an empty matcher is no matcher), `unsupported` when the plugin names no
-  file for hooks or the agent runs no hooks for the event, otherwise `off`.
+- `portableHookEvents`: the portable hook events, each `{event, matchers}`,
+  in the order and with the matchers of [Hooks](#hooks), for the host to
+  offer.
+- `skills`: the library's skills, `{name, description?, agents, source?}`,
+  sorted by name; of more than 512, the first 512 by name. `agents` maps each agent key to `on` (the agent's skills
+  directory has a link of that name into the library), `conflict` (an entry
+  of that name that is not) or `off`. `source` is `{path, installedAtMs}`
+  for a skill copied in from a folder (see [Library skills](#library-skills)).
+- `states.mcpServers` maps each library server's name, `states.hooks` each
+  library hook's `id`, `states.subagents`, `states.commands` and
+  `states.rules` each library document's name, and `states.environment`
+  each library variable's name, to the same kind of map. A server's state
+  is as [MCP servers](#mcp-servers) describes, a document's as
+  [Subagents, commands and rules](#subagents-commands-and-rules) and a
+  variable's as [Environment variables](#environment-variables). A hook is `on`
+  when the agent has a hook with the `event`, `matcher` and `command` a
+  `put` writes (an empty matcher is no matcher), `unsupported` when a `put`
+  would be refused as [Hooks](#hooks) describes, otherwise `off`.
   An agent whose plugin is not granted, whose `read` failed or that declares
-  no `files` is in neither map; one whose skills directory Lithe could not
-  read, or that declares no `skills`, is in no skill's `agents`.
+  no `read` is in none of these maps, and one whose directory of a document
+  category Core could not list is in none of that category's; one whose
+  skills directory Lithe could not read, or that declares no `skills`, is in
+  no skill's `agents`.
+- `stateDetails` is `{mcpServers, hooks, subagents, commands, rules,
+  environment}`, keyed like `states`, with an entry only where there is
+  something to say: `{reason?, unsupportedFields?}`. `reason` is why the
+  item cannot be put into the agent, as the refusal of that `put` would say
+  it: for a hook `agentLibrary.noTarget`, `agentLibrary.hooksNotDeclared`,
+  `agentLibrary.unsupportedEvent` or `agentLibrary.unsupportedMatcher`, for
+  a server those of [MCP servers](#mcp-servers), for a document those of
+  [Subagents, commands and rules](#subagents-commands-and-rules), for a
+  variable those of [Environment variables](#environment-variables); for a
+  server, a document or a variable also for a `conflict` the library's
+  item cannot replace. `unsupportedFields` lists the fields the server or
+  document uses that the agent does not keep, as
+  `configuration.mcpServers.fields` or the category's `fields` names them,
+  in the contract's order.
+- `found`: what agents hold outside the library, one group per item (see
+  [Found items](#found-items)).
 - `agents`: one entry per agent that declares `configuration`, in catalog
   order: `{agent, pluginID, agentID, displayName, icon?, mayConfigure,
-  editable, backup?, instructions?, skills?, mcpServers?, hooks?,
-  hookEvents?, providedSkills?, targets?, readError?}`. An agent whose
-  plugin is not granted gives only the fields up to `editable`.
+  editable, mcpServerSupport?, hookSupport?, backup?, instructions?, skills?,
+  mcpServers?, hooks?, hookEvents?, providedSkills?, environment?, targets?,
+  readError?, subagents?, commands?, rules?}`.
+  An agent whose plugin is not granted gives only the fields up to
+  `editable`.
+  - `mcpServerSupport`: `{transports, fields}`, the agent's
+    `configuration.mcpServers` with the defaults applied, for an agent that
+    declares `read`.
+  - `hookSupport`: the agent's `configuration.hooks`, for an agent that
+    declares it.
   - `backup`: `{savedAtMs, modifiedSince}` while Core keeps a backup of the
     agent's files, whichever command changed them, as
     [Backups and restore](#backups-and-restore) describes; the same that
@@ -4797,31 +5232,52 @@ and its `agents` when not empty.
     `absent`, `noBlock`, `current`, `stale`, `edited`, `tooLarge` or
     `unreadable`. `ownLines`, given whenever the file could be read, counts
     the lines of the user's own text outside Lithe's block.
-  - `skills`: `{path, items}` with up to 512 `{name, kind, description?}`,
+  - `skills`: `{path, items}` with up to 512 `{name, kind, description?}`
+    sorted by name, the first 512 by name when the directory holds more,
     `kind` being `library` (a link into the library), `own` (a directory of
     the agent's own) or `link` (a link elsewhere); or `{path, error:
     "agentLibrary.unreadable"}`. Entries without a readable `SKILL.md`,
     hidden entries and plain files are left out.
   - `mcpServers` and `hooks` are what `read` reported, each with
-    `inLibrary`, whether the library holds the same item; `hookEvents` and
-    `providedSkills` likewise; `targets` is `{mcpServers, hooks}`, whether
+    `inLibrary`, whether the library holds the same item (for a server,
+    whether the library's server of its name writes exactly it into this
+    agent; for a hook, whether a library hook's `put` writes it). A hook
+    that is a portable event under the names `hookSupport` gives also has
+    `portable: {event, matcher?}`, the portable event and matcher it is
+    (see [Hooks](#hooks)). A server's variables are `{name, valueSet}`,
+    whether the plugin reported a value, never the value, and names
+    reported alone are variables without one. `hookEvents` and `providedSkills` are as `read`
+    reported them; `targets` is `{mcpServers, hooks, environment}`, whether
     the plugin names a file for each.
+  - `environment` is the variables `read` reported, each `{name, valueSet,
+    origin, provider?, inLibrary}`: `valueSet` whether the plugin reported a
+    value, never the value, and `inLibrary` whether the library holds the
+    variable with that value.
+  - `subagents`, `commands` and `rules`, for an agent that declares the
+    category and whose directory resolves: `{path, fields, items}`, `fields`
+    the ones the agent keeps and `items` the documents `read` reported, each
+    `{name, origin, file?, description?, provider?, inLibrary}`, `file`
+    naming the listed file that holds one of the user's own and `inLibrary`
+    whether it is a library document Core wrote there as it is now; `{path,
+    fields, error: "agentLibrary.unreadable"}` when Core could not list the
+    directory. Without a successful `read` there are no `items`.
   - `readError` is the code of a failed `read` (`agentLibrary.backendUnavailable`,
     `agentLibrary.readFailed` or `agentLibrary.invalidSnapshot`); the rest
     of the entry still answers.
 
 The filters of `read` are optional. Without any, the answer is exactly as
-above and has no `matches`. With any, `library`, `skills`, `states` and
-`agents` are still whole, because `save` replaces the whole library, and
-`matches` is `{mcpServers, hooks, skills}`: the keys (server name, hook
-`id`, skill name) of the library items the filters keep, in the order
+above and has no `matches`. With any, `library`, `skills`, `states`,
+`stateDetails`, `found` and `agents` are still whole, because `save` replaces the whole library, and
+`matches` is `{mcpServers, hooks, skills, subagents, commands, rules,
+environment}`: the keys (server name, hook `id`, skill name, document name,
+variable name) of the library items the filters keep, in the order
 `sort` gives, or in library order without `sort`.
 
 | Filter | Keeps |
 | --- | --- |
-| `query` | Items whose text contains it, ignoring case: a server's name; a hook's `id`, `event`, `matcher` and `command`; a skill's name and description. At most 256 characters without NUL. |
+| `query` | Items whose text contains it, ignoring case: a server's name and note; a hook's `id`, `name`, `description`, `event`, `matcher` and `command`; a skill's name and description; a document's name and description; a variable's name and note, never its value. At most 256 characters without NUL. |
 | `agent` with `presence` | Items whose state for the agent key `agent` is `on` (`presence: "present"`) or anything else (`"missing"`: `off`, `conflict` or `unsupported`). An agent with no state for the item, such as one whose `read` failed, keeps nothing. The two come together. |
-| `sort` | `name` orders by name ignoring case; `agentCount` orders by how many agents have the item `on`, most first, then by name. |
+| `sort` | `name` orders by name ignoring case, a hook by its `name`, or its `id` when it has none, and hooks of the same name by `id`; `agentCount` orders by how many agents have the item `on`, most first, then by name. |
 
 A query that is too long or holds NUL, or an `agent` without `presence` or
 the other way round, is `agentLibrary.invalidFilter`. An `agent` that is not
@@ -4836,38 +5292,56 @@ already had what it asks for:
 | --- | --- |
 | `{category: "mcpServers", op: "put", name}` | puts the library server `name` into the agent |
 | `{category: "mcpServers", op: "remove", name}` | removes the agent's own server `name` |
+| `{category: "mcpServers", op: "import", name, revision}` | copies the agent's server `name`, values included, into the library at `revision` (see [MCP servers](#mcp-servers)); the agent's files stay as they are |
 | `{category: "hooks", op: "put", id}` | puts the library hook `id` into the agent |
-| `{category: "hooks", op: "remove", hook: {event, matcher?, command, timeoutSeconds?}}` | removes the agent's own hook that is this hook |
+| `{category: "hooks", op: "remove", id}` | removes from the agent the hook a `put` of the library hook `id` writes |
+| `{category: "hooks", op: "remove", hook: {event, matcher?, command, timeoutSeconds?}}` | removes the agent's own hook that is this hook, as the agent's entry lists it |
 | `{category: "skills", op: "link", name}` | links the library skill `name` into the agent's skills directory |
 | `{category: "skills", op: "unlink", name}` | removes the agent's link of that name into the library |
 | `{category: "instructions", op: "write", replace?}` | brings Lithe's block in the agent's instruction file up to date |
 | `{category: "instructions", op: "import", id, name?, revision, replace?}` | moves the user's own text in the agent's instruction file into the set `id` of the library |
+| `{category: "subagents" \| "commands" \| "rules", op: "put", name}` | writes the library document `name` into the agent's file for it (see [Subagents, commands and rules](#subagents-commands-and-rules)) |
+| `{category: "subagents" \| "commands" \| "rules", op: "remove", name}` | removes the agent's own files that hold a document `name` |
+| `{category: "subagents" \| "commands" \| "rules", op: "import", name, revision}` | copies the agent's own document `name` into the library at `revision`; the agent's files stay as they are |
+| `{category: "environment", op: "put", name}` | puts the library variable `name`, with its value, into the agent (see [Environment variables](#environment-variables)) |
+| `{category: "environment", op: "remove", name}` | removes the agent's own variable `name` |
+| `{category: "environment", op: "import", name, revision}` | copies the agent's variable `name`, value included, into the library at `revision`; the agent's files stay as they are |
 
-Any other combination is `agentLibrary.invalidChange`; a library item that
-does not exist is `agentLibrary.unknownItem`.
+Any other combination, such as a hook `remove` with both `id` and `hook` or
+neither, is `agentLibrary.invalidChange`; a library item that does not exist
+is `agentLibrary.unknownItem`.
 
-A server or hook changes through the plugin, on a copy:
+A server, hook or environment variable changes through the plugin, on a
+copy (a document as
+[Subagents, commands and rules](#subagents-commands-and-rules) describes):
 
 1. Core asks `read` for what the files hold now and takes the file its
    `targets` names for the category (`agentLibrary.noTarget`; an agent
    without `edit` is `agentLibrary.notEditable`). Removing an item the
    user's own configuration does not hold, including one the CLI installed
-   itself, is `agentLibrary.notInAgent`; putting a hook for an event the
-   agent does not run is `agentLibrary.unsupportedEvent`.
+   itself, is `agentLibrary.notInAgent`; putting a hook, a server or a
+   variable the agent cannot take is refused as [Hooks](#hooks),
+   [MCP servers](#mcp-servers) and
+   [Environment variables](#environment-variables) describe.
 2. Core follows links in the file's path to the file itself (a link to
    nothing is `agentLibrary.brokenLink`), copies the file, or nothing when it
    does not exist, into an owner-only file in `staging/`, and calls `edit`
    on the copy.
 3. When `edit` answers `changed` and the copy differs from the file, Core
    calls `read` again with the copy in place of the file. The change must
-   show there (`agentLibrary.editNotApplied`).
+   show there (`agentLibrary.editNotApplied`). When `edit` answers
+   `changed: false`, or leaves the copy as the file was, nothing is written,
+   but the change must already show in the file: Core drops whatever the
+   plugin left in its copy and calls `read` again with a fresh copy of the
+   file (`agentLibrary.editNotApplied` when the change is not there). So a
+   plugin that ignores a change cannot pass it off as already made.
 4. Core replaces the file only if it still holds the bytes it copied
    (`agentLibrary.fileChanged`): a new file next to it, with the old file's
    permissions (owner-only for a new file), written to disk and renamed over
    it. The copy is removed either way.
 5. Before replacing the file, Core backs it up
    ([Backups and restore](#backups-and-restore)); when it cannot, the file
-   is not changed (`agentProviders.backupFailed`).
+   is not changed (`agentLibrary.backupFailed`).
 
 A skill is linked as a symbolic link to `skills/<name>` of the library.
 Unlinking removes only a link into the library
@@ -4881,26 +5355,657 @@ as they are.
 Instructions are written and imported as
 [Instruction files](#instruction-files) describes.
 
-`importSkill` copies a skill into the library: `{agent, name}` the agent's
-own skill directory `name` (a link is `agentLibrary.notOwnSkill`),
-`{directory}` an absolute directory the user chose
-(`agentLibrary.invalidSkillDirectory`); any other shape is
-`agentLibrary.invalidImport`. The directory needs a readable `SKILL.md`
-(`agentLibrary.notSkill`). The skill's name is `name`, else the `name` of the
-`SKILL.md` front matter, else the directory's name, and is 1–64 bytes of
-ASCII letters, digits, `.`, `_` and `-`, not starting with `.`
-(`agentLibrary.invalidSkillName`). Core copies the regular files and
-directories, counting the links and other entries it skips in `skipped`,
-within 1024 files, 16 MiB and 16 levels (`agentLibrary.skillTooLarge`), and
-moves the copy into the library without replacing a skill
-(`agentLibrary.skillExists`). Of the front matter Core reads only `name` and
-`description`, as plain, quoted or block scalars; a description is cut to
-1024 characters.
+The library's own skills are made, edited, copied in and installed again
+as [Library skills](#library-skills) describes.
 
-`removeSkill` removes the skill's links from the skills directory of every
-agent whose plugin is granted, then the skill, and answers how many links it
-removed. A link in an agent whose plugin is not granted is left, and leads
-nowhere.
+#### Library skills
+
+A library skill is a directory `skills/<name>/`, not a link, holding a
+regular file `SKILL.md` Core can open, whose YAML front matter gives the
+skill's `name` and `description`. Of the front matter Core reads only these
+two, as YAML reads them: a plain scalar ends where a comment starts, at a
+`#` that opens the value or follows a space or tab; a single- or
+double-quoted scalar is the text between its quotes, `#` included, and may
+be followed by a comment; the lines of a block scalar (`|` or `>`) are its
+text. `read` cuts a description to 1024 characters, and reads a `SKILL.md`
+larger than 64 KiB as a skill without one. A skill's name is 1–64 bytes of
+ASCII letters, digits, `.`, `_` and `-`, not starting with `.`
+(`agentLibrary.invalidSkillName`). `read` lists at most 512 skills, the
+first 512 by name.
+
+A skill that enters the library, made or copied in, also has a name that
+does not end with `.` and is no Windows device name such as `con`. Names
+are compared ignoring ASCII case, so that every host can hold the library:
+
+- a skill `read` lists of that name is `agentLibrary.skillExists`;
+- any other entry of `skills/` of that name is
+  `agentLibrary.skillNameTaken`: a file, a link, a directory without a
+  `SKILL.md` Core can open, or a skill beyond the 512 `read` lists. `read`
+  lists none of them; the user removes or renames the entry in the library
+  directory (`directory` in `read`);
+- a library that lists 512 skills is `agentLibrary.libraryFull`.
+
+A skill is made or copied in `staging/` and moved into `skills/` whole,
+never over anything there.
+
+`createSkill {name, description, body?}` makes a skill whose `SKILL.md` is
+front matter with `name` and `description`, a blank line, then `body`, or a
+heading `# <name>` without one. Core joins the description's lines and runs
+of whitespace into single spaces; it is then 1–1024 characters without
+other control characters (`agentLibrary.invalidSkillDescription`). Each
+value is written as a plain YAML scalar when YAML reads it back as the same
+string, otherwise single-quoted. The file is at most 64 KiB
+(`agentLibrary.fileTooLarge`) without NUL (`agentLibrary.invalidSkillFile`).
+It answers the skill's `name` and the `revision` of its `SKILL.md`.
+
+`readSkill {name}` answers the skill's `SKILL.md` whole as `text`, with its
+`revision`, the SHA-256 of the file in lowercase hex. The file must be a
+regular file of at most 64 KiB (`agentLibrary.fileTooLarge`) that is UTF-8
+(`agentLibrary.unreadable`). `files` lists the skill's other regular files,
+`{path, size}` in path order, `path` relative to the skill with `/` and
+`size` in bytes; Core never reads or writes them. It lists at most 1024 of
+them, 16 levels deep, and adds `truncated: true` when there are more. A
+name the library has no skill of is `agentLibrary.unknownItem`.
+
+`writeSkill {name, revision, text}` replaces the `SKILL.md` with `text`
+while the file is still at `revision` (`agentLibrary.revisionChanged`).
+`text` is at most 64 KiB (`agentLibrary.fileTooLarge`), has no NUL and
+opens with front matter between two `---` lines
+(`agentLibrary.invalidSkillFile`); its `name` is the skill's name, or the
+`name` the file gives now (`agentLibrary.skillNameMismatch`), and its
+`description` has 1–1024 characters, not all whitespace, without control
+characters other than whitespace (`agentLibrary.invalidSkillDescription`).
+Text the file already holds answers `changed: false` and writes nothing.
+Before the file is replaced, Core backs it up
+([Backups and restore](#backups-and-restore)); when it cannot, the file is
+not changed (`agentLibrary.backupFailed`). The new file replaces the old
+one with the old one's permissions. Every agent the skill is linked into
+reads the new text at once. It answers `changed` and the new `revision`.
+
+`importSkill` copies a skill into the library: `{agent, name}` the agent's
+own skill directory `name` (a link is `agentLibrary.notOwnSkill`; an agent
+without `skills` is `agentLibrary.noSkills`), `{directory}` an absolute
+folder the user chose (`agentLibrary.invalidSkillDirectory`); any other
+shape is `agentLibrary.invalidImport`. The directory needs a `SKILL.md`
+that is a regular file, not a link (`agentLibrary.notSkill`). The skill's
+name is `name`, else the `name` of the `SKILL.md` front matter, else the
+directory's name. The copy:
+
+- reads the directory through handles that never follow a link, so nothing
+  outside it is read; links inside it are left out;
+- leaves behind entries named `.git` and `.DS_Store`, wherever they are;
+- refuses a device, socket, pipe or other entry that is not a regular file,
+  directory or link (`agentLibrary.specialFile`);
+- takes at most 1024 files, 16 MiB and 16 levels (`agentLibrary.skillTooLarge`);
+- keeps a file's executable bit where the platform has one.
+
+It answers how many regular files it copied (`files`) and how many entries
+it left out (`skipped`). A copy that fails leaves nothing behind.
+
+A skill copied in from `{directory}` has a source, which `sources.json`
+records: the folder's path as given, when the copy was made
+(`installedAtMs`, milliseconds since the epoch), and the digest of what was
+copied. The digest is the SHA-256 over each copied file's path, whether it
+is executable, and the SHA-256 of its bytes, so it changes when a file the
+copy takes changes and not when a link or a left-behind entry does. A skill
+made with `createSkill` or copied from an agent has no source. `read` gives
+each skill's source as `{path, installedAtMs}`.
+
+`checkSkillSources {names?}` answers `skills`, one `{name, path,
+installedAtMs, state, reason?, edited}` for each library skill with a
+source, or each of `names` (at most 512 skill names; more is
+`agentLibrary.invalidFilter`, an invalid one `agentLibrary.invalidSkillName`)
+that has one:
+
+| `state` | Meaning |
+| --- | --- |
+| `unchanged` | The folder holds what was copied. |
+| `changed` | The folder holds something else; `reinstallSkill` copies it. |
+| `unavailable` | The folder cannot be copied now; `reason` is the refusal `reinstallSkill` would give: `agentLibrary.sourceMissing` (not a directory any more), `agentLibrary.notSkill`, `agentLibrary.specialFile`, `agentLibrary.skillTooLarge` or `agentLibrary.unreadable`. |
+
+`edited` says whether the library's copy differs from what was copied, as
+the same digest of the library's directory tells, or cannot be read in
+full. The check reads every file of each folder it compares; it changes
+nothing and never uses the network.
+
+`reinstallSkill {name, discardEdits?}` copies the skill again from its
+source, as `importSkill` copies, and puts the copy in place of the
+library's. A skill without a source is `agentLibrary.noSource`, and the
+refusals of the copy are those of `importSkill` with
+`agentLibrary.sourceMissing` for a folder that is no longer a directory.
+When the library's copy is `edited`, it is replaced only with
+`discardEdits: true` (`agentLibrary.skillEdited`). When the library already
+holds what the folder holds, nothing changes (`changed: false`). Otherwise
+the library's directory moves into the skill's backups
+([Backups and restore](#backups-and-restore)) and the copy takes its
+place; when the directory cannot move there nothing changes
+(`agentLibrary.backupFailed`), and when the copy cannot take its place
+the directory is put back (`agentLibrary.writeFailed`). The source record
+then holds the new time and digest. Links into the library keep pointing at
+the skill, so agents read the new version at once.
+
+`removeSkill {name}` removes the skill's links from the skills directory of
+every agent whose plugin is granted, then the skill with its source record
+and its backups, and answers how many links it removed. A link in an agent
+whose plugin is not granted is left, and leads nowhere.
+
+These commands, `sources.json`, the skill backups and `source` in `read`
+were added within `agents` 0, as were the refusal of special files, the
+entries left behind, the stricter names of skills entering the library,
+`agentLibrary.skillNameTaken`, comments in front matter, the first 512 by
+name, and `agentLibrary.backupFailed` for the library's commands.
+
+#### MCP servers
+
+A library server's fields beyond `name`, `transport`, `command`, `args` and
+`url`:
+
+| Field | Meaning |
+| --- | --- |
+| `environment` | At most 64 `{name, value?}`, the environment variables of a `stdio` server. A name is 1–128 bytes of ASCII letters, digits, `_` and `-`, unique in the list; a value is at most 32 KiB without NUL. |
+| `headers` | At most 64 `{name, value?}`, the HTTP headers of an `http` or `sse` server: names as above, unique ignoring ASCII case; a value also has no line break. |
+| `note` | At most 1024 characters without NUL: the user's own note on the server. |
+| `enabled` | `false` switches the server off; absent is on. |
+| `pausedAgents` | At most 256 distinct agent keys, only while the server is off: the agents the host took the server out of when it switched it off, to put it back into when it switches it on. Core keeps them and does nothing else with them. |
+| `disabledTools` | At most 256 distinct names of the server's tools, each a name as for a server, that agents leave out. |
+| `startupTimeoutSeconds` | 1–86400: how long an agent waits for the server to start. |
+| `callTimeoutSeconds` | 1–86400: how long one call of the server's tools may take. |
+| `icon` | `{type, data}`: a picture for the server, `data` its bytes in standard Base64, 1 byte to 32 KiB decoded, and `type` `image/png`, `image/jpeg`, `image/gif` or `image/webp`, which the bytes must start as. Core fetches no icon. |
+
+`note`, `icon` and `pausedAgents` are the library's own and never reach an
+agent.
+
+The values of environment variables and headers are secrets, written and
+never read back:
+
+- `library.json` keeps them, and Core writes it owner-only.
+- `read` gives each variable as `{name, valueSet}`, in the library and in
+  each agent's servers, never its value.
+- In a `save`, a variable with `value` takes that value; one without (such
+  as the `{name, valueSet}` `read` gave) keeps the value the library has
+  for the variable of that name, ignoring ASCII case for a header, in the
+  server of the same name. A server the user renames gives the name it had
+  as `renamedFrom`, which keeps its values and is not kept itself. A
+  variable left out loses its value with it.
+- A `put` hands the values to the plugin's `edit`; the plugin's `read`
+  reports them back, so Core can tell whether the agent holds the library's
+  server and can import the agent's.
+- No answer but `parseServers`, no refusal and no log carries a value; a
+  payload that does not decode is refused (`agents.invalidPayload`) without
+  the decoder's text, which could quote one.
+
+What a `put` writes depends on what the agent's plugin declares in
+`configuration.mcpServers` (`mcpServerSupport` in `read`):
+
+- A server whose transport the agent does not connect with is never written
+  (`agentLibrary.transportUnsupported`).
+- A server with environment variables or headers is written only into an
+  agent that keeps them, since without them it would not start or not
+  authenticate (`agentLibrary.fieldUnsupported`), and only when each has a
+  value (`agentLibrary.valueMissing`).
+- A server switched off is written with `enabled: false` into an agent that
+  keeps `enabled`, and into no other (`agentLibrary.serverOff`): the host
+  takes it out of such an agent with `remove` and notes the agent in
+  `pausedAgents`.
+- `enabled` goes to every agent that keeps it, so a `put` also switches a
+  server back on there. `disabledTools` and the timeouts go to an agent that
+  keeps them and are left out otherwise.
+
+A server's state for an agent compares what a `put` would write with the
+agent's servers of that name: the same transport, `command`, `args`, `url`,
+variables and values (header names ignoring ASCII case), and the same of
+each further field the agent keeps (`disabledTools` in any order); a field
+the agent does not keep is not compared.
+
+| State | When |
+| --- | --- |
+| `on` | The agent has a server of that name that is what a `put` writes. |
+| `conflict` | The agent has a server of that name that differs. |
+| `unsupported` | The agent has none, and its plugin names no file for servers (`agentLibrary.noTarget`) or a `put` is refused as above. |
+| `off` | The agent has none and a `put` would write it. |
+
+`import` takes the agent's server `name` into the library: of the agent's
+servers of that name, the first whose every value the plugin reported and
+that is the user's own, else the first whose every value it reported, else
+the first of the user's own, else the first. It takes the server's
+transport, command, arguments, URL, variables with their values, switch,
+tools left out and timeouts. It is refused when the agent has no server of
+that name (`agentLibrary.notInAgent`), the library is no longer at
+`revision` (`agentLibrary.revisionChanged`), already has a server of that
+name (`agentLibrary.serverExists`) or holds 256 (`agentLibrary.libraryFull`),
+or the server breaks a rule of the library (`agentLibrary.invalidLibrary`,
+such as a timeout of 0). A variable whose value the plugin did not report is
+imported without one; the user gives it before a `put`. A missing `name` or
+`revision` is `agentLibrary.invalidChange`.
+
+#### Hooks
+
+A library hook names its event in one of two ways:
+
+- A portable event, the same moment in every CLI under a name of its own.
+  Core knows the portable events and the matchers that narrow each; an
+  agent's plugin declares in `configuration.hooks` what its CLI calls those
+  it runs (`hookSupport` in `read`).
+- An event as one CLI names it, such as `PreToolUse`, with that CLI's own
+  matcher. Core writes it as it is into any agent whose `read` lists the
+  event in `hookEvents`, or lists none.
+
+A portable event holds a `-` and a CLI's event name never does, so the two
+never mix up.
+
+| Event | When it runs | Matchers |
+| --- | --- | --- |
+| `turn-end` | The agent has finished its answer to a turn. | none |
+| `after-tool` | A tool call has finished. | `shell` (the agent's tool that runs commands), `edit` (its tools that change files) |
+| `before-tool` | A tool call is about to run. | `shell`, `edit` |
+| `prompt-submit` | The user has sent a prompt, before the agent reads it. | none |
+| `session-start` | A session starts. | `startup` (a new session), `resume` (one resumed), `clear` (one after the conversation was cleared), `compact` (one after its context was compacted), `fork` (one forked from another) |
+
+A portable hook without a matcher runs for every tool or start. A `put`
+writes a portable hook with the CLI's event and, for its matcher, the CLI's
+matcher, both as `configuration.hooks` declares them; its command and
+timeout go as they are. `name` and `description` stay in `library.json`: no
+plugin and no agent is given them.
+
+Each agent's hooks read back the same way. An agent's hook whose event is
+one a portable event is declared as, and whose matcher is none or one
+declared for that event, is that portable event and matcher: `read` gives it
+as `portable` in the agent's entry, and [Found items](#found-items) groups
+it under them. Any other hook stays in its CLI's terms.
+
+A `put` of a hook, and its state, are refused or `unsupported` for the first
+of these that applies:
+
+| Reason | When |
+| --- | --- |
+| `agentLibrary.noTarget` | The agent's `read` names no file for hooks. |
+| `agentLibrary.hooksNotDeclared` | The hook names a portable event and the agent's plugin declares no `configuration.hooks`. |
+| `agentLibrary.unsupportedEvent` | The plugin's `configuration.hooks` does not declare the portable event, or the event the hook is written under is not in the `hookEvents` the agent's `read` lists (an empty list allows every event). |
+| `agentLibrary.unsupportedMatcher` | The hook narrows a portable event by a matcher the plugin does not declare for it. Written without one, the hook would run where the user said it must not. |
+
+A hook already `on` has no reason.
+
+#### Subagents, commands and rules
+
+A subagent, a slash command and a rule are each a document the user keeps
+once in the library and that goes into an agent as one file in the CLI's
+own format, in the directory the agent's plugin declares for the category
+(`configuration.subagents`, `commands` or `rules`). Core reads no CLI's
+format: it lists the directory, the plugin's `read` says what each listed
+file holds, and its `edit` writes one document into a staged copy of one
+file.
+
+A library document is `{name, description?, body, fields?}`:
+
+| Category | `description` | `fields` |
+| --- | --- | --- |
+| `subagents` | required: a CLI picks a subagent by it | `model`, `effort` (text); `tools`, `skills`, `mcpServers` (lists) |
+| `commands` | optional | `argumentHint`, `model` (text) |
+| `rules` | none | `paths` (list) |
+
+- `name` is 1–64 bytes of lowercase ASCII letters, digits, `-` and `_`,
+  starting and ending with a letter or digit, and not a Windows device name
+  such as `con`, so it names the same file on every host. It is unique in
+  its category.
+- `description` is at most 8192 characters, `body` (the subagent's prompt,
+  the command's text, the rule) at most 128 KiB; neither is blank or holds
+  NUL.
+- A text field is 1–512 characters without leading or trailing whitespace
+  or control characters; a list holds 1–64 distinct such entries. Core
+  checks only that, and hands the values to the plugin as they are: what a
+  model name, a tool, a skill, a server or a path pattern means is the
+  CLI's.
+
+A `put` writes the document as the agent can keep it:
+
+- An agent whose plugin declares no directory for the category, or whose
+  directory does not resolve, takes none (`agentLibrary.noTarget`).
+- `tools` and `paths` narrow what a document does: the tools a subagent may
+  use, the files a rule applies to. A document with one goes only into an
+  agent that keeps it (`agentLibrary.fieldUnsupported`); written without it,
+  it would do more than the user said.
+- Any other field the agent does not keep is left out of what `edit`
+  receives, and listed in `unsupportedFields`.
+- The document replaces the agent's own document of the name in the file
+  that holds it. When the agent holds none, it goes into
+  `<name>.<extension>`, where nothing may be yet (`agentLibrary.fileTaken`:
+  something is there that the plugin does not read as a document of the
+  name).
+
+Core tells a document it wrote by what it recorded when it wrote it: in
+`state.json`, per agent and document, the file, the SHA-256 of the bytes
+written there and that of the document as `edit` received it. A file
+changed since, by hand or by the CLI, or a library document changed since,
+no longer matches, even if it holds the same text again.
+
+| State | When |
+| --- | --- |
+| `on` | Core wrote the library's document as it is now into a file of the agent that still holds those bytes. |
+| `conflict` | The agent holds a document of the name that is not that; `reason` says why a `put` cannot replace it, when it cannot. |
+| `unsupported` | The agent holds none and a `put` is refused: `agentLibrary.noTarget`, `agentLibrary.fieldUnsupported` or `agentLibrary.fileTaken`. |
+| `off` | The agent holds none and a `put` would write it. |
+
+- `put` copies the file, or nothing when there is none, into `staging/`,
+  calls `edit` on the copy, and calls `read` with the copy in place of the
+  file and `content: true`. The copy must give the document back: the same
+  name, description and body, each compared without surrounding
+  whitespace, and the same value or none of each field the agent keeps, a
+  list in any order (`agentLibrary.editNotApplied`). Core then replaces the
+  file as for a server (steps 4 and 5 of [Library commands](#library-commands))
+  and records it. A `put` that finds the file already holding what it would
+  write answers `changed: false` and records the file once `read` gives the
+  document back from it.
+- `remove` removes each of the user's own files that hold a document of the
+  name, each backed up first; a link is removed, not the file it leads to.
+  A file whose bytes changed since Core listed it is
+  `agentLibrary.fileChanged`; an agent whose own files hold none is
+  `agentLibrary.notInAgent`. A document the CLI installed itself is never
+  removed.
+- `import` reads the agent's own file that holds a document of the name
+  with `content: true`, adds what `read` gives to the library at
+  `revision`, and records the file as the library's document, so it reads
+  as `on` while neither changes; the file stays as it is. It is refused when
+  no file of the user's own holds one (`agentLibrary.notInAgent`), the
+  library is no longer at `revision` (`agentLibrary.revisionChanged`),
+  already has a document of the category and name
+  (`agentLibrary.itemExists`) or holds 256 (`agentLibrary.libraryFull`), or
+  the document breaks a rule above (`agentLibrary.invalidLibrary`, such as
+  a name the library does not take or a subagent without a description).
+  A missing `name` or `revision` is `agentLibrary.invalidChange`.
+
+Core lists a declared directory itself: each entry whose UTF-8 name ends in
+`.<extension>` after at least one character, does not start with `.`, has
+no control character, is at most 255 bytes and is a regular file or a link
+to one; at most 256, the first by name. A directory that does not exist
+lists none. Core reads at most 1 MiB of a document file, to compare it with
+its record or back it up; a larger file never reads as `on`, and removing
+it is `agentLibrary.fileTooLarge`.
+
+#### Environment variables
+
+The library's `environment` holds variables the user keeps once and puts
+into the agents whose CLI gives them to the processes it starts, such as a
+settings file's block of variables. The plugin's `read` names the declared
+file that holds them in `targets.environment` and reports them; its `edit`
+puts or removes one in a staged copy of that file, as for a server (see
+[Library commands](#library-commands)).
+
+A library variable is `{name, value?, note?}`: `name` is 1–128 ASCII
+letters, digits and `_`, not starting with a digit; `value` at most 32 KiB
+without NUL; `note`, the user's own word on it, at most 1024 characters
+without NUL, never written into an agent.
+
+Values are secrets, kept as a server's variables are (see
+[MCP servers](#mcp-servers)):
+
+- `library.json` keeps them, and Core writes it owner-only.
+- `read` gives a library variable as `{name, valueSet, note?}` and an
+  agent's as `{name, valueSet, origin, provider?, inLibrary}`, never a
+  value.
+- In a `save`, a variable with `value` takes that value; one without keeps
+  the value the library has for its name, or for the name it gives as
+  `renamedFrom` when the user renamed it, which is not kept itself.
+- A `put` hands the value to the plugin's `edit`; the plugin's `read`
+  reports values back, so Core can tell whether the agent holds the
+  library's variable and can import one.
+- No answer, refusal or log carries a value, and no log a variable's name.
+
+| State | When |
+| --- | --- |
+| `on` | The agent holds the variable with the library's value. |
+| `conflict` | The agent holds the name with another value, or with one its plugin does not report; `reason` is `agentLibrary.valueMissing` when the library has no value to put there. |
+| `unsupported` | The agent holds none and a `put` is refused: its plugin names no file for variables (`agentLibrary.noTarget`), or the library has no value (`agentLibrary.valueMissing`). |
+| `off` | The agent holds none and a `put` would write it. |
+
+`remove` takes the user's own variable out; one the CLI holds from
+elsewhere is `agentLibrary.notInAgent`. `import` takes the agent's variable
+`name` into the library: of its copies, the first whose value the plugin
+reported and that is the user's own, else the first whose value it
+reported, else the first of the user's own, else the first. A value the
+plugin did not report is imported as none, which the user gives before a
+`put`. It is refused as a document's import is: `agentLibrary.notInAgent`,
+`agentLibrary.revisionChanged`, `agentLibrary.itemExists`,
+`agentLibrary.libraryFull` or `agentLibrary.invalidLibrary`.
+
+#### Server checks and processes
+
+The host checks a library server, lists the processes that run library
+servers and ends one, each only when the user asks; Core never checks or
+lists on its own. Core knows no server, agent or CLI by name.
+
+`agentLibrary.checkServer {server, environment?, stderr?}` checks the
+library server named `server` (`agentLibrary.unknownItem`) the way an agent
+connects to it: MCP `initialize`, `notifications/initialized`, then the
+pages of `tools/list`; nothing else is called. It uses the server as the
+library keeps it, every environment variable and header with its value
+(`agentLibrary.valueMissing`). `startupTimeoutSeconds` bounds everything up
+to the `initialize` answer, starting the process or connecting included, and
+`callTimeoutSeconds` all pages of `tools/list` together; each is 30 seconds
+when the server has none and at most 120 seconds. One check of a server
+runs at a time, and at most four checks together
+(`agentLibrary.checkBusy`).
+
+- A `stdio` server is started on this machine, never on a remote workspace
+  host, in the user's home (`userHome` of `agentLibrary.configure`; `PWD`
+  is set to it on macOS and Linux). Its environment is the one Core
+  inherited, then the host's `environment` (such as the login shell's
+  `PATH`; at most 256 variables, names 1–256 bytes without `=` or NUL,
+  values at most 32 KiB without NUL, `agentLibrary.invalidServerEnvironment`),
+  then the server's own variables. Its `command` is looked up as a process
+  start looks it up: a command with a path separator is a path from the home,
+  any other is looked for in each directory of `PATH`, on Windows with each
+  `PATHEXT` extension. The server and every process it starts form one
+  process tree (a process group on macOS and Linux, a Job Object on
+  Windows, without a console window), which Core always ends when the check
+  ends, also when it failed or timed out: it closes the server's input,
+  gives it one second to exit, then ends the tree and waits at most five
+  seconds. Lines of its output that are not JSON are passed over.
+- An `http` (Streamable HTTP) or `sse` server is reached only at a loopback
+  address: `localhost`, `127.0.0.0/8` or `::1`; `localhost` is not looked
+  up, Core tries `127.0.0.1`, then `::1`. Any other host answers
+  `unsupported` with `reason: "remoteAddress"` and an `https` URL at a
+  loopback address `reason: "secureConnection"`, both without a byte sent.
+  Requests carry the server's headers, except those Core sets itself
+  (`Host`, `Accept`, `Content-Type`, `Content-Length`, `Connection`,
+  `Transfer-Encoding`, `Mcp-Session-Id`, `MCP-Protocol-Version`). An `http`
+  server's session is ended with `DELETE` when the check ends; an `sse`
+  server's stream must name its endpoint on the same scheme, host and port.
+
+The answer:
+
+| Field | Meaning |
+| --- | --- |
+| `server`, `transport` | The server checked. |
+| `result` | `ok`, `startFailed`, `exited`, `unreachable`, `timedOut`, `handshakeFailed`, `protocolError` or `unsupported`. |
+| `step` | Where a failure stopped: `start`, `connect`, `endpoint` (an `sse` server's endpoint), `initialize` or `toolsList`. |
+| `reason` | For `startFailed`, `notFound` (no such program) or `refused` (the system did not start it); for `unsupported`, `remoteAddress` or `secureConnection`. |
+| `exitCode` | For `exited`, the process's exit code when it had one. |
+| `httpStatus`, `rpcCode` | For `handshakeFailed` and `protocolError`, the HTTP status or JSON-RPC error code the server answered. |
+| `durationMs` | How long the check took, cleanup included. |
+| `protocolVersion`, `serverInfo` | What the server answered `initialize` with: `{name?, version?}`, each at most 128 characters without control characters. |
+| `toolCount` | Every tool the pages read held. |
+| `tools` | At most 500 `{name, description?, disabled?}` in the server's order, each `name` a valid `disabledTools` name; `description` is the first paragraph of the tool's description, or its title, on one line and at most 500 characters; `disabled: true` when the library's `disabledTools` holds the name. |
+| `toolsTruncated` | Tools were left out of `tools`: more than 500, a name `disabledTools` cannot hold, more than ten pages, or a later page refused. |
+| `unlistedDisabledTools` | Only for `ok` with every tool listed: the names `disabledTools` holds that the server did not list. |
+| `cleanupFailed` | `true` when the server's process tree could not all be ended; processes of it may still run. |
+| `stderr` | Only for `stderr: true` and a `stdio` server that wrote something: `{text, truncated}`, see below. |
+
+`handshakeFailed` is a JSON-RPC error or HTTP error status for
+`initialize`, or an HTTP error status for an `sse` server's stream (step
+`connect`); `protocolError` is an answer that is not MCP: no JSON-RPC
+message, an `initialize` result without `protocolVersion`, a refused first
+page of `tools/list`, an HTTP error status after the handshake, or an `sse`
+endpoint elsewhere. A server without `tools/list` (JSON-RPC `-32601`) is
+`ok` with no tools. The host edits `disabledTools` from `tools` and saves it
+with `agentLibrary.save`; the check changes nothing.
+
+What a server writes to its standard error is its own text and may quote any
+value it was given, so the answer carries it only on request, and never a
+log. `stderr.text` is the end of it, at most the last 8 KiB the server
+wrote, starting at a full line, without terminal escape sequences or other
+control characters, with each value of the server's variables and of the
+host's `environment` replaced by `[redacted]` (a value shorter than 4 bytes
+only where it stands as a whole word), then at most the last 8 lines that
+are not blank, each at most 256 characters, 2 KiB in all; `truncated` says
+something was left out. Values are replaced before anything is cut, so no
+cut leaves part of one; a value the server read from anywhere else, such as
+a file, is not known and not replaced.
+
+`agentLibrary.serverProcesses {agentTools?}` lists the processes of this
+machine whose command line starts a library `stdio` server, read through
+the system's own interfaces (libproc and `sysctl` on macOS, `/proc` on
+Linux, Tool Help and `NtQueryInformationProcess` on Windows; no other
+program runs); another system is `agentLibrary.processesUnsupported`, and a
+table that cannot be read `agentLibrary.processTableUnreadable`. A command
+line starts a server when, compared word by word (each argument split at
+whitespace, double quotes dropped, so `cmd /c "npx -y pkg"` and
+`sh -c "npx -y pkg"` read like `npx -y pkg`), it ends with the server's
+`args` and, before them, names the server's program by its file name (on
+Windows ignoring case and a `PATHEXT` extension). A server without `args`
+matches only a command line whose last word names its program. Of the
+processes of one tree that start the same server only the topmost is
+listed. The processes of a running check are never listed, nor is Core's
+own process; the processes Core's own process started are listed like any
+other, since a host that runs Core in its own process starts the agents'
+CLIs, which start their servers. At most 256 processes; `truncated` says
+there were more.
+
+Each of `processes` is `{processID, startKey, startedAtMs?, servers,
+descendants, parent?, agent?}`: `startKey` is the process's start as the
+system keeps it, a decimal string that with `processID` names this process
+alone; `servers` the names of the library servers it starts; `descendants`
+how many processes it started, and they started; `parent` `{processID,
+name?}`, `name` the file name of its program. `agent` `{pluginID, agentID,
+session?}` names, when it can be told, the agent whose CLI started it: a
+running session's CLI among the processes that started it gives that
+agent and `session`; otherwise the nearest of them that runs a tool in
+`agentTools` (at most 256 `{pluginID, agentID, path}`, the tool paths the
+host resolved, each 1–4096 bytes, else `agents.invalidPayload`): its
+program is the tool or the file the tool links to, or one of its first two
+command-line words is or has the tool's file name.
+
+`agentLibrary.endServerProcess {processID, startKey}` reads the table again
+and ends the process with every process it started, after the host asked
+the user. The process must still run (`agentLibrary.processGone`) and be one
+`serverProcesses` lists or a descendant of one, and not Core's own process
+(`agentLibrary.notServerProcess`); a `startKey` that is not a decimal
+number is `agents.invalidPayload`. On macOS and Linux each is asked to end
+(`SIGTERM`) and those still running after two seconds are killed
+(`SIGKILL`); on Windows each is terminated. Core waits at most five seconds
+until none runs (`agentLibrary.processEndTimedOut`); a process the system
+does not let Core end, such as another account's, is
+`agentLibrary.processEndRefused`. A process is signalled only while it is
+still the process the ID and start name, so a later process that got the ID
+is never ended. `ended` is how many were running when ending began.
+
+#### Found items
+
+`found` in `read` is what agents hold outside the library, so the host shows
+each item once, whichever agents hold it: `{mcpServers, hooks, skills,
+subagents, commands, rules, environment}`, each a list of groups in the order of their first copy, agents in catalog order
+and each agent's items in the order its entry lists them.
+
+| Category | A copy is found when | Grouped by | Two copies are the same when |
+| --- | --- | --- | --- |
+| `mcpServers` | the library has no server of its name that a `put` writes exactly as the copy is into its agent (`inLibrary: false`) | name | their transport, `command`, `args`, `url`, variables with their values (header names ignoring ASCII case), switch, `disabledTools` in any order and timeouts are |
+| `hooks` | no library hook's `put` writes its `event`, `matcher` and `command` into its agent (`inLibrary: false`) | `event`, `matcher` (an empty one is none), `command` and `timeoutSeconds`, the event and matcher in the library's terms: the portable event and matcher a copy is (its `portable`), else its own | always: a group is one hook |
+| `skills` | it is an entry of the agent's skills directory that is not a link into the library (`own` or `link`), or a skill the CLI installed itself (`providedSkills`) | name | their `SKILL.md` bytes are; a skill the CLI installed is compared by its description, and is never the same as a directory |
+| `subagents`, `commands`, `rules` | it is not a library document Core wrote into its file as it is now (`inLibrary: false`) | name, each category apart | their files' bytes are; a document the CLI installed is compared by its description, and is never the same as a file |
+| `environment` | the library holds no variable of its name with its value (`inLibrary: false`) | name | the plugin reported a value for both and the values are |
+
+- A server group is `{name, copies, variants, inLibrary, importable,
+  importFrom?, valuesMissing?, reason?}`, each copy `{agent, index, variant,
+  differsFromLibrary?}`.
+- A hook group is `{event, matcher?, command, timeoutSeconds?, copies,
+  importable, reason?}`, each copy `{agent, index}`. The same hook in two
+  CLIs that name its event differently is one group under the portable
+  event, which the host saves into the library as it is.
+- A skill group is `{name, copies, variants, inLibrary, importable,
+  importFrom?, reason?}`, each copy `{agent, source, index, variant,
+  differsFromLibrary?}`. The directory entries come before the skills CLIs
+  installed.
+- A document group is `{name, copies, variants, inLibrary, importable,
+  importFrom?, reason?}`, each copy `{agent, index, variant}`; `index` is
+  the copy's place in its agent's `items` of the category.
+- A variable group is `{name, copies, variants, inLibrary, importable,
+  importFrom?, valuesMissing?, reason?}`, each copy `{agent, index,
+  variant, differsFromLibrary?}`; `index` is the copy's place in its agent's
+  `environment`. A copy whose value the plugin did not report is the same
+  as no other.
+- `index` is the copy's place in its agent's `mcpServers` or `hooks`, or,
+  by `source`, in its `skills.items` (`skills`) or `providedSkills`
+  (`providedSkills`). `variant` numbers the distinct copies of a group from
+  0 in the order they come, and `variants` counts them. Two copies that
+  differ only in a value are two variants; no group carries a value.
+- `inLibrary` says the library has an item of the group's name. Then every
+  copy of a server, skill or variable has `differsFromLibrary`: always
+  `true` for a server or a variable, since a copy the same as the library's
+  is not found, and for a skill whether its `SKILL.md` differs from the
+  library skill's. A document's copies have none: Core does not read a
+  CLI's format, so the agent's state for the library document says how it
+  stands.
+- `importable` says whether the library can take the group in, and `reason`
+  why not:
+
+  | Category | How | `reason` |
+  | --- | --- | --- |
+  | `mcpServers` | `apply` `import` from the agent `importFrom`, whose copy is the first by the order `import` takes copies in | `agentLibrary.serverExists`, `agentLibrary.libraryFull`, or `agentLibrary.invalidLibrary` when that copy breaks a rule of the library |
+  | `hooks` | the host adds the hook to the library in a `save` | `agentLibrary.libraryFull` |
+  | `skills` | `importSkill {agent, name}` from `importFrom`, the first agent whose own directory holds it | `agentLibrary.skillExists` or `agentLibrary.skillNameTaken` (the library holds a skill, or another entry, of the name, ignoring ASCII case; see [Library skills](#library-skills)), `agentLibrary.notOwnSkill` when no copy is an agent's own directory, `agentLibrary.invalidSkillName` for a name a skill entering the library cannot have, or `agentLibrary.libraryFull` |
+  | `subagents`, `commands`, `rules` | `apply` `import` from the agent `importFrom`, the first whose own file holds it | `agentLibrary.itemExists` (the library has a document of the category and name), `agentLibrary.notInAgent` when every copy is one a CLI installed, `agentLibrary.invalidLibrary` for a name a library document cannot have, or `agentLibrary.libraryFull` |
+  | `environment` | `apply` `import` from the agent `importFrom`, whose copy is the first by the order `import` takes copies in | `agentLibrary.itemExists` (the library has a variable of the name) or `agentLibrary.libraryFull` |
+
+  `valuesMissing: true` says the server or variable copy an import takes
+  lacks a value.
+
+#### Pasted servers
+
+`parseServers` reads the MCP servers a text the user pasted describes and
+saves nothing. `text` is at most 256 KiB (`agentLibrary.textTooLarge`). It
+answers `{servers, problems}`: `servers` in the shape `save` takes, values
+included, without `name` when the text gives none, and `problems`, what it
+could not read.
+
+The text is JSON, which may hold `//` and `/* */` comments and trailing
+commas. A text that is not JSON is read once more between `{` and `}`, so a
+pasted `"name": {…}` member reads too. Servers are found in the first of
+these the text holds:
+
+1. an object whose `mcpServers`, `servers`, `context_servers` or `mcp`
+   member is an object of servers by name, or whose `mcp.servers` is;
+2. one server: an object with `command`, `url`, `serverUrl`, `httpUrl` or
+   `uri`, named by its `name` member when it has one;
+3. an array some item of which is a server, each item named by its `name`;
+4. an object some member of which is a server, each member a server by
+   name.
+
+| Field | Read from |
+| --- | --- |
+| `command`, `args` | `command` as a string, as an array of the command and its first arguments, or as `{path, args?, env?}`; then `args` |
+| `url` | `url`, `serverUrl`, `httpUrl` or `uri` |
+| `transport` | `type` or `transport`: `stdio` or `local`; `http`, `streamable-http`, `streamableHttp` or `streamable_http`; `sse`. Otherwise a command is `stdio`, a URL whose path ends in `/sse` is `sse` unless it came from `httpUrl`, and any other URL `http`. |
+| `environment` | `env` or `environment`: an object of names and values |
+| `headers` | `headers` or `http_headers` |
+| `enabled` | `enabled`, or the opposite of `disabled` |
+| `disabledTools` | `disabledTools`, `excludeTools` or `disabled_tools` |
+| `startupTimeoutSeconds` | `startupTimeoutSeconds` or `startup_timeout_sec` |
+| `callTimeoutSeconds` | `callTimeoutSeconds` or `tool_timeout_sec` |
+| `note` | `note` or `description` |
+
+A number or boolean where text belongs reads as its text; other members are
+ignored. Each server is checked as `save` checks it. A problem is
+`{reason, path?, field?, line?, column?}`, `path` being the JSON pointer of
+the entry:
+
+| `reason` | Meaning |
+| --- | --- |
+| `syntax`, `end` | The text is not JSON (`end`: it ends too early). `line` and `column`, from 1 and counting characters, say where in the text as pasted. Nothing else is read. |
+| `noServers` | The text holds none of the shapes above. |
+| `noCommandOrUrl` | The entry is not an object with a command or a URL. |
+| `invalidName` | The entry's name breaks the rule for names. |
+| `duplicateName` | An earlier entry has the name. |
+| `invalidField` | The entry's `field`, named as the library names it (such as `args[2]`, `url` or `environment`), cannot be read or breaks a rule. |
+| `tooMany` | The text holds more than 256 servers; only the first 256 are read. |
 
 #### Instruction files
 
@@ -4980,13 +6085,13 @@ Writing:
   first); `failed` is a write that failed, `reason` being its refusal code,
   such as `agentLibrary.unreadable`, `agentLibrary.fileTooLarge`,
   `agentLibrary.brokenLink`, `agentLibrary.writeFailed` or
-  `agentProviders.backupFailed`. One agent's outcome never stops the
+  `agentLibrary.backupFailed`. One agent's outcome never stops the
   others, and the library stays saved. An agent whose `enabled` is false is
   not written, so turning it off leaves its block as it is.
 - Each write follows links in the file's path to the file itself
   (`agentLibrary.brokenLink`), replaces the file the same way as a
   configuration file, and backs it up first like one
-  (`agentProviders.backupFailed`), the write over an `edited` block
+  (`agentLibrary.backupFailed`), the write over an `edited` block
   included. An agent without `instructions` is
   `agentLibrary.noInstructions`.
 
@@ -5026,39 +6131,84 @@ file again; see [Backups and restore](#backups-and-restore).
 
 #### Configuration functions
 
-`read` receives `{agentID, files: [{id, path, exists}]}`, one item per
-declared file whose path resolves. `path` may be a staged copy standing in
-for the file, with the same extension; `exists` says whether anything is at
-`path`. It has 10 seconds and answers exactly:
+`read` receives `{agentID, files: [{id, path, exists}], documents?,
+content?}`, one item of `files` per declared file whose path resolves.
+`path` may be a staged copy standing in for the file, with the same
+extension; `exists` says whether anything is at `path`. A plugin that
+declares `subagents`, `commands` or `rules` also receives `documents`: one
+`{category, file, path}` per file Core listed in those directories, `file`
+its name there and `path` where to read it, the file or a staged copy
+standing in for it. With `content: true`, given with one document file,
+the plugin also gives that file's document whole. It has 10 seconds and
+answers exactly:
 
 - `format: "litheAgentConfiguration"` and `version: 0`;
 - `mcpServers`: at most 256 `{name, transport, command?, args?, url?,
-  environmentNames?, headerNames?, origin, provider?}`, the servers the
-  files configure. `environmentNames` and `headerNames` are at most 64 names
-  each of ASCII letters, digits, `_` and `-`, never values. `origin` is
-  `user` for the user's own configuration, which `edit` changes, or `agent`
-  for what the CLI installed itself, such as through a CLI plugin, which
-  `provider` (1–128 characters) names and Lithe only shows;
+  environment?, headers?, environmentNames?, headerNames?, enabled?,
+  disabledTools?, startupTimeoutSeconds?, callTimeoutSeconds?, origin,
+  provider?}`, the servers the files configure. `environment` and `headers`
+  are at most 64 `{name, value?}` each, with the value the files hold; a
+  plugin that does not report values gives the names alone in
+  `environmentNames` and `headerNames` instead, never both lists for one
+  kind. Names are ASCII letters, digits, `_` and `-`. A plugin that
+  declares `environment` or `headers` in `configuration.mcpServers.fields`
+  reports their values, otherwise a server the library put never reads as
+  put. `enabled` is `false` for a server the CLI keeps switched off;
+  `disabledTools` (at most 256) and the timeouts are as the files hold
+  them. `origin` is `user` for the user's own configuration, which `edit`
+  changes, or `agent` for what the CLI installed itself, such as through a
+  CLI plugin, which `provider` (1–128 characters) names and Lithe only
+  shows;
 - `hooks`: at most 256 `{event, matcher?, command, timeoutSeconds?, origin,
-  provider?}`;
+  provider?}`, events and matchers in the CLI's own terms, never the
+  portable ones;
 - `hookEvents`: at most 64 distinct events the CLI runs hooks for; empty
   when the plugin does not say, and then every event is allowed;
 - `skills`: at most 512 `{name, description?, provider?}`, skills the CLI
   installed itself outside the skills directory, `description` at most 1024
   characters;
-- `targets`: `{mcpServers?, hooks?}`, the `id` of the declared file a
-  change of each category goes to. A category without one is only shown.
+- `environment`: at most 256 `{name, value?, origin, provider?}`, the
+  variables the files give the processes the CLI starts, names as in the
+  library; `value` as the files hold it, which a plugin that does not report
+  values leaves out;
+- `subagents`, `commands` and `rules`: at most 512 each `{file?, name,
+  description?, body?, fields?, origin, provider?}`. Each of the user's own
+  (`origin: user`) names the listed `file` that holds it; a file the plugin
+  does not read as a document of the category is left out. What the CLI
+  installed itself (`origin: agent`, named by `provider`) names no file.
+  `name` is a name as in the library's rules above for names, `description`
+  at most 1024 characters, or 8192 with `content`. With `content`, each of
+  the user's own gives `body` (at most 128 KiB) and the `fields` the file
+  holds, of its category's fields; without, none gives either;
+- `targets`: `{mcpServers?, hooks?, environment?}`, the `id` of the declared
+  file a change of each category goes to. A category without one is only
+  shown.
 
 Any other answer is `agentLibrary.invalidSnapshot`; a failed call is
 `agentLibrary.readFailed`.
 
-`edit` receives `{agentID, file: {id, staging, exists}, change}`, with
-`change` one of `{category: "mcpServers", op: "put", server: {name,
-transport, command?, args?, url?}}`, `{category: "mcpServers", op:
-"remove", name}`, `{category: "hooks", op: "put", hook: {event, matcher?,
-command, timeoutSeconds?}}` and `{category: "hooks", op: "remove", hook}`.
-`put` makes the user's configuration hold exactly that server, replacing a
-server of the same name, or that hook; `remove` takes the item out. The
+`edit` receives `{agentID, file: {id, staging, exists}, change}` for a
+declared file, with `change` one of `{category: "mcpServers", op: "put",
+server: {name, transport, command?, args?, url?, environment?, headers?,
+enabled?, disabledTools?, startupTimeoutSeconds?, callTimeoutSeconds?}}`,
+`{category: "mcpServers", op: "remove", name}`, `{category: "hooks", op:
+"put", hook: {event, matcher?, command, timeoutSeconds?}}`, `{category:
+"hooks", op: "remove", hook}`, `{category: "environment", op: "put",
+variable: {name, value}}` and `{category: "environment", op: "remove",
+name}`; or `{agentID, document: {category, file, staging, exists}, change}`
+for a document file, with `change` `{category, op: "put", subagent |
+command | rule: {name, description?, body, fields?}}`, the key the
+category's singular. A document carries only the fields the agent keeps.
+Its `put` makes the file hold exactly that document in the CLI's format,
+keeping what else of the file the CLI keeps beside it; Core removes a
+document file itself and never asks `edit` to. A hook's event and matcher are the CLI's
+own, as `configuration.hooks` declares them for a portable hook; a hook
+never carries its library name or description. A server carries only the fields its plugin
+declares in `configuration.mcpServers.fields`, `environment` and `headers`
+as `{name, value}` with every value, and `enabled` whenever the plugin
+declares it. `put` makes the user's configuration hold exactly that server,
+replacing a server of the same name, or that hook; `remove` takes the item
+out. The backend never logs a value or puts one in an error. The
 backend changes only the file at `staging`, empty when `exists` is false, in
 the CLI's own format, keeping everything else the file holds, and answers
 `{format: "litheAgentConfigurationEdit", version: 0, changed}` within 10
@@ -5074,18 +6224,26 @@ signed in, and lets the user change the operations the plugin declares.
 The plugin may also list the models the agent offers, with the reasoning
 efforts and speeds each takes; the user then picks among them and chooses
 which of them Lithe's pickers show (see [Listed models](#listed-models)).
-Core knows no CLI, model, variable or file layout: every name comes from
-the plugin, and the host draws the views. Without a list from the plugin
-there is none: the host and Core keep no model names of their own.
+It may list presets of the providers its CLI can reach, for the user to add
+([Provider presets](#provider-presets)), save a provider's request headers
+([Request headers](#request-headers)), and, when the user asks, reach a
+provider over the network to list the models it serves or test the
+connection ([Probes](#probes)).
+Core knows no CLI, model, provider, variable or file layout: every name
+comes from the plugin, and the host draws the views. Without a list from
+the plugin there is none: the host and Core keep no model names, provider
+presets or addresses of their own.
 
 | Command | Payload | Result |
 | --- | --- | --- |
 | `agentProviders.read` | `{agent?}` | `{agents}` |
-| `agentProviders.apply` | `{agent, change}` | `{changed}` |
+| `agentProviders.apply` | `{agent, change}` | `{changed, replaced?}` |
 | `agentProviders.restore` | `{agent, discardLaterChanges?}` | `{restored: true, unfollowed}` |
 | `agentProviders.showModels` | `{agent, show?, hide?}` | `{changed}` |
 | `agentProviders.readModelSettings` | `{agent}` | `{settings}` |
-| `agentProviders.applyModelSettings` | `{agent, settings}` | `{changed}` |
+| `agentProviders.applyModelSettings` | `{agent, settings}` | `{changed, replaced?}` |
+| `agentProviders.fetchModels` | `{agent, provider, key?, headers?}` | `{agent, result, models?}` |
+| `agentProviders.testConnection` | `{agent, provider, key?, headers?}` | `{agent, result}` |
 
 `restore` puts back every file of the agent Lithe changed, for any agent
 that declares `configuration`, with or without `providers`; see
@@ -5106,6 +6264,8 @@ without `providers`):
     "mayConfigure": true,
     "operations": ["addProvider", "updateProvider", "removeProvider", "setModel", "setProvider"],
     "listKeptBy": "cli",
+    "editsHeaders": true,
+    "probes": ["fetchModels", "testConnection"],
     "files": [{"id": "main", "path": "/home/user/.alpha/config.json", "exists": true}],
     "backup": {"savedAtMs": 1764633600000, "modifiedSince": false},
     "cliVersion": "1.4.0",
@@ -5114,9 +6274,17 @@ without `providers`):
     "providers": [
       {"id": "builtin", "name": "Built-in", "keySet": false, "builtIn": true, "saved": false, "origin": "configuration"},
       {"id": "gateway", "name": "Gateway", "baseUrl": "https://gateway.example.com/v1", "protocol": "responses",
-       "keyVariable": "GATEWAY_KEY", "keySet": true, "headerNames": ["X-Team"], "enabled": true, "builtIn": false,
+       "keyVariable": "GATEWAY_KEY", "keySet": true, "headers": [{"name": "X-Team", "valueSet": true}],
+       "headerNames": ["X-Team"], "enabled": true, "builtIn": false,
        "source": {"layer": "user", "file": "main", "path": "/home/user/.alpha/config.json"},
        "saved": false, "origin": "configuration"}
+    ],
+    "presets": [
+      {"id": "vendor", "name": "Vendor", "description": "The models' own maker.", "kind": "vendor",
+       "baseUrl": "https://api.vendor.example.com/v1", "protocol": "responses", "model": "vendor-large",
+       "keyVariable": "VENDOR_API_KEY", "headerNames": ["X-Vendor-Project"], "keysUrl": "https://vendor.example.com/keys"},
+      {"id": "on-device", "name": "On-device server", "kind": "local", "baseUrl": "http://127.0.0.1:11434/v1",
+       "protocol": "chat", "keyOptional": true}
     ],
     "profiles": [{"name": "fast", "model": "model-b", "provider": "gateway"}],
     "profile": {"name": "fast", "source": {"layer": "user", "file": "main", "path": "/home/user/.alpha/config.json"}},
@@ -5140,7 +6308,9 @@ without `providers`):
 ```
 
 - An agent whose plugin is not granted `agents.configuration` gives only
-  the fields up to `operations`, and is not read.
+  the fields up to `probes`, and is not read.
+- `listKeptBy`, `editsHeaders` and `probes` are the manifest's:
+  `editsHeaders` is `false` and `probes` empty when it declares none.
 - The rest is what the plugin's `read` reported, after Core's checks: Core
   adds the resolved `path` to each `source` that names a declared `file`,
   and the current provider's `name` from `providers` when the plugin left
@@ -5150,7 +6320,11 @@ without `providers`):
   provider the plugin read from the CLI's configuration, `origin: "lithe"`
   one Lithe saved that the configuration does not use now (only with
   `listKeptBy: "lithe"`); `saved` is whether Lithe keeps it. `keySet` is
-  always there.
+  always there. A provider the plugin reports with `headers` also has
+  `headerNames`, the same names, so a host finds every provider's header
+  names in one field.
+- `presets` is always there, empty when the plugin lists none (see
+  [Provider presets](#provider-presets)).
 - `backup?: {savedAtMs, modifiedSince}` is there while Core keeps a backup
   of the agent's files (see [Backups and restore](#backups-and-restore)),
   whichever command changed them: when it was kept, in milliseconds since
@@ -5169,8 +6343,8 @@ without `providers`):
 
 | `change` | Effect | Target |
 | --- | --- | --- |
-| `{op: "addProvider", provider, key?}` | adds a provider of a new `id` (`agentProviders.providerExists`) | `providers` |
-| `{op: "updateProvider", provider, key?, clearKey?}` | replaces the provider's `name`, `baseUrl`, `protocol`, `keyVariable` and, when given, `enabled`; a `key` replaces its key, `clearKey: true` removes it, neither keeps it | `providers` |
+| `{op: "addProvider", provider, key?, headers?}` | adds a provider of a new `id` (`agentProviders.providerExists`), with the request headers `headers` gives | `providers` |
+| `{op: "updateProvider", provider, key?, clearKey?, headers?}` | replaces the provider's `name`, `baseUrl`, `protocol`, `keyVariable` and, when given, `enabled`; a `key` replaces its key, `clearKey: true` removes it, neither keeps it; `headers` replaces its whole list of request headers, none keeps them | `providers` |
 | `{op: "removeProvider", id}` | removes the provider | `providers` |
 | `{op: "setProviderEnabled", id, enabled}` | turns the provider on or off (`agentProviders.noEnabledState` when its `enabled` was not reported) | `providers` |
 | `{op: "setModel", model, effort?, speed?}` | sets the model the CLI uses; `effort` and `speed` set the reasoning effort and speed with it, for an agent that also declares `setEffort` and `setSpeed` (`agentProviders.unsupportedOperation` otherwise) | `model` |
@@ -5184,8 +6358,10 @@ change (see [Listed models](#listed-models)); `apply` refuses it as
 `agentProviders.invalidChange`.
 
 `provider` in a change is `{id, name, baseUrl?, protocol?, keyVariable?,
-enabled?, model?}`; the provider's header and query parameter names stay as
-the plugin keeps them. With `listKeptBy: "lithe"` it is `{id, name,
+enabled?, model?}`; the provider's query parameters, and its headers when
+the change has no `headers`, stay as the plugin keeps them. `headers` is
+only for an agent that declares `editsHeaders` (see
+[Request headers](#request-headers)). With `listKeptBy: "lithe"` it is `{id, name,
 baseUrl, protocol?, model?}`: `baseUrl` is required, `model` is the model
 to use with the provider, and `keyVariable` and `enabled` are refused;
 elsewhere `model` is refused.
@@ -5205,7 +6381,10 @@ whether there is one. Core checks, in this order:
    `baseUrl` that is not an allowed endpoint is
    `agentProviders.invalidEndpoint`; a `key` that breaks the rule above is
    `agentProviders.invalidKey`; `key` with `clearKey: true` is
-   `agentProviders.invalidChange`.
+   `agentProviders.invalidChange`. `headers` from an agent that does not
+   declare `editsHeaders` is `agentProviders.unsupportedOperation`, and
+   headers that break the rules of [Request headers](#request-headers) are
+   `agentProviders.invalidHeaders`.
 3. Core calls `read`. `updateProvider`, `removeProvider`,
    `setProviderEnabled` and `setProvider` name a provider the agent has
    (`agentProviders.unknownProvider`); the first three refuse a `builtIn`
@@ -5214,16 +6393,21 @@ whether there is one. Core checks, in this order:
    `source.layer` is `environment` (`agentProviders.overridden`): the file
    would change and the CLI would still use the variable. `setModel`,
    `setEffort` and `setSpeed` follow the plugin's list of models (see
-   [Listed models](#listed-models)). With `listKeptBy: "lithe"`, the
+   [Listed models](#listed-models)). A header without a value names a
+   header the provider has (`agentProviders.unknownHeader`; a new provider
+   has none). With `listKeptBy: "lithe"`, the
    provider changes check the saved list instead, as
    [Providers Lithe keeps](#providers-lithe-keeps) describes.
 4. The snapshot's `targets` names the file for the change
    (`agentProviders.noTarget`). The file changes through a staged copy
    exactly like a server or hook: Core calls `edit` on the copy, reads the
-   copy back with `read`, and the change must show there
+   copy back with `read` (or, when `edit` reports no change, a fresh copy of
+   the file), and the change must show there
    (`agentProviders.editNotApplied`; a `key` shows as `keySet: true`,
    `clearKey` as `keySet: false`, an effort or speed as `effort` or `speed`
-   in use); the file is replaced only if it still
+   in use, `headers` as the same header names, case ignored, each header
+   given a value with `valueSet: true` when the plugin reports `headers`);
+   the file is replaced only if it still
    holds the bytes Core copied (`agentLibrary.fileChanged`), with the same
    `agentLibrary.brokenLink`, `agentLibrary.fileTooLarge`,
    `agentLibrary.unreadable` and `agentLibrary.writeFailed` refusals.
@@ -5231,7 +6415,19 @@ whether there is one. Core checks, in this order:
    ([Backups and restore](#backups-and-restore)); when it cannot, the file
    is not changed (`agentProviders.backupFailed`).
 
-`apply` answers `changed: false` when the file already held the change.
+`apply` answers `changed: false` when the file already held the change,
+which the read of the file confirms.
+When Core replaced an effort or speed along with a model (see
+[Listed models](#listed-models)), the answer also has
+`replaced: {effort?, speed?}`, each `{from, to}`: the ID in use before and
+the new model's default Core wrote in its place, as the CLI writes them
+(their names are in `efforts` and `speeds`). Without a replacement there is
+no `replaced`. The host tells the user what changed with the model from
+it, without working it out itself.
+
+```json
+{"changed": true, "replaced": {"effort": {"from": "high", "to": "low"}}}
+```
 
 ##### Listed models
 
@@ -5249,12 +6445,34 @@ offer in `efforts` or `speeds` is `agentProviders.unknownEffort` or
 the change, the effort and speed the change sets must be ones that model
 takes; a model that lists no efforts (or speeds) takes none, and Core
 refuses a `setEffort` (or `setSpeed`) for it. A `setModel` must also leave
-an effort and speed the new model takes: the current ones it keeps are
-checked against the new model too, except a value whose `source.layer` is
-`default`, which follows the model, and a kind the new model lists none
-of. Every one of these refusals is `agentProviders.unsupportedCombination`
-and happens before the plugin is called; to change both, a `setModel`
-carries the `effort` or `speed` the new model takes.
+an effort and speed the new model takes, so Core checks the ones it keeps
+against the new model too:
+
+- **Replaced with the new model's default.** When the change leaves out
+  `effort` (or `speed`) and the one in use is not among those the new
+  model lists, Core puts the new model's `defaultEffort` (or
+  `defaultSpeed`) in its place, in the same change: the plugin's `edit`
+  receives `{op: "setModel", model, effort}` exactly as if the host had
+  sent the effort, the re-read copy must show it, and the answer lists it
+  in `replaced` (see above). Core does so only when the agent declares
+  `setEffort` (or `setSpeed`), the plugin lists the new model with levels
+  of that kind and a default among them, and the value in use comes from
+  neither the `default` nor the `environment` layer.
+- **Not checked.** A value whose `source.layer` is `default` follows the
+  model: Core writes nothing for it, and the CLI uses the new model's own
+  default. Nor is a kind the new model lists none of: the model takes
+  none, and the value in use stays as it is.
+- **Refused.** A kept value the new model does not take and Core cannot
+  replace: one an environment variable sets (writing the file would not
+  change what the CLI uses), one of a kind whose change (`setEffort` or
+  `setSpeed`) the agent does not declare, or one the new model names no
+  default for.
+- **As given.** An `effort` or `speed` the change gives is used as given
+  and never replaced; one the new model does not take is refused.
+
+Every refusal of a combination, above and in these points, is
+`agentProviders.unsupportedCombination` and happens before the plugin is
+called.
 
 **Showing.** Core keeps, for each agent, the listed models the user hid in
 Lithe's pickers, in `models.json` in the library directory (owner-only,
@@ -5297,10 +6515,15 @@ whose origin is the user, takes the same shape back: `hidden` is required
 others optional. Core reads the agent and turns each of `model`, `effort`
 and `speed` that differs from the one in use into changes: one `setModel`
 carrying the effort and speed that change with it, or else a `setEffort`
-and a `setSpeed`. It checks every change as `apply` would before making the
-first, so a refused one changes nothing; then it makes them, replaces the
-hidden records with `hidden` and has the CLI's menu follow as above. It
-answers `{changed}`. A value left out stays as it is. A malformed
+and a `setSpeed`. An `effort` or `speed` the settings give is the user's
+even when it is the one in use and so no change carries it: Core never
+replaces it with the new model's default, and refuses a new model that
+does not take it. One the settings leave out stays as it is, except that a
+`setModel` replaces it with the new model's default as `apply` does. Core
+checks every change as `apply` would before making the first, so a refused
+one changes nothing; then it makes them, replaces the hidden records with
+`hidden` and has the CLI's menu follow as above. It answers
+`{changed, replaced?}`, `replaced` as `apply` gives it. A malformed
 `settings` is `agentProviders.invalidChange`, and a payload without
 `hidden` is `agents.invalidPayload`.
 
@@ -5352,7 +6575,175 @@ ID.
   built-in provider has no `provider`: the plugin removes the endpoint and
   key it wrote, and nothing else. `removeProvider` deletes the key the
   plugin keeps. A plugin that stores a key and changes no file answers
-  `changed: false`.
+  `changed: false`; for a provider not in use the configuration has nothing
+  to show, so Core looks for no change there.
+
+##### Provider presets
+
+A plugin may list `presets` in its `read` answer: the providers its CLI can
+reach that the plugin knows, for the host to offer when the user adds a
+provider. Core keeps no preset and no address of its own: without a list
+from the plugin, `presets` is empty and the host offers only a provider the
+user describes.
+
+A preset is `{id, name, description?, kind?, baseUrl?, protocol?, model?,
+keyVariable?, keyOptional?, headerNames?, keysUrl?}`; at most 128, IDs
+unique:
+
+- `id` follows the provider ID rule; the host offers it as the new
+  provider's `id`, which the user may change. `name` follows the display
+  name rule and `description`, one line about the provider, is at most 1024
+  characters without NUL.
+- `kind` is `vendor` (the models' own maker), `relay` (a service that
+  resells the models of many makers) or `local` (a server on the user's
+  machine); the host may group presets by it.
+- `baseUrl` follows the endpoint rule; a preset without one is a provider
+  reached at the user's own address, which the host asks for.
+- `protocol` is the wire protocol as the CLI names it, and `model` the
+  model to use with the provider.
+- `keyVariable` is where the CLI reads the key from, by the environment
+  variable name rule. With `listKeptBy: "lithe"` a provider names none, so
+  a preset that names one is refused.
+- `keyOptional: true` marks a provider that takes no key or an optional
+  one, such as a local server.
+- `headerNames` are at most 16 optional request headers the vendor
+  documents, by the rules of [Request headers](#request-headers), unique
+  ignoring ASCII case; the user types their values.
+- `keysUrl` is the page where the user makes a key, by the endpoint rule;
+  the host opens it in the browser only on the user's click.
+
+A preset that breaks a rule makes the answer `agentProviders.invalidSnapshot`.
+
+The host adds a provider from a preset with an ordinary `addProvider`: the
+preset's `id`, `name`, `baseUrl`, `protocol` and `keyVariable` (with
+`listKeptBy: "lithe"`, `model` too) as the user confirmed them, the `key`
+the user typed and, for an agent that declares `editsHeaders`, the headers
+the user filled in. Core records no link between a provider and a preset;
+the change follows every rule of `apply`. Elsewhere the host may set the
+preset's `model` with `setModel` once the provider is in use.
+
+##### Request headers
+
+Some providers take request headers besides the key, such as an
+organization or a project. A plugin reports a provider's headers in its
+`read` answer either as `headerNames`, names only, or as `headers`: at most
+64 `{name, valueSet?, variable?}`, where `valueSet` (default `false`) is
+whether the configuration holds a value for the header and `variable`
+names the environment variable the CLI reads the value from. A provider
+has one of the two fields, never both. A header value is never reported:
+like a key it is write-only.
+
+A plugin whose `edit` saves headers declares `editsHeaders: true` (only
+with `listKeptBy: "cli"`: Lithe keeps no header values for a provider it
+saves). Then `addProvider` and `updateProvider` may carry `headers`, the
+provider's whole list of headers after the change, each `{name, value?}`,
+the shape the library takes for an MCP server's variables:
+
+- a header with `value` takes it;
+- a header without `value` keeps the value the provider has for that name,
+  ASCII case ignored (`agentProviders.unknownHeader` when it has none; a new
+  provider has none);
+- a header left out is removed, and `headers: []` removes them all; a
+  change without `headers` keeps them all.
+
+A `valueSet` in a header is accepted and ignored, so the host can send back
+what it read. Headers are at most 64, each name follows the header name
+rule, is unique ignoring ASCII case and is none of the headers an HTTP
+client sets itself (`Host`, `Connection`, `Content-Length`,
+`Transfer-Encoding`, `Proxy-Authorization`, `Proxy-Connection`, `Upgrade`,
+`Trailer`, `TE`), and each value is 1–8192 bytes without a control
+character or line break; other headers are `agentProviders.invalidHeaders`.
+The same names, case ignored, are refused in a snapshot's `headers`,
+`headerNames` and a preset's `headerNames`.
+
+Core hands header values in memory to the plugin's `edit` and `probe` and
+nowhere else: no answer, refusal, log, event or debug output carries one.
+The re-read copy must show the headers: the same names, case ignored, and,
+from a plugin that reports `headers`, `valueSet: true` for each header the
+change gave a value (`agentProviders.editNotApplied`).
+
+##### Probes
+
+When the user asks, Lithe reaches a provider over the network through the
+agent's plugin: it lists the models the provider serves
+(`agentProviders.fetchModels`) or sends it the smallest request of its
+protocol to test the endpoint, key and model
+(`agentProviders.testConnection`). The plugin's `probe` function makes the
+request, not Core: the key is in the CLI's configuration or the plugin's
+own credentials and Core never reads it back, and only the plugin knows the
+wire protocol, its paths, how the key is sent and what the answer looks
+like. Nothing probes in the background, on a timer or when a view opens:
+each probe is one request the user started, and a probe changes nothing.
+
+Both commands take `{agent, provider, key?, headers?}`:
+
+- `provider` is `{id?, baseUrl?, protocol?, keyVariable?, model?}`: a
+  provider the agent has, by `id`, with any field the user changed, or a
+  provider the user is adding, by its fields and the `id` it will have.
+  Core fills each field left out from the provider the agent has: with
+  `listKeptBy: "lithe"` a saved provider of that `id` first, then one the
+  configuration holds. `model` is the model a connection test asks for.
+- `key` is a key the user typed, by the rule of a change's `key`; without
+  it the plugin uses the key it finds for the provider.
+- `headers` replace the provider's headers for this request, by the rules
+  of [Request headers](#request-headers): a header without a value takes
+  the provider's value. Without `headers` the plugin sends the provider's
+  own.
+
+Core checks, in this order, and calls the plugin only when every check
+passes:
+
+1. The request's origin is the user (`agentLibrary.userActionRequired`);
+   the payload has exactly these fields (`agents.invalidPayload`, whose
+   message quotes nothing of the payload); the agent declares
+   `configuration` and its plugin is granted (`agentLibrary.unknownAgent`,
+   `agentLibrary.notGranted`).
+2. The agent declares `providers` (`agentProviders.notDeclared`), a `probe`
+   function and this probe in `probes` (`agentProviders.unsupportedProbe`).
+3. Each field follows the snapshot rules (`agentProviders.invalidProbe`);
+   a `baseUrl` that is not an allowed endpoint is
+   `agentProviders.invalidEndpoint`, a bad `key`
+   `agentProviders.invalidKey`, bad headers `agentProviders.invalidHeaders`.
+4. Core reads the agent, with that read's own refusals. An `id` the agent
+   does not have, without a `baseUrl`, is `agentProviders.unknownProvider`;
+   a provider left without an endpoint is `agentProviders.noEndpoint`; a
+   header without a value the provider does not have is
+   `agentProviders.unknownHeader`.
+5. Core calls `probe` and waits at most 30 seconds. A failed call is
+   `agentProviders.probeFailed`, and an answer that breaks the rules of
+   [Provider functions](#provider-functions) is
+   `agentProviders.invalidProbeAnswer`.
+
+The answer is the plugin's `result` and, for `fetchModels` that went `ok`,
+its `models`:
+
+```json
+{
+  "agent": "dev.example.agents/alpha",
+  "result": {"category": "ok", "status": 200, "durationMs": 182},
+  "models": [{"id": "model-a", "name": "Model A", "contextWindow": 400000}, {"id": "model-b"}]
+}
+```
+
+```json
+{
+  "agent": "dev.example.agents/alpha",
+  "result": {"category": "unauthorized", "status": 401, "code": "invalid_api_key", "durationMs": 95, "model": "model-b"}
+}
+```
+
+A failed connection is a `result`, not a refusal. `result` carries no text:
+the host shows a message of its own for each `category`, with `status`,
+`code` and `durationMs`, so no server message, which may quote a key,
+reaches the host. Core keeps no fetched model; they are not the agent's
+listed `models`, and where the plugin lists models, a `setModel` takes only
+those it lists (see [Listed models](#listed-models)).
+
+Core logs `agent.providers.probe_finished` with the plugin, agent, probe,
+category, status, number of models, whether the request carried fields of
+its own, and the duration, and `agent.providers.probe_failed` with the
+refusal code and the call's failure code; never an endpoint, model, header
+or key.
 
 ##### Provider functions
 
@@ -5364,12 +6755,14 @@ configuration `read`, and answers within 10 seconds exactly:
 - `model?`: `{id, source?}`, the model in use;
 - `provider?`: `{id, name?, source?}`, the provider in use;
 - `providers`: at most 64 `{id, name, baseUrl?, protocol?, keyVariable?,
-  keySet?, model?, headerNames?, queryParameterNames?, enabled?, builtIn?,
-  source?}`, IDs unique. `keyVariable` is the environment variable the key
+  keySet?, model?, headerNames?, headers?, queryParameterNames?, enabled?,
+  builtIn?, source?}`, IDs unique. `keyVariable` is the environment variable the key
   is read from; `keySet` (default `false`) is whether the configuration
   holds a key value for the provider, the value itself never reported;
   `model` is the model the configuration pairs with the provider;
-  `headerNames` and `queryParameterNames` are at most 64 names each.
+  `headerNames` and `queryParameterNames` are at most 64 names each;
+  `headers` is at most 64 `{name, valueSet?, variable?}` in place of
+  `headerNames` (see [Request headers](#request-headers)).
   `enabled` is left out when the CLI has no on/off switch; `builtIn` marks a
   provider built into the CLI, which is shown and never changed;
 - `profiles`: at most 64 `{name, model?, provider?, source?}`, names unique;
@@ -5393,6 +6786,8 @@ configuration `read`, and answers within 10 seconds exactly:
 - `speeds`: at most 16 `{id, name?}`, the speeds the CLI offers, such as
   a normal speed and a fast mode, IDs unique;
 - `effort?` and `speed?`: `{id, source?}`, the effort and speed in use;
+- `presets?`: at most 128 providers the user can add (see
+  [Provider presets](#provider-presets));
 - `modelMenu?`: the IDs of the listed models the CLI's own model menu
   shows now, each once. A plugin that declares `setModelMenu` reports it,
   every listed model when the CLI's configuration keeps no menu of its
@@ -5438,8 +6833,11 @@ an unknown field, is `agentProviders.invalidSnapshot`; a failed call is
   [`lithe/host/credentials`](#host-services) are its own, not the CLI's.
 
 `providers.edit` receives `{agentID, file: {id, staging, exists}, change}`
-with `change` as the host gave it, changes only the file at `staging` in the
-CLI's own format, keeping everything else it holds, and answers
+with `change` as the host gave it, except that a `setModel` may also carry
+the new model's default effort or speed, which Core put in place of one
+the new model does not take (see [Listed models](#listed-models)). It
+changes only the file at `staging` in the CLI's own format, keeping
+everything else it holds, and answers
 `{format: "litheAgentProvidersEdit", version: 0, changed}` within 10
 seconds. Any other answer is `agentProviders.invalidEdit`; a failed call is
 `agentProviders.editFailed`. A provider `edit` adds is enabled unless
@@ -5453,7 +6851,83 @@ a key in its answer, an error message or a log. `setModel` writes the
 `effort` and `speed` it carries with the model; `setModelMenu` makes the
 CLI's own model menu show exactly `models`, which the plugin may write as
 the CLI's allow list, as a list of hidden models, or by removing the CLI's
-restriction when `models` holds every listed model.
+restriction when `models` holds every listed model. With `editsHeaders`,
+`headers` in `change` is the provider's whole list of headers: the plugin
+writes each header with a `value`, keeps the value it has for a header
+without one (matching the name with ASCII case ignored), and removes the
+headers left out; a change without `headers` keeps them all.
+
+The `probe` function receives `{agentID, files, probe, provider, existing,
+timeoutMilliseconds, maximumResponseBytes, key?, headers?}`:
+
+- `probe` is `fetchModels` or `testConnection`;
+- `provider` is `{id?, baseUrl, protocol?, keyVariable?, model?}`, the
+  host's request with the fields Core filled in, and `existing` whether the
+  agent has a provider of that `id`;
+- `key` and `headers` are as the user gave them. Without `key` the plugin
+  finds the key as the CLI would: the provider's key in the configuration,
+  its `keyVariable` in the environment the CLI runs with, or, with
+  `listKeptBy: "lithe"`, the key it keeps in its credentials for `id`.
+  Without `headers` it sends the provider's own; a header without a value
+  takes the provider's value;
+- `timeoutMilliseconds` (20000) is its budget for the whole exchange:
+  resolving the name, connecting, TLS, sending and reading the answer;
+  `maximumResponseBytes` (8 MiB for `fetchModels`, 64 KiB for
+  `testConnection`) is the most of an answer body it reads.
+
+The plugin makes the requests the probe needs with its own HTTP client, as
+the CLI would make them, and:
+
+- reaches only the scheme, host and port of `baseUrl`, and follows no
+  redirect: a 3xx answer is `redirected`;
+- uses the proxy and certificates the CLI would use;
+- sends the key and headers as the CLI does, and nothing else of the
+  user's;
+- for `testConnection`, sends the smallest request the protocol takes to
+  `model`, or to the provider's model without one, such as a single output
+  token; a request that costs nothing is better where the protocol has one;
+- sends nothing when the provider needs a key and there is none (`noKey`)
+  or the protocol has no such request (`unsupported`);
+- never puts a key, a header value or a server's message in its answer, an
+  error message or a log.
+
+It answers within 30 seconds exactly `{format: "litheAgentProvidersProbe",
+version: 0, result, models?}`:
+
+- `result` is `{category, status?, code?, durationMs, model?}`. `status` is
+  the HTTP status of the provider's answer, which the category requires or
+  refuses as the table below says; `code` is the provider's own error code
+  from its answer, such as `invalid_api_key`, by the `protocol` rule and
+  only with a `status` of 400 or more; `durationMs` is the milliseconds from
+  sending the request to the answer or the failure, 0 when nothing was
+  sent, at most 30000; `model` is the model a `testConnection` asked for,
+  by the model rule, and refused for `fetchModels`.
+- `models` is there exactly when a `fetchModels` went `ok`: at most 2048
+  `{id, name?, contextWindow?}`, IDs unique; `id` is the model as the
+  provider names it in a request and `name` a display name, both by the
+  model rule; `contextWindow` is 1–1000000000.
+
+| `category` | `status` | Meaning |
+| --- | --- | --- |
+| `ok` | 2xx | The provider answered as its protocol does. |
+| `unauthorized` | 401 or 403 | The key was refused or has no access. |
+| `notFound` | 404 | Nothing at that address, usually a wrong endpoint. |
+| `rateLimited` | 429 | The provider asks to wait. |
+| `requestRejected` | another 4xx | The provider refused the request, such as a model it does not serve. |
+| `serverError` | 5xx | The provider failed. |
+| `redirected` | 3xx | The endpoint redirects, which the plugin does not follow. |
+| `invalidResponse` | 2xx | The answer is not what the protocol answers. |
+| `responseTooLarge` | any, or none | The answer was larger than `maximumResponseBytes`. |
+| `timeout` | none | No whole answer within `timeoutMilliseconds`. |
+| `dnsFailed` | none | The endpoint's host name did not resolve. |
+| `connectFailed` | none | No connection could be made, directly or through a proxy. |
+| `tlsFailed` | none | The TLS handshake or the certificate check failed. |
+| `noKey` | none | The provider needs a key and there is none; nothing was sent. |
+| `unsupported` | none | The plugin cannot make this probe for this provider; nothing was sent. |
+
+Any other answer, including one with an unknown field, is
+`agentProviders.invalidProbeAnswer`; a failed call is
+`agentProviders.probeFailed`.
 
 #### Backups and restore
 
@@ -5463,14 +6937,30 @@ directories `0700`, files `0600`. Every replacement is backed up, whichever
 command makes it:
 
 - a declared file `agentProviders.apply` changes;
-- a declared file `agentLibrary.apply` changes for an MCP server or hook;
+- a declared file `agentLibrary.apply` changes for an MCP server, hook or
+  environment variable;
+- a document file an `agentLibrary.apply` `put` writes or a `remove`
+  removes: its backup ID is the category and the file's name, so a restore
+  puts a removed file back, creating its directory again if it is gone,
+  and removes a file a `put` created;
+- a declared file `agentPlans.apply` changes, through the same changes;
 - the instruction file an `agentLibrary.apply` write or import, or the
   writes after an `agentLibrary.save`, change, the write over an `edited`
   block that `replace: true` allows included.
 
 Linking or unlinking a skill replaces and removes nothing of the agent's
 own, so it keeps nothing. When the backup cannot be kept, the file is not
-changed, and either command refuses with `agentProviders.backupFailed`.
+changed, and the command refuses in its own domain: an `agentLibrary.*`
+command with `agentLibrary.backupFailed`, an `agentProviders.*` command
+with `agentProviders.backupFailed`.
+
+A library skill's `SKILL.md` that `agentLibrary.writeSkill` replaces is
+backed up the same way, under the digest of the skill's own key, which no
+agent key can have: one baseline and the newest 20 earlier contents. The
+directory an `agentLibrary.reinstallSkill` replaces moves to `replaced/`
+there, in place of the one an earlier reinstall left. No restore command
+reads them; they stay in the library directory for the user, and go when
+`agentLibrary.removeSkill` removes the skill.
 
 For each file Core keeps one baseline: the file as it was before Lithe's
 first change since the last restore, or that it did not exist. A file has
@@ -5529,18 +7019,208 @@ only what `agentProviders.apply` replaces, gives `agentLibrary.read` no
 `providers` with `agentProviders.notDeclared`; a host that sees no `backup`
 in `agentLibrary.read` offers no restore there.
 
+#### Plans
+
+A plan keeps, under a name, each agent's model and its library switches,
+and applies them back in one step. Plans are Lithe's own data: no plugin
+declares, reads or changes them, and an agent is in a plan through its
+`configuration` alone. There is no plan until the user captures one.
+
+| Command | Payload | Result |
+| --- | --- | --- |
+| `agentPlans.list` | `{}` | `{revision, plans}` |
+| `agentPlans.capture` | `{revision, name, icon?}` or `{revision, plan}` | `{revision, plan, skipped}` |
+| `agentPlans.update` | `{revision, plan, name, icon?}` | `{revision, plans}` |
+| `agentPlans.delete` | `{revision, plan}` | `{revision, plans}` |
+| `agentPlans.preview` | `{plan}` | `{plan, token, inUse, agents, library}` |
+| `agentPlans.apply` | `{plan, token}` | `{plan, agents, library, instructions}` |
+| `agentPlans.current` | `{}` | `{revision, inUse, unread}` |
+
+- Plans are kept in `plans.json` in the library directory, owner-only, for
+  as long as the directory. `revision` is the SHA-256 of the file in
+  lowercase hex, or `empty` before the first capture. `capture`, `update`
+  and `delete` change the plans only while the file is still at `revision`
+  (`agentPlans.revisionChanged`). A `plans.json` Core cannot read as plans
+  is `agentPlans.invalidPlansFile`; Core never rewrites it on its own.
+  Plans that would make the file larger than the 8 MiB Core reads are
+  refused unwritten (`agentLibrary.fileTooLarge`).
+- `capture`, `update`, `delete` and `apply` run only for a request whose
+  origin is the user (`agentLibrary.userActionRequired`).
+- `plan` is a plan's `id`, `plan-` and 16 lowercase hex digits Core chose
+  (`agentPlans.unknownPlan`). `name` is 1–128 characters without leading or
+  trailing spaces or control characters (`agentPlans.invalidName`), unique
+  among the plans (`agentPlans.nameExists`); `icon` is 1–64 such characters
+  the host chose to draw the plan with, opaque to Core
+  (`agentPlans.invalidIcon`). A `name` or `icon` that follows these rules
+  but looks like a key is refused with a code of its own
+  (`agentPlans.secretLikeName`, `agentPlans.secretLikeIcon`). Core keeps at
+  most 64 plans (`agentPlans.tooManyPlans`).
+
+A plan is `{id, name, icon?, createdAtMs, capturedAtMs, agents,
+instructionSets?, withheld?}`. `agents` maps each agent key to what the plan keeps of
+that agent; `instructionSets` maps an instruction set's `id` to `{on,
+agents?}`, its switch as `library.instructions.sets` holds it. **A field the
+plan leaves out, or an empty map, is something applying the plan leaves as
+it is.** `hiddenModels: []` is a value: Lithe's pickers hide no model.
+
+| Field | Kept when |
+| --- | --- |
+| `profile`, `provider`, `model`, `effort`, `speed` | The plugin declares `setProfile`, `setProvider`, `setModel`, `setEffort` or `setSpeed`, and the value in use has no `source` or comes from the `user` layer. A value of the `default` or `profile` layer follows the CLI's default or the profile and is not kept: no change removes a setting, so applying could not put it back. One of the `environment` layer is not kept, and is reported (`agentProviders.overridden`). `provider` is the ID `setProvider` takes: with `listKeptBy: "lithe"`, the saved provider in use. |
+| `hiddenModels` | The plugin lists models: every record of the agent's hidden models, as `readModelSettings` gives `hidden`. |
+| `mcpServers`, `hooks` | The plugin declares `read` and `edit` and names a file for servers or hooks: each library server by name and each library hook by `id`, `true` when it is `on` and `false` when it is `off`. A hook for an event the agent does not run is left out; a server in `conflict` is left out and reported (`agentPlans.ownItem`). |
+| `skills` | The agent declares `skills`: each library skill by name, `true` when `on` and `false` when `off`; one in `conflict` is left out and reported (`agentPlans.ownItem`). |
+| `instructions` | The agent declares `instructions`: whether it follows the library. |
+
+`instructionSets` is kept when an agent of the plan has `instructions`. A
+plan keeps no text: no set's text, agent's extra text, server command or
+hook command. Before it keeps a value, Core runs it through the shared
+redaction rules; a value they would change, such as `sk-…`, is left out and
+reported by its kind alone (`agentPlans.secretLike`).
+
+A `plans.json` that follows the rules above but holds such a value, put
+there outside Lithe or kept before the redaction rules changed, is still
+read. Core sets each such value aside in memory, as if the plan did not keep
+it; the rest of the plan and the other plans stay usable:
+
+- What was set aside is never previewed, applied or compared by `current`.
+- The plan answers it in `withheld`: `{agent?, item, key?, reason}` for each,
+  `reason` being `agentPlans.secretLike`. `item` is `name`, `icon`, `agent`
+  (an agent key that looks like a key), or one of the items `preview`
+  names other than `instructions`. `agent` and `key` are left out where
+  they would look like a key themselves. The host asks the user to capture
+  the plan again.
+- `hiddenModels` with one such ID is set aside whole, since without that ID
+  the list would show the model; so is an instruction set's switch with one
+  such agent, since without it the set could reach every agent. A name set
+  aside becomes the plan's `id`, unique among the names, since a plan
+  always has one.
+- `list`, `preview`, `apply` and `current` never write `plans.json`, so
+  setting values aside changes no file. The next `capture`, `update` or
+  `delete` writes the
+  file without what was set aside, and keeps the `withheld` records: a
+  `capture` into the plan drops all but those of `name` and `icon`, and an
+  `update` drops those two.
+
+`capture` reads every agent that declares `configuration`, as
+`agentLibrary.read` and `agentProviders.read` do, and keeps each agent it
+has something of. `{revision, name, icon?}` makes a new plan;
+`{revision, plan}` captures into an existing one, keeping its `name`,
+`icon` and `createdAtMs`; any other payload is `agents.invalidPayload`.
+`skipped` lists what was left out: `{agent, reason}` for an agent whose
+plugin is not granted (`agentLibrary.notGranted`) or whose read failed (the
+read's refusal code), and `{agent?, item, key?, reason}` for an item. A
+capture with nothing to keep is `agentPlans.nothingToCapture`. A plan
+covers at most 256 agents and, for each, no more servers, hooks, skills
+or hidden models than the library and the model settings keep; a capture
+past one of these limits is `agentPlans.planTooLarge`, its message naming
+the field, and writes nothing. `update` replaces `name` and `icon`, no
+`icon` removing it, and keeps what the plan holds.
+
+`preview` reads each agent of the plan once and compares. `agents` has one
+entry per agent of the plan, in key order: `{agent, displayName?, icon?,
+state, reason?, changes?, skipped?}`.
+
+- `state` is `changes` or `unchanged`; `skipped`, with `reason`, for an
+  agent that is not installed (`agentLibrary.unknownAgent`) or whose plugin
+  is not granted (`agentLibrary.notGranted`); `unreadable`, with the read's
+  refusal code, when reading it failed.
+- `changes`: `{item, key?, from, to}` for each item applying would change.
+  `item` is `profile`, `provider`, `model`, `effort`, `speed`, `modelShown`
+  (`key` a model ID; `from` and `to` whether pickers show it), `mcpServer`,
+  `hook`, `skill` (`key` the name or `id`; `from` and `to` on or off) or
+  `instructions` (whether the agent follows the library). `from` is `null`
+  when nothing is in use.
+- `skipped`: `{item, key?, reason}` for what the plan keeps but applying
+  leaves alone: an item the library no longer has
+  (`agentLibrary.unknownItem`), one in `conflict` (`agentPlans.ownItem`), a
+  value an environment variable sets (`agentProviders.overridden`), a
+  change the plugin no longer declares (`agentProviders.unsupportedOperation`,
+  `agentProviders.notDeclared`), or a kind of item the agent no longer
+  keeps (`agentLibrary.notEditable`, `agentLibrary.noTarget`,
+  `agentLibrary.unsupportedEvent`, `agentLibrary.noSkills`,
+  `agentLibrary.noInstructions`).
+
+`library` is `{changes, skipped}` for `instructionSets`, with `item`
+`instructionSet`, `key` the set's `id`, and `from` and `to` its `{on,
+agents?}`. A library item added after the capture is in no plan and is
+never touched. `inUse` is what `current` says of the plan. `token` is the
+SHA-256 of the plan's `id`, `capturedAtMs`, `agents` and `library`.
+
+`apply` reads and compares again and refuses, changing nothing, when the
+`token` differs (`agentPlans.stateChanged`); the host then previews again.
+Otherwise it makes the changes through the commands that already make
+them, one agent after another, one failure never stopping the others:
+
+1. `setProfile`, then `setProvider`, as `agentProviders.apply` makes them;
+2. `model`, `effort` and `speed` as one `applyModelSettings` group without
+   `hidden`: every change is checked before the first is made, and a value
+   the plan gives is never replaced with the new model's default;
+3. `hiddenModels` as an `applyModelSettings` group of `hidden` alone;
+4. MCP servers, hooks and skills as `agentLibrary.apply` `put`, `remove`,
+   `link` and `unlink` make them: through the plugin's staged copy, backed
+   up first (see [Backups and restore](#backups-and-restore)), never over an
+   item of the agent's own;
+5. last, in one library save, whether each agent follows the library and
+   each set's switch; the rest of the library stays as it is now. Core then
+   brings the instruction block of every agent that follows the library up
+   to date, as after a `save`.
+
+`agents` has one entry per agent of the plan: `{agent, result, reason?,
+items?}`. `result` is `applied` (something changed and nothing failed),
+`partial` (something changed and something failed), `failed` (nothing
+changed and something failed, or the agent could not be read, with
+`reason`), `unchanged`, or `skipped` with `reason` as in `preview`. `items`
+has `{item, key?, result, reason?, replaced?}` for each change and each
+skipped item: `result` is `changed`, `unchanged`, `failed` with the refusal
+code, or `skipped` with the reason `preview` gave; `replaced`, on `model`,
+is what `applyModelSettings` replaced. `library` has the same for each
+`instructionSet`, and `instructions` is the sync's `{agent, result,
+reason?}` as `save` answers it.
+
+`current` compares every plan, reading each agent once. `inUse` has the
+`id` of each plan in use: at least one item of an agent compared, nothing
+to change, and every agent of the plan read, an agent that is not
+installed or not granted aside. Skipped items are not compared. `unread` lists `{agent,
+reason}` for each agent whose read failed; no plan that covers it is in
+use.
+
+```json
+{
+  "id": "plan-3f1c0a9e5b7d2c4a",
+  "name": "Focus",
+  "icon": "bolt",
+  "createdAtMs": 1764806400000,
+  "capturedAtMs": 1764810000000,
+  "agents": {
+    "dev.example.agents/alpha": {
+      "profile": "work", "model": "model-a", "effort": "low",
+      "hiddenModels": ["model-b"],
+      "mcpServers": {"docs": true}, "hooks": {"check-on-stop": false},
+      "skills": {"review": true}, "instructions": true
+    }
+  },
+  "instructionSets": {"default": {"on": true}}
+}
+```
+
+Plans were added within `agents` 0. No manifest field, backend function,
+host method or notification is new, and a plugin changes nothing for its
+agents to be in a plan.
+
 #### Limits, refusals and logging
 
-- Core reads at most 8 MiB of `library.json`, 16 MiB of a configuration
-  file, 1 MiB of an instruction file (`agentLibrary.fileTooLarge`) and 64
-  KiB of a `SKILL.md`; a larger `SKILL.md` is a skill without a description.
+- Core reads at most 8 MiB of `library.json` or `plans.json`, 16 MiB of a
+  configuration file and 1 MiB of an instruction file or a document file
+  (`agentLibrary.fileTooLarge`), and 64 KiB of a `SKILL.md`; a larger
+  `SKILL.md` is a skill without a description.
   A file Core cannot read is `agentLibrary.unreadable`, one it cannot write
   `agentLibrary.writeFailed`.
 - A request before `agentLibrary.configure` is `agentLibrary.notConfigured`.
   A `save` whose library breaks a rule above, or an `import` that would make
   the library break one, is `agentLibrary.invalidLibrary`, its message
-  naming the field. A backend that is not running is
-  `agentLibrary.backendUnavailable`.
+  naming the field, never a value. A `save` or `import` that would make
+  `library.json` larger than Core reads is `agentLibrary.libraryTooLarge`.
+  A backend that is not running is `agentLibrary.backendUnavailable`.
 - Changes never interleave: Core checks and replaces one file at a time,
   never while waiting for a backend.
 - Core logs plugin and agent IDs, categories, operations, counts, durations
@@ -5548,19 +7228,52 @@ in `agentLibrary.read` offers no restore there.
   logs `agent.library.change_applied` or `agent.library.change_failed`
   (refusal code), an import with the operation `import`; each agent a save
   writes logs `agent.library.change_applied` with the operation `write`,
-  and each it skips or fails to write `agent.library.change_failed`. A file
+  and each it skips or fails to write `agent.library.change_failed`; the
+  category is a token such as `subagents` or `environment`, never a
+  document's or variable's name, a file name, a body or a value. A save
+  logs `agent.library.updated` with how many servers, hooks, instruction
+  sets, subagents, commands, rules and environment variables the library
+  keeps. A file
   the library no longer needs and cannot remove (a write's temporary file,
   a staged copy, a partly imported skill, a backup baseline or history
   entry), or a backup record it cannot put back after a failure, stays
   where it is and logs `agent.library.cleanup_failed` with what it is and
-  the filesystem error category, never its path. Models and providers log `agent.providers.read_finished`,
+  the filesystem error category, never its path; for skills that is a
+  skill copied or made in `staging/` that did not go into the library, a
+  removed skill's backups or source record, or the version a reinstall
+  replaced and could not put back. Skill commands log
+  `agent.library.skill_create_finished` and
+  `agent.library.skill_write_finished` with byte counts,
+  `agent.library.skill_import_finished` and
+  `agent.library.skill_reinstall_finished` with file counts,
+  `agent.library.skill_sources_inspected` with counts and the duration,
+  `agent.library.skill_removed`, and `agent.library.skill_change_failed`
+  with the command and the refusal code; none carries a skill's name,
+  path or text. Models and providers log `agent.providers.read_finished`,
   `agent.providers.read_failed`, `agent.providers.change_applied` and
   `agent.providers.change_failed` with the `op` only. A restore, of any
   agent, logs `agent.providers.restore_applied` (file count, whether
   later changes were discarded and whether the agent stopped following the
   library) or `agent.providers.restore_failed`
-  (refusal code). None of them carries a model, provider, URL, variable
-  name, label, key or backup content.
+  (refusal code). Plans log `agent.plans.updated` (`capture`, `update` or
+  `delete`, with the number of plans and of agents the plan covers),
+  `agent.plans.change_failed` (the command and refusal code),
+  `agent.plans.inspected` (plans compared, agents read and reads failed)
+  and `agent.plans.applied` (agents changed, failed and skipped); each
+  change `apply` makes logs as the command it reuses, `applyModelSettings`
+  for a group. None of them carries a model, provider, plan name, URL,
+  variable name, label, key or backup content, nor the value of a server's
+  environment variable or header.
+- A server check logs `agent.library.server_check_finished` (`ok` or
+  `unsupported`, with the tool count) or `agent.library.server_check_failed`
+  (result and step), and `agent.library.server_check_cleanup_failed` when
+  its process tree could not all be ended; the list of server processes logs
+  `agent.library.server_process_scan_finished` (count), and ending one
+  `agent.library.server_process_end_finished` (servers and processes) or
+  `agent.library.server_process_end_failed` (refusal code). They name the
+  server by its index in the library's `mcpServers` and carry the
+  transport, result, step, counts and durations, never a name, command,
+  argument, URL, header, process ID, path or value, nor what a server wrote.
 
 ### Privacy and logging
 

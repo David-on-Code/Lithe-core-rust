@@ -227,7 +227,7 @@ fn launch_answer_runs_only_the_agent_tool() {
 
 #[test]
 fn catalog_entry_hides_session_functions() {
-    let entry = catalog_entry("dev.lithe.test.agents", &agent(sample()));
+    let entry = catalog_entry("dev.lithe.test.agents", &agent(sample()), &[]);
     assert_eq!(entry["modes"], json!(["native"]));
     assert_eq!(entry["forms"], json!(["conversation", "terminal"]));
     assert_eq!(entry["readsSessions"], json!(true));
@@ -243,7 +243,7 @@ fn image_types_are_distinct_known_types_and_reach_the_catalog() {
     value["native"]["imageTypes"] = json!(["image/png", "image/webp"]);
     let mut agents = [agent(value.clone())];
     check(&mut agents, true).expect("image types validate");
-    let entry = catalog_entry("dev.lithe.test.agents", &agents[0]);
+    let entry = catalog_entry("dev.lithe.test.agents", &agents[0], &[]);
     assert_eq!(entry["imageTypes"], json!(["image/png", "image/webp"]));
 
     for types in [
@@ -295,10 +295,16 @@ fn accepts_configuration_and_reports_it() {
         BTreeSet::from(["SAMPLE_CONFIG".to_string(), "SAMPLE_HOME".to_string()])
     );
 
-    let entry = catalog_entry("dev.lithe.test.agents", &agents[0]);
+    let entry = catalog_entry("dev.lithe.test.agents", &agents[0], &[]);
     assert_eq!(
         entry["configuration"],
-        json!({ "instructions": true, "skills": true, "files": true, "editable": true })
+        json!({
+            "instructions": true,
+            "skills": true,
+            "files": true,
+            "editable": true,
+            "mcpServers": { "transports": ["stdio", "http", "sse"], "fields": [] }
+        })
     );
     assert!(entry["configuration"].get("read").is_none());
 
@@ -416,7 +422,7 @@ fn accepts_providers_and_reports_their_operations() {
         "operations": ["addProvider", "setModel"]
     })))];
     check(&mut agents, true).expect("providers validate");
-    let entry = catalog_entry("dev.lithe.test.agents", &agents[0]);
+    let entry = catalog_entry("dev.lithe.test.agents", &agents[0], &[]);
     assert_eq!(
         entry["configuration"]["providers"],
         json!({ "operations": ["addProvider", "setModel"] })
@@ -441,7 +447,7 @@ fn accepts_providers_and_reports_their_operations() {
     check(&mut agents, true).expect("providers alone read the files");
     assert!(agents[0].needs_backend());
     assert_eq!(
-        catalog_entry("dev.lithe.test.agents", &agents[0])["configuration"]["providers"],
+        catalog_entry("dev.lithe.test.agents", &agents[0], &[])["configuration"]["providers"],
         json!({ "operations": [] })
     );
 }
@@ -506,6 +512,102 @@ fn providers_are_consistent_with_files_and_operations() {
 
     let unknown = with_providers(json!({ "read": "providers.read", "secrets": true }));
     assert!(serde_json::from_value::<AgentDeclaration>(unknown).is_err());
+}
+
+/// The probe function and the header switch reach the catalog and the
+/// install review without the function ID; both are left out when not
+/// declared, so a review without them reads as before.
+#[test]
+fn accepts_probes_and_headers_and_reports_them() {
+    let mut agents = [agent(with_providers(json!({
+        "read": "configuration.providers.read",
+        "edit": "configuration.providers.edit",
+        "operations": ["addProvider", "updateProvider"],
+        "editsHeaders": true,
+        "probe": "configuration.providers.probe",
+        "probes": ["fetchModels", "testConnection"]
+    })))];
+    check(&mut agents, true).expect("probes and headers validate");
+    let summary = json!({
+        "operations": ["addProvider", "updateProvider"],
+        "probes": ["fetchModels", "testConnection"],
+        "editsHeaders": true
+    });
+    assert_eq!(
+        catalog_entry("dev.lithe.test.agents", &agents[0], &[])["configuration"]["providers"],
+        summary
+    );
+    let programs = programs(&agents[0]);
+    let program = programs
+        .iter()
+        .find(|program| program["kind"] == "agentConfiguration")
+        .expect("configuration is in the install review");
+    assert_eq!(program["providers"], summary);
+
+    // A probe needs no edit function: a read-only agent can still be probed.
+    let mut agents = [agent(with_providers(json!({
+        "read": "providers.read",
+        "probe": "providers.probe",
+        "probes": ["testConnection"]
+    })))];
+    check(&mut agents, true).expect("a probe without edit validates");
+}
+
+#[test]
+fn probes_and_headers_are_consistent_with_their_declaration() {
+    let files = json!([{ "id": "settings", "roots": ["${userHome}/a.json"] }]);
+    let cases: [(&str, Value, &str); 7] = [
+        (
+            "a probe without probes",
+            json!({ "read": "providers.read", "probe": "providers.probe" }),
+            "agents[0].configuration.providers.probes",
+        ),
+        (
+            "probes without a probe",
+            json!({ "read": "providers.read", "probes": ["fetchModels"] }),
+            "agents[0].configuration.providers.probe",
+        ),
+        (
+            "an invalid probe ID",
+            json!({ "read": "providers.read", "probe": "Probe It", "probes": ["fetchModels"] }),
+            "agents[0].configuration.providers.probe",
+        ),
+        (
+            "an unknown probe",
+            json!({ "read": "providers.read", "probe": "providers.probe", "probes": ["ping"] }),
+            "agents[0].configuration.providers.probes[0]",
+        ),
+        (
+            "a repeated probe",
+            json!({
+                "read": "providers.read", "probe": "providers.probe",
+                "probes": ["fetchModels", "fetchModels"]
+            }),
+            "agents[0].configuration.providers.probes[1]",
+        ),
+        (
+            "headers without a change that saves a provider",
+            json!({
+                "read": "providers.read", "edit": "providers.edit",
+                "operations": ["setModel"], "editsHeaders": true
+            }),
+            "agents[0].configuration.providers.editsHeaders",
+        ),
+        (
+            "headers where Lithe keeps the list",
+            json!({
+                "read": "providers.read", "edit": "providers.edit",
+                "operations": ["addProvider", "setProvider"], "listKeptBy": "lithe",
+                "editsHeaders": true
+            }),
+            "agents[0].configuration.providers.editsHeaders",
+        ),
+    ];
+    for (name, providers, field) in cases {
+        let mut value = sample();
+        value["configuration"] = json!({ "files": files, "providers": providers });
+        assert_eq!(rejected_field(value, true), field, "{name}");
+    }
 }
 
 /// `terminal.resumeArguments` names the session once with the only template
@@ -587,4 +689,527 @@ fn resume_arguments_name_the_session_and_reach_the_review() {
             "{why}"
         );
     }
+}
+
+#[test]
+fn mcp_server_support_defaults_to_every_transport_and_no_field() {
+    let mut agents = [agent(configured())];
+    check(&mut agents, true).expect("configuration validates");
+    let configuration = agents[0].configuration.as_ref().unwrap();
+    let support = configuration.mcp_server_support();
+    assert_eq!(support.transports, ["stdio", "http", "sse"]);
+    assert!(support.fields.is_empty());
+    assert_eq!(
+        catalog_entry("dev.lithe.test.agents", &agents[0], &[])["configuration"]["mcpServers"],
+        json!({ "transports": ["stdio", "http", "sse"], "fields": [] })
+    );
+
+    let mut value = configured();
+    value["configuration"]["mcpServers"] = json!({
+        "transports": ["stdio", "http"],
+        "fields": ["environment", "enabled", "callTimeout"]
+    });
+    let mut agents = [agent(value)];
+    check(&mut agents, true).expect("MCP server support validates");
+    let support = agents[0]
+        .configuration
+        .as_ref()
+        .unwrap()
+        .mcp_server_support();
+    assert!(support.takes_transport("http"));
+    assert!(!support.takes_transport("sse"));
+    assert!(support.keeps("enabled"));
+    assert!(!support.keeps("headers"));
+    let programs = programs(&agents[0]);
+    let program = programs
+        .iter()
+        .find(|program| program["kind"] == "agentConfiguration")
+        .expect("configuration is in the install review");
+    assert_eq!(program["mcpServers"]["fields"][0], "environment");
+}
+
+#[test]
+fn mcp_server_support_is_known_distinct_and_read() {
+    let cases: [(&str, Value, &str); 5] = [
+        (
+            "no transport",
+            json!({ "transports": [] }),
+            "agents[0].configuration.mcpServers.transports",
+        ),
+        (
+            "an unknown transport",
+            json!({ "transports": ["websocket"] }),
+            "agents[0].configuration.mcpServers.transports[0]",
+        ),
+        (
+            "a repeated transport",
+            json!({ "transports": ["stdio", "stdio"] }),
+            "agents[0].configuration.mcpServers.transports[1]",
+        ),
+        (
+            "an unknown field",
+            json!({ "fields": ["environment", "secrets"] }),
+            "agents[0].configuration.mcpServers.fields[1]",
+        ),
+        (
+            "a repeated field",
+            json!({ "fields": ["headers", "headers"] }),
+            "agents[0].configuration.mcpServers.fields[1]",
+        ),
+    ];
+    for (name, servers, field) in cases {
+        let mut value = configured();
+        value["configuration"]["mcpServers"] = servers;
+        assert_eq!(rejected_field(value, true), field, "{name}");
+    }
+
+    // Without a read function no server is ever reported or written.
+    let mut value = configured();
+    let configuration = value["configuration"].as_object_mut().unwrap();
+    configuration.remove("files");
+    configuration.remove("read");
+    configuration.remove("edit");
+    configuration.insert("mcpServers".into(), json!({ "fields": ["headers"] }));
+    assert_eq!(
+        rejected_field(value, true),
+        "agents[0].configuration.mcpServers"
+    );
+}
+
+/// `latestVersion` is a backend function: the agent needs the backend and
+/// its activation event, the catalog says the agent checks versions, and the
+/// review lists the function that reaches the network.
+#[test]
+fn latest_version_is_a_reviewed_backend_function() {
+    let terminal_only = json!({
+        "id": "sample",
+        "displayName": "Sample",
+        "tool": "sample-cli",
+        "terminal": { "arguments": [] },
+        "latestVersion": { "function": "sample.latestVersion" }
+    });
+    let mut agents = [agent(terminal_only.clone())];
+    check(&mut agents, true).expect("a latest-version function validates");
+    assert!(agents[0].needs_backend());
+    assert_eq!(
+        catalog_entry("dev.lithe.test.agents", &agents[0], &[])["checksLatestVersion"],
+        json!(true)
+    );
+    assert_eq!(
+        programs(&agents[0])
+            .into_iter()
+            .filter(|program| program["kind"] == "agentLatestVersion")
+            .collect::<Vec<_>>(),
+        vec![json!({
+            "kind": "agentLatestVersion",
+            "agentID": "sample",
+            "tool": "sample-cli",
+            "function": "sample.latestVersion"
+        })]
+    );
+    assert_eq!(rejected_field(terminal_only.clone(), false), "agents[0]");
+
+    let mut misnamed = terminal_only.clone();
+    misnamed["latestVersion"]["function"] = json!("Sample Latest");
+    assert_eq!(
+        rejected_field(misnamed, true),
+        "agents[0].latestVersion.function"
+    );
+    let mut extra = terminal_only;
+    extra["latestVersion"]["url"] = json!("https://example.com/latest");
+    assert!(serde_json::from_value::<AgentDeclaration>(extra).is_err());
+
+    let plain = catalog_entry("dev.lithe.test.agents", &agent(sample()), &[]);
+    assert_eq!(plain["checksLatestVersion"], json!(false));
+    assert!(plain.get("install").is_none());
+}
+
+/// The install page is an https page the host may open on a click; the
+/// catalog lists it with the installers the manifest has for the tool.
+#[test]
+fn install_pages_are_https_pages_and_reach_the_catalog() {
+    let mut value = sample();
+    value["install"] = json!({ "url": "https://example.com/docs/install?channel=stable" });
+    let mut agents = [agent(value.clone())];
+    check(&mut agents, true).expect("an install page validates");
+    let installers = ["sample-cli".to_string()];
+    assert_eq!(
+        catalog_entry("dev.lithe.test.agents", &agents[0], &installers)["install"],
+        json!({
+            "installers": ["sample-cli"],
+            "url": "https://example.com/docs/install?channel=stable"
+        })
+    );
+    // Installers alone are enough for an install section.
+    assert_eq!(
+        catalog_entry("dev.lithe.test.agents", &agent(sample()), &installers)["install"],
+        json!({ "installers": ["sample-cli"] })
+    );
+
+    for url in [
+        "http://example.com/install",
+        "https://",
+        "https:///install",
+        "https://user@example.com/install",
+        "https://user:secret@example.com/install",
+        "https://example.com/install#steps",
+        "https://example.com/in stall",
+        "https://example.com/\u{7}",
+        "file:///etc/passwd",
+        "javascript:alert(1)",
+        &format!("https://example.com/{}", "a".repeat(MAX_PAGE_URL_BYTES)),
+    ] {
+        let mut refused = value.clone();
+        refused["install"]["url"] = json!(url);
+        assert_eq!(
+            rejected_field(refused, true),
+            "agents[0].install.url",
+            "{url}"
+        );
+    }
+    for url in [
+        "https://example.com",
+        "https://example.com:8443/install",
+        "https://[2001:db8::1]/install",
+        "https://example.com?step=1",
+    ] {
+        assert!(is_page_url(url), "{url}");
+    }
+}
+
+fn with_usage(usage: Value) -> Value {
+    let mut value = sample();
+    value["usage"] = usage;
+    value
+}
+
+#[test]
+fn accepts_usage_and_reports_its_features() {
+    let mut agents = [agent(with_usage(json!({
+        "rateLimits": "usage.rateLimits",
+        "customPrices": true
+    })))];
+    check(&mut agents, true).expect("usage validates");
+    let entry = catalog_entry("dev.lithe.test.agents", &agents[0], &[]);
+    assert_eq!(
+        entry["usage"],
+        json!({
+            "rateLimits": true,
+            "exchangeRates": false,
+            "customPrices": true,
+            "rateLimitAlerts": false
+        })
+    );
+    assert!(entry["usage"].get("function").is_none());
+    assert!(
+        catalog_entry("dev.lithe.test.agents", &agent(sample()), &[])
+            .get("usage")
+            .is_none()
+    );
+}
+
+#[test]
+fn usage_functions_need_a_backend_and_settings_do_not() {
+    let mut value = with_usage(json!({ "exchangeRates": "usage.exchangeRates" }));
+    value.as_object_mut().unwrap().remove("native");
+    value.as_object_mut().unwrap().remove("sessionSources");
+    assert!(agent(value.clone()).needs_backend());
+    assert_eq!(rejected_field(value.clone(), false), "agents[0]");
+
+    value["usage"] = json!({ "customPrices": true, "rateLimitAlerts": true });
+    assert!(!agent(value.clone()).needs_backend());
+    check(&mut [agent(value)], false).expect("settings alone need no backend");
+}
+
+#[test]
+fn usage_is_not_empty_and_names_functions_correctly() {
+    let cases: [(Value, &str); 4] = [
+        (json!({}), "agents[0].usage"),
+        (json!({ "customPrices": false }), "agents[0].usage"),
+        (
+            json!({ "rateLimits": "Usage.Rates" }),
+            "agents[0].usage.rateLimits",
+        ),
+        (
+            json!({ "exchangeRates": "usage.exchange-rates" }),
+            "agents[0].usage.exchangeRates",
+        ),
+    ];
+    for (usage, field) in cases {
+        assert_eq!(
+            rejected_field(with_usage(usage.clone()), true),
+            field,
+            "{usage}"
+        );
+    }
+    assert!(
+        serde_json::from_value::<AgentDeclaration>(with_usage(json!({ "clear": true }))).is_err()
+    );
+}
+
+fn with_hooks(hooks: Value) -> Value {
+    let mut value = configured();
+    value["configuration"]["hooks"] = hooks;
+    value
+}
+
+fn sample_hooks() -> Value {
+    json!({
+        "events": {
+            "turn-end": { "event": "Stop" },
+            "before-tool": { "event": "PreToolUse", "matchers": { "shell": "Bash", "edit": "Edit|Write" } },
+            "session-start": { "event": "SessionStart", "matchers": { "startup": "startup", "resume": "resume" } }
+        }
+    })
+}
+
+/// A hooks declaration reaches the catalog entry and the install review as
+/// declared, and translates both ways: each portable event and matcher has
+/// one CLI name, and each CLI name reads back as one portable event.
+#[test]
+fn hook_events_are_declared_per_portable_event_and_translate_both_ways() {
+    let mut agents = [agent(with_hooks(sample_hooks()))];
+    check(&mut agents, true).expect("hook events validate");
+    let entry = catalog_entry("dev.lithe.test.agents", &agents[0], &[]);
+    assert_eq!(entry["configuration"]["hooks"], sample_hooks());
+    let programs = programs(&agents[0]);
+    let program = programs
+        .iter()
+        .find(|program| program["kind"] == "agentConfiguration")
+        .expect("configuration is in the install review");
+    assert_eq!(program["hooks"], sample_hooks());
+
+    let hooks = agents[0]
+        .configuration
+        .as_ref()
+        .unwrap()
+        .hooks
+        .as_ref()
+        .unwrap();
+    let tool = hooks.event("before-tool").expect("before-tool is declared");
+    assert_eq!(tool.event, "PreToolUse");
+    assert_eq!(tool.matchers["edit"], "Edit|Write");
+    assert!(hooks.event("after-tool").is_none());
+    let (portable, declared) = hooks.portable("PreToolUse").expect("reads back");
+    assert_eq!(portable, "before-tool");
+    assert_eq!(declared.portable_matcher("Bash"), Some("shell"));
+    assert_eq!(declared.portable_matcher("Read"), None);
+    assert!(hooks.portable("PostToolUse").is_none());
+
+    // Without the declaration the catalog says nothing of hook events.
+    let plain = [agent(configured())];
+    assert!(
+        catalog_entry("dev.lithe.test.agents", &plain[0], &[])["configuration"]
+            .get("hooks")
+            .is_none()
+    );
+    assert_eq!(
+        hook_event_matchers("after-tool"),
+        Some(&["shell", "edit"][..])
+    );
+    assert_eq!(hook_event_matchers("Stop"), None);
+    assert!(HOOK_EVENTS
+        .iter()
+        .all(|(event, _)| !is_cli_hook_event(event)));
+}
+
+#[test]
+fn hook_events_are_known_distinct_and_read() {
+    let cases: [(&str, Value, &str); 9] = [
+        (
+            "no event",
+            json!({ "events": {} }),
+            "agents[0].configuration.hooks.events",
+        ),
+        (
+            "an unknown portable event",
+            json!({ "events": { "turn-start": { "event": "Start" } } }),
+            "agents[0].configuration.hooks.events",
+        ),
+        (
+            "a CLI event with a space",
+            json!({ "events": { "turn-end": { "event": "On Stop" } } }),
+            "agents[0].configuration.hooks.events.turn-end.event",
+        ),
+        (
+            "a CLI event too long",
+            json!({ "events": { "turn-end": { "event": "S".repeat(65) } } }),
+            "agents[0].configuration.hooks.events.turn-end.event",
+        ),
+        (
+            "two portable events under one CLI event",
+            json!({ "events": {
+                "after-tool": { "event": "Tool" },
+                "before-tool": { "event": "Tool" }
+            } }),
+            "agents[0].configuration.hooks.events.before-tool.event",
+        ),
+        (
+            "a matcher of an event that takes none",
+            json!({ "events": { "turn-end": { "event": "Stop", "matchers": { "shell": "Bash" } } } }),
+            "agents[0].configuration.hooks.events.turn-end.matchers",
+        ),
+        (
+            "a matcher of another event",
+            json!({ "events": { "before-tool": { "event": "PreToolUse", "matchers": { "resume": "resume" } } } }),
+            "agents[0].configuration.hooks.events.before-tool.matchers",
+        ),
+        (
+            "two matchers under one CLI matcher",
+            json!({ "events": { "before-tool": { "event": "PreToolUse", "matchers": { "edit": "Bash", "shell": "Bash" } } } }),
+            "agents[0].configuration.hooks.events.before-tool.matchers.shell",
+        ),
+        (
+            "a blank CLI matcher",
+            json!({ "events": { "before-tool": { "event": "PreToolUse", "matchers": { "shell": " " } } } }),
+            "agents[0].configuration.hooks.events.before-tool.matchers.shell",
+        ),
+    ];
+    for (name, hooks, field) in cases {
+        assert_eq!(rejected_field(with_hooks(hooks), true), field, "{name}");
+    }
+
+    let unknown =
+        with_hooks(json!({ "events": { "turn-end": { "event": "Stop" } }, "timeouts": true }));
+    assert!(serde_json::from_value::<AgentDeclaration>(unknown).is_err());
+
+    // Without a read function no hook is ever reported or written.
+    let mut value = with_hooks(json!({ "events": { "turn-end": { "event": "Stop" } } }));
+    let configuration = value["configuration"].as_object_mut().unwrap();
+    configuration.remove("files");
+    configuration.remove("read");
+    configuration.remove("edit");
+    assert_eq!(rejected_field(value, true), "agents[0].configuration.hooks");
+}
+
+fn with_documents() -> Value {
+    let mut value = configured();
+    value["configuration"]["subagents"] = json!({
+        "roots": ["${env:SAMPLE_AGENTS}/agents", "${userHome}/.sample/agents"],
+        "extension": "md",
+        "fields": ["model", "tools"]
+    });
+    value["configuration"]["commands"] =
+        json!({ "roots": ["${userHome}/.sample/commands"], "extension": "md" });
+    value["configuration"]["rules"] = json!({
+        "roots": ["${userHome}/.sample/rules"], "extension": "rule.md", "fields": ["paths"]
+    });
+    value
+}
+
+/// Each document category names its directory, file extension and kept
+/// fields; the catalog shows the fields, the install review the
+/// directories, and the roots' variables are the agent's.
+#[test]
+fn document_directories_are_declared_per_category_and_reported() {
+    let mut agents = [agent(with_documents())];
+    check(&mut agents, true).expect("document directories validate");
+    let configuration = agents[0].configuration.as_ref().unwrap();
+    assert_eq!(
+        configuration
+            .declared_documents()
+            .into_iter()
+            .map(|(category, _)| category)
+            .collect::<Vec<_>>(),
+        ["subagents", "commands", "rules"]
+    );
+    let subagents = configuration.documents("subagents").unwrap();
+    assert!(subagents.keeps("tools") && !subagents.keeps("effort"));
+    assert!(configuration.documents("skills").is_none());
+    assert_eq!(document_fields("rules"), Some(&["paths"][..]));
+    assert_eq!(document_fields("hooks"), None);
+    assert!(root_variables(&agents[0]).contains("SAMPLE_AGENTS"));
+
+    let entry = catalog_entry("dev.lithe.test.agents", &agents[0], &[]);
+    assert_eq!(
+        entry["configuration"]["subagents"],
+        json!({ "fields": ["model", "tools"] })
+    );
+    assert_eq!(entry["configuration"]["commands"], json!({ "fields": [] }));
+    let programs = programs(&agents[0]);
+    let program = programs
+        .iter()
+        .find(|program| program["kind"] == "agentConfiguration")
+        .expect("configuration is in the install review");
+    assert_eq!(
+        program["rules"],
+        json!({ "roots": ["${userHome}/.sample/rules"], "extension": "rule.md" })
+    );
+
+    // Documents alone are configuration, read without declared files.
+    let mut value = sample();
+    value["configuration"] = json!({
+        "commands": { "roots": ["${userHome}/.sample/commands"], "extension": "md" },
+        "read": "configuration.read",
+        "edit": "configuration.edit"
+    });
+    check(&mut [agent(value)], true).expect("commands alone validate");
+}
+
+#[test]
+fn document_directories_are_read_bounded_and_known() {
+    let cases: [(&str, Value, &str); 8] = [
+        (
+            "no roots",
+            json!({ "roots": [], "extension": "md" }),
+            "agents[0].configuration.subagents.roots",
+        ),
+        (
+            "a root leaving the base",
+            json!({ "roots": ["${userHome}/../agents"], "extension": "md" }),
+            "agents[0].configuration.subagents.roots[0]",
+        ),
+        (
+            "an empty extension",
+            json!({ "roots": ["${userHome}/agents"], "extension": "" }),
+            "agents[0].configuration.subagents.extension",
+        ),
+        (
+            "a leading dot",
+            json!({ "roots": ["${userHome}/agents"], "extension": ".md" }),
+            "agents[0].configuration.subagents.extension",
+        ),
+        (
+            "an uppercase extension",
+            json!({ "roots": ["${userHome}/agents"], "extension": "MD" }),
+            "agents[0].configuration.subagents.extension",
+        ),
+        (
+            "an empty part",
+            json!({ "roots": ["${userHome}/agents"], "extension": "agent..md" }),
+            "agents[0].configuration.subagents.extension",
+        ),
+        (
+            "a field of another category",
+            json!({ "roots": ["${userHome}/agents"], "extension": "md", "fields": ["model", "paths"] }),
+            "agents[0].configuration.subagents.fields[1]",
+        ),
+        (
+            "a repeated field",
+            json!({ "roots": ["${userHome}/agents"], "extension": "md", "fields": ["tools", "tools"] }),
+            "agents[0].configuration.subagents.fields[1]",
+        ),
+    ];
+    for (name, subagents, field) in cases {
+        let mut value = configured();
+        value["configuration"]["subagents"] = subagents;
+        assert_eq!(rejected_field(value, true), field, "{name}");
+    }
+
+    let mut unknown = configured();
+    unknown["configuration"]["rules"] =
+        json!({ "roots": ["${userHome}/rules"], "extension": "md", "recursive": true });
+    assert!(serde_json::from_value::<AgentDeclaration>(unknown).is_err());
+
+    // Without a read function no document is ever reported or written.
+    let mut value = configured();
+    let configuration = value["configuration"].as_object_mut().unwrap();
+    configuration.remove("files");
+    configuration.remove("read");
+    configuration.remove("edit");
+    configuration.insert(
+        "rules".into(),
+        json!({ "roots": ["${userHome}/rules"], "extension": "md" }),
+    );
+    assert_eq!(rejected_field(value, true), "agents[0].configuration.rules");
 }

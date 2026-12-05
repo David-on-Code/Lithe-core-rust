@@ -17,6 +17,12 @@
 //!   that the ID is safe as one command-line argument.
 //! - `update.arguments` runs `tool` to update itself, after the user
 //!   confirms.
+//! - `latestVersion.function` is a backend function that answers the newest
+//!   version of the CLI, from where the CLI would update. Only the plugin
+//!   knows that place and how to ask it; Core decides when it is asked,
+//!   checks the answer and keeps it. `install.url` is the page that explains
+//!   how to install the CLI; the commands that install it are the plugin's
+//!   command installers for the commands of `tool`.
 //! - `sessionSources` names the directories of the CLI's session files and
 //!   the backend functions that parse and display them. Core reads the files
 //!   only after the user consents, per agent.
@@ -25,7 +31,24 @@
 //!   that read and edit those files. Core writes them only when the user
 //!   applies a change, and only through a staged copy it checks first.
 //!   `configuration.providers` names the backend functions that report and
-//!   change the CLI's model, model providers and profiles in those files.
+//!   change the CLI's model, model providers and profiles in those files,
+//!   and the one that reaches a provider over the network when the user
+//!   asks for its models or a connection test.
+//!   `configuration.mcpServers` says which transports the CLI's MCP servers
+//!   connect with and which further fields it keeps, so Core writes no
+//!   field the CLI does not read. `configuration.hooks` says what the CLI
+//!   calls each portable hook event of [`HOOK_EVENTS`] it runs, and each
+//!   matcher of it, so Core writes a library hook under the CLI's own names
+//!   and reads the CLI's hooks back into the library's.
+//! - `usage` says which usage features the plugin implements for the agent:
+//!   backend functions that read its current rate limits or exchange rates
+//!   when the user asks, and whether the user may set prices for its models
+//!   or alerts on its rate-limit windows. Core refuses a feature the plugin
+//!   leaves out.
+//!   `configuration.subagents`, `commands` and `rules` name the directory
+//!   that holds each such item of the CLI as one file, the extension of
+//!   those files and which fields of [`DOCUMENT_CATEGORIES`] the CLI keeps;
+//!   only the backend reads and writes their format.
 //!
 //! Note: the decision is recorded in .agents/notes/proposed/architecture/2026-11-25-agent-native-cli-and-local-session-records.md
 
@@ -108,6 +131,93 @@ pub const PROVIDER_OPERATIONS: [&str; 10] = [
     "setProfile",
 ];
 
+/// The transports an MCP server connects with, in the order the contract
+/// lists them. An agent that declares no `mcpServers.transports` takes all.
+pub const MCP_TRANSPORTS: [&str; 3] = ["stdio", "http", "sse"];
+
+/// The MCP server fields, beyond its name, transport, command, arguments and
+/// URL, that a CLI can keep, in the order the contract lists them. Core
+/// writes a field into an agent only when its plugin declares it.
+pub const MCP_SERVER_FIELDS: [&str; 6] = [
+    "environment",
+    "headers",
+    "enabled",
+    "disabledTools",
+    "startupTimeout",
+    "callTimeout",
+];
+
+/// The requests a providers `probe` function answers, in the order the
+/// contract lists them: list the models a provider serves, and send it the
+/// smallest request its protocol takes. Each reaches the network, and Core
+/// asks for one only for a request the user started.
+pub const PROVIDER_PROBES: [&str; 2] = ["fetchModels", "testConnection"];
+
+/// The portable hook events, in the order the contract lists them, each
+/// with the matchers that narrow it: a tool event to shell commands or file
+/// edits, a session start to how the session started. A library hook names
+/// one of them, or an event as one CLI names it. Each holds a `-`, which no
+/// CLI's event name does ([`is_cli_hook_event`]), so the two never meet.
+pub const HOOK_EVENTS: [(&str, &[&str]); 5] = [
+    ("turn-end", &[]),
+    ("after-tool", &["shell", "edit"]),
+    ("before-tool", &["shell", "edit"]),
+    ("prompt-submit", &[]),
+    (
+        "session-start",
+        &["startup", "resume", "clear", "compact", "fork"],
+    ),
+];
+
+/// The matchers that narrow the portable hook event `event`, in the order
+/// the contract lists them; `None` when `event` is no portable event.
+pub fn hook_event_matchers(event: &str) -> Option<&'static [&'static str]> {
+    HOOK_EVENTS
+        .iter()
+        .find(|(portable, _)| *portable == event)
+        .map(|(_, matchers)| *matchers)
+}
+
+/// Longest hook event name a CLI gives, in bytes.
+pub const MAX_HOOK_EVENT_BYTES: usize = 64;
+
+/// Whether `event` is a hook event as the CLIs name them: 1 to
+/// [`MAX_HOOK_EVENT_BYTES`] ASCII letters, digits and `_`.
+pub fn is_cli_hook_event(event: &str) -> bool {
+    !event.is_empty()
+        && event.len() <= MAX_HOOK_EVENT_BYTES
+        && event.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Longest matcher a hooks declaration gives the CLI, in characters.
+const MAX_HOOK_MATCHER_CHARS: usize = 256;
+
+/// The library's document categories, in the order the contract lists
+/// them, each with the fields beyond a document's name, description and
+/// body that a CLI may keep. Each document of a category is one file in the
+/// directory its agent declares, in the CLI's own format; Core never reads
+/// that format, only the backend does.
+pub const DOCUMENT_CATEGORIES: [(&str, &[&str]); 3] = [
+    (
+        "subagents",
+        &["model", "effort", "tools", "skills", "mcpServers"],
+    ),
+    ("commands", &["argumentHint", "model"]),
+    ("rules", &["paths"]),
+];
+
+/// The fields of the document category `category` a CLI may keep, in the
+/// contract's order; `None` when `category` is no document category.
+pub fn document_fields(category: &str) -> Option<&'static [&'static str]> {
+    DOCUMENT_CATEGORIES
+        .iter()
+        .find(|(known, _)| *known == category)
+        .map(|(_, fields)| *fields)
+}
+
+/// Longest extension of a document file, in bytes.
+const MAX_DOCUMENT_EXTENSION_BYTES: usize = 32;
+
 /// Template variable of the user's home directory in a session root.
 const USER_HOME_VARIABLE: &str = "${userHome}";
 
@@ -138,12 +248,57 @@ pub struct AgentDeclaration {
     /// How the user updates the CLI.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update: Option<UpdateDeclaration>,
+    /// The backend function that answers the newest version of the CLI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_version: Option<LatestVersionDeclaration>,
+    /// Where the user reads how to install the CLI when it is missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install: Option<InstallDeclaration>,
     /// Where the CLI keeps its session files.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub session_sources: Vec<SessionSourceDeclaration>,
     /// Where the CLI keeps the configuration Lithe's agent library manages.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub configuration: Option<ConfigurationDeclaration>,
+    /// The usage features the plugin implements for the agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<UsageDeclaration>,
+}
+
+/// The usage features a plugin implements for one agent. A feature left out
+/// is one the host shows as unsupported and Core refuses with
+/// `agentUsage.notDeclared`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UsageDeclaration {
+    /// Backend function that reads the agent's current rate-limit windows
+    /// when the user asks Lithe to refresh them. How it learns them is the
+    /// plugin's own business; Core makes no request for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limits: Option<String>,
+    /// Backend function that answers exchange rates from US dollars, which
+    /// Lithe uses to show costs in another currency.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exchange_rates: Option<String>,
+    /// Whether the user may set per-model prices for the agent's calls,
+    /// which Core keeps and uses before the price table.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub custom_prices: bool,
+    /// Whether the user may set alert thresholds on the agent's rate-limit
+    /// windows.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub rate_limit_alerts: bool,
+}
+
+impl UsageDeclaration {
+    /// Whether the declaration names a backend function.
+    pub fn has_function(&self) -> bool {
+        self.rate_limits.is_some() || self.exchange_rates.is_some()
+    }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// The configuration of an agent that Lithe's agent library reads and
@@ -159,19 +314,188 @@ pub struct ConfigurationDeclaration {
     /// `SKILL.md` per skill.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skills: Option<RootsDeclaration>,
-    /// The files that hold the CLI's MCP servers and hooks.
+    /// The files that hold the CLI's MCP servers, hooks and environment
+    /// variables.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<ConfigurationFileDeclaration>,
-    /// Backend function that reports the MCP servers and hooks of `files`.
+    /// Backend function that reports the MCP servers, hooks and environment
+    /// variables of `files`, and the subagents, commands and rules of their
+    /// directories.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read: Option<String>,
-    /// Backend function that applies changes to a staged copy of one file.
+    /// Backend function that applies changes to a staged copy of one file,
+    /// a declared file or a document.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edit: Option<String>,
     /// Backend functions that report and change the CLI's model, model
     /// providers and profiles kept in `files`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub providers: Option<ProvidersDeclaration>,
+    /// What the CLI's MCP servers can hold, as `read` reports them and
+    /// `edit` writes them; see [`ConfigurationDeclaration::mcp_server_support`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_servers: Option<McpServersDeclaration>,
+    /// What the CLI calls the portable hook events it runs, as `read`
+    /// reports its hooks and `edit` writes them. Without it the library
+    /// gives the agent only hooks named by a CLI's own event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hooks: Option<HooksDeclaration>,
+    /// The directory of the CLI's user subagents, one file each.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagents: Option<DocumentsDeclaration>,
+    /// The directory of the CLI's user slash commands, one file each.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commands: Option<DocumentsDeclaration>,
+    /// The directory of the CLI's user rules, one file each.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules: Option<DocumentsDeclaration>,
+}
+
+/// Where a CLI keeps the documents of one category of
+/// [`DOCUMENT_CATEGORIES`]: a directory whose files with `extension` each
+/// hold one document. `read` reports what each file holds and `edit` writes
+/// one; Core lists the directory, keeps the files' backups and removes one.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DocumentsDeclaration {
+    /// Path candidates of the directory, written like session roots.
+    pub roots: Vec<String>,
+    /// What every document file's name ends with after a `.`: lowercase
+    /// ASCII letters and digits in `.`-separated parts, such as `md` or
+    /// `agent.md`.
+    pub extension: String,
+    /// The fields of the category the CLI keeps, each once; a field left
+    /// out is written into no agent of this plugin.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<String>,
+}
+
+impl DocumentsDeclaration {
+    /// Whether the CLI keeps `field` of the category.
+    pub fn keeps(&self, field: &str) -> bool {
+        self.fields.iter().any(|known| known == field)
+    }
+}
+
+/// The portable hook events of [`HOOK_EVENTS`] a CLI runs, each under the
+/// CLI's own name.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HooksDeclaration {
+    /// By portable event; at least one. Two portable events never share a
+    /// CLI event, so a CLI's hook reads back as one portable event.
+    pub events: BTreeMap<String, HookEventDeclaration>,
+}
+
+impl HooksDeclaration {
+    /// What the CLI calls the portable event `event`; `None` when it runs no
+    /// such event.
+    pub fn event(&self, event: &str) -> Option<&HookEventDeclaration> {
+        self.events.get(event)
+    }
+
+    /// The portable event the CLI's event `event` is, with its declaration.
+    pub fn portable(&self, event: &str) -> Option<(&str, &HookEventDeclaration)> {
+        self.events
+            .iter()
+            .find(|(_, declared)| declared.event == event)
+            .map(|(portable, declared)| (portable.as_str(), declared))
+    }
+}
+
+/// One portable hook event as a CLI runs it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HookEventDeclaration {
+    /// The CLI's own name for the event, as [`is_cli_hook_event`] allows.
+    pub event: String,
+    /// By matcher of the portable event ([`hook_event_matchers`]), the
+    /// CLI's own matcher for it; each distinct. A matcher left out is one
+    /// the CLI cannot narrow the event to.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub matchers: BTreeMap<String, String>,
+}
+
+impl HookEventDeclaration {
+    /// The matcher of the portable event that the CLI's matcher `matcher`
+    /// is.
+    pub fn portable_matcher(&self, matcher: &str) -> Option<&str> {
+        self.matchers
+            .iter()
+            .find(|(_, declared)| declared.as_str() == matcher)
+            .map(|(portable, _)| portable.as_str())
+    }
+}
+
+impl ConfigurationDeclaration {
+    /// The directory of the document category `category`, if the agent
+    /// declares one.
+    pub fn documents(&self, category: &str) -> Option<&DocumentsDeclaration> {
+        match category {
+            "subagents" => self.subagents.as_ref(),
+            "commands" => self.commands.as_ref(),
+            "rules" => self.rules.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// The document categories the agent declares, in the contract's
+    /// order, each with its declaration.
+    pub fn declared_documents(&self) -> Vec<(&'static str, &DocumentsDeclaration)> {
+        DOCUMENT_CATEGORIES
+            .iter()
+            .filter_map(|(category, _)| Some((*category, self.documents(category)?)))
+            .collect()
+    }
+
+    /// What the CLI's MCP servers can hold. Without a declaration they take
+    /// every transport and none of [`MCP_SERVER_FIELDS`], which is all a
+    /// plugin written before the declaration reads and writes.
+    pub fn mcp_server_support(&self) -> McpServerSupport {
+        let declared = self.mcp_servers.as_ref();
+        McpServerSupport {
+            transports: declared
+                .and_then(|declared| declared.transports.clone())
+                .unwrap_or_else(|| MCP_TRANSPORTS.iter().map(|t| t.to_string()).collect()),
+            fields: declared.map_or_else(Vec::new, |declared| declared.fields.clone()),
+        }
+    }
+}
+
+/// The transports and the fields of [`MCP_SERVER_FIELDS`] the CLI's MCP
+/// servers take, as the manifest declares them.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct McpServersDeclaration {
+    /// The transports of [`MCP_TRANSPORTS`] the CLI connects with, each once;
+    /// absent is all of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transports: Option<Vec<String>>,
+    /// The fields of [`MCP_SERVER_FIELDS`] the CLI keeps, each once.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<String>,
+}
+
+/// What an agent's MCP servers take, with the declaration's defaults
+/// applied.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct McpServerSupport {
+    /// The transports the CLI connects with.
+    pub transports: Vec<String>,
+    /// The fields of [`MCP_SERVER_FIELDS`] the CLI keeps.
+    pub fields: Vec<String>,
+}
+
+impl McpServerSupport {
+    /// Whether the CLI connects with `transport`.
+    pub fn takes_transport(&self, transport: &str) -> bool {
+        self.transports.iter().any(|known| known == transport)
+    }
+
+    /// Whether the CLI keeps `field`, one of [`MCP_SERVER_FIELDS`].
+    pub fn keeps(&self, field: &str) -> bool {
+        self.fields.iter().any(|known| known == field)
+    }
 }
 
 /// The model and model providers of an agent, read and changed by backend
@@ -197,6 +521,36 @@ pub struct ProvidersDeclaration {
     /// Who keeps the list of custom providers.
     #[serde(default, skip_serializing_if = "ListKeptBy::is_cli")]
     pub list_kept_by: ListKeptBy,
+    /// Whether `edit` saves the request headers that `addProvider` and
+    /// `updateProvider` carry. Header values are write-only, like keys.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub edits_headers: bool,
+    /// Backend function that reaches a provider over the network for the
+    /// user: it lists the models the provider serves, or sends it the
+    /// smallest request its protocol takes, with the key and headers the
+    /// plugin keeps for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe: Option<String>,
+    /// The requests `probe` answers, from [`PROVIDER_PROBES`]; Core refuses
+    /// any other before calling the plugin.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub probes: Vec<String>,
+}
+
+impl ProvidersDeclaration {
+    /// What the catalog and the install review show of the declaration: the
+    /// changes `edit` makes and, when declared, the probes and whether
+    /// headers are saved. Function IDs stay inside Core.
+    pub fn summary(&self) -> Value {
+        let mut summary = json!({ "operations": self.operations });
+        if !self.probes.is_empty() {
+            summary["probes"] = json!(self.probes);
+        }
+        if self.edits_headers {
+            summary["editsHeaders"] = json!(true);
+        }
+        summary
+    }
 }
 
 /// Who keeps an agent's list of custom providers.
@@ -338,6 +692,55 @@ pub struct UpdateDeclaration {
     pub arguments: Vec<String>,
 }
 
+/// How Core learns the newest version of the agent's CLI: a backend
+/// function, because only the plugin knows where the CLI is published and
+/// how its installation updates. Core calls it only when the host asks, at
+/// most once per check interval unless the user asks again.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LatestVersionDeclaration {
+    /// The backend function that answers the newest version.
+    pub function: String,
+}
+
+/// How the user installs the agent's CLI when it is missing. The commands
+/// that install it are the plugin's command installers for the commands of
+/// the agent's tool; this adds the page that explains it.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct InstallDeclaration {
+    /// An `https` page about installing the CLI, which the host opens only
+    /// when the user clicks it; see [`is_page_url`].
+    pub url: String,
+}
+
+/// Longest page URL an agent declaration or a latest-version answer may
+/// carry, in bytes.
+pub const MAX_PAGE_URL_BYTES: usize = 2048;
+
+/// Whether `url` is a page Lithe may open in the browser for the user: an
+/// `https` URL with a host, no user or password and no fragment, without a
+/// space or control character, at most [`MAX_PAGE_URL_BYTES`]. A query is
+/// allowed. The host opens it only on the user's click.
+pub fn is_page_url(url: &str) -> bool {
+    if url.len() > MAX_PAGE_URL_BYTES
+        || url
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '#')
+    {
+        return false;
+    }
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?']).next().unwrap_or_default();
+    let host = authority.strip_prefix('[').map_or_else(
+        || authority.split(':').next().unwrap_or_default(),
+        |v6| v6.split(']').next().unwrap_or_default(),
+    );
+    !authority.contains('@') && !host.is_empty()
+}
+
 /// The format of a session source's files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -375,14 +778,20 @@ pub struct DeclarationContext<'a> {
 
 impl AgentDeclaration {
     /// Whether Core starts the backend for this agent: a native session, a
-    /// session source or configuration files are served by backend functions.
-    /// A terminal or ACP agent alone runs only its tool.
+    /// session source, configuration files, the latest version or a usage
+    /// function are served by backend functions. A terminal or ACP agent
+    /// alone runs only its tool.
     pub fn needs_backend(&self) -> bool {
         self.native.is_some()
             || !self.session_sources.is_empty()
+            || self.latest_version.is_some()
             || self.configuration.as_ref().is_some_and(|configuration| {
                 configuration.read.is_some() || configuration.providers.is_some()
             })
+            || self
+                .usage
+                .as_ref()
+                .is_some_and(UsageDeclaration::has_function)
     }
 }
 
@@ -495,14 +904,33 @@ pub fn validate_declarations(
                 ));
             }
         }
+        if let Some(latest) = &agent.latest_version {
+            if !is_function_id(&latest.function) {
+                return Err(invalid(
+                    format!("{field}.latestVersion.function"),
+                    "A latest-version function ID is dot-separated lowerCamelCase segments.",
+                ));
+            }
+        }
+        if let Some(install) = &agent.install {
+            if !is_page_url(&install.url) {
+                return Err(invalid(
+                    format!("{field}.install.url"),
+                    "An install page is an https URL with a host, without a user, password, fragment, space or control character, at most 2048 bytes.",
+                ));
+            }
+        }
         check_session_sources(&agent.session_sources, &field)?;
         if let Some(configuration) = &agent.configuration {
             check_configuration(configuration, &format!("{field}.configuration"))?;
         }
+        if let Some(usage) = &agent.usage {
+            check_usage(usage, &format!("{field}.usage"))?;
+        }
         if agent.needs_backend() && !context.has_backend {
             return Err(invalid(
                 field,
-                "Native sessions, session sources and configuration files are served by the plugin backend.",
+                "Native sessions, session sources, configuration files, the latest version and usage functions are served by the plugin backend.",
             ));
         }
     }
@@ -656,13 +1084,15 @@ fn check_roots(roots: &[String], field: &str) -> Validation<()> {
 }
 
 fn check_configuration(configuration: &ConfigurationDeclaration, field: &str) -> Validation<()> {
+    let documents = configuration.declared_documents();
     if configuration.instructions.is_none()
         && configuration.skills.is_none()
         && configuration.files.is_empty()
+        && documents.is_empty()
     {
         return Err(invalid(
             field,
-            "Configuration declares at least one of instructions, skills and files.",
+            "Configuration declares at least one of instructions, skills, files, subagents, commands and rules.",
         ));
     }
     if let Some(instructions) = &configuration.instructions {
@@ -701,12 +1131,10 @@ fn check_configuration(configuration: &ConfigurationDeclaration, field: &str) ->
                 "Configuration files need a read function.",
             ))
         }
-        (true, Some(_)) => {
-            return Err(invalid(
-                format!("{field}.read"),
-                "A read function reads the declared configuration files.",
-            ))
-        }
+        (true, Some(_)) if documents.is_empty() => return Err(invalid(
+            format!("{field}.read"),
+            "A read function reads the declared configuration files, subagents, commands or rules.",
+        )),
         _ => {}
     }
     if configuration.edit.is_some() && configuration.read.is_none() {
@@ -729,6 +1157,198 @@ fn check_configuration(configuration: &ConfigurationDeclaration, field: &str) ->
     if let Some(providers) = &configuration.providers {
         check_providers(providers, configuration, &format!("{field}.providers"))?;
     }
+    if let Some(servers) = &configuration.mcp_servers {
+        check_mcp_servers(servers, configuration, &format!("{field}.mcpServers"))?;
+    }
+    if let Some(hooks) = &configuration.hooks {
+        check_hooks(hooks, configuration, &format!("{field}.hooks"))?;
+    }
+    for (category, declared) in documents {
+        check_documents(
+            declared,
+            category,
+            configuration,
+            &format!("{field}.{category}"),
+        )?;
+    }
+    Ok(())
+}
+
+/// Checks the directory of the document category `category`: read by the
+/// `read` function, its roots, an extension of `.`-separated lowercase
+/// ASCII letters and digits, and only the category's fields, each once.
+fn check_documents(
+    declared: &DocumentsDeclaration,
+    category: &str,
+    configuration: &ConfigurationDeclaration,
+    field: &str,
+) -> Validation<()> {
+    if configuration.read.is_none() {
+        return Err(invalid(
+            field,
+            "Subagents, commands and rules are what the read function reports.",
+        ));
+    }
+    check_roots(&declared.roots, &format!("{field}.roots"))?;
+    let extension = &declared.extension;
+    if extension.is_empty()
+        || extension.len() > MAX_DOCUMENT_EXTENSION_BYTES
+        || !extension.split('.').all(|part| {
+            !part.is_empty()
+                && part
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        })
+    {
+        return Err(invalid(
+            format!("{field}.extension"),
+            "An extension is 1 to 32 bytes of lowercase ASCII letters and digits in parts joined by single dots, without the leading dot.",
+        ));
+    }
+    check_distinct_of(
+        &declared.fields,
+        document_fields(category).unwrap_or_default(),
+        &format!("{field}.fields"),
+        "A field is one the contract gives this category, listed once.",
+    )
+}
+
+/// Checks `configuration.hooks`: only the events of [`HOOK_EVENTS`], each
+/// under a distinct event of the CLI, and only the matchers each takes, each
+/// under a distinct matcher of the CLI. Distinct names are what lets a
+/// CLI's hook read back as exactly one portable hook.
+fn check_hooks(
+    hooks: &HooksDeclaration,
+    configuration: &ConfigurationDeclaration,
+    field: &str,
+) -> Validation<()> {
+    if configuration.read.is_none() {
+        return Err(invalid(
+            field,
+            "Hook events describe the hooks the read function reports.",
+        ));
+    }
+    if hooks.events.is_empty() {
+        return Err(invalid(
+            format!("{field}.events"),
+            "Hooks declare at least one portable event.",
+        ));
+    }
+    let mut events = BTreeSet::new();
+    for (portable, declared) in &hooks.events {
+        // An unknown key is the manifest's own text: the field stops before
+        // it.
+        let Some(kinds) = hook_event_matchers(portable) else {
+            return Err(invalid(
+                format!("{field}.events"),
+                "A portable hook event is turn-end, after-tool, before-tool, prompt-submit or session-start.",
+            ));
+        };
+        let event_field = format!("{field}.events.{portable}");
+        if !is_cli_hook_event(&declared.event) || !events.insert(declared.event.as_str()) {
+            return Err(invalid(
+                format!("{event_field}.event"),
+                "A portable event is a distinct event of the CLI: 1 to 64 ASCII letters, digits and _.",
+            ));
+        }
+        let mut matchers = BTreeSet::new();
+        for (kind, matcher) in &declared.matchers {
+            if !kinds.contains(&kind.as_str()) {
+                return Err(invalid(
+                    format!("{event_field}.matchers"),
+                    "A tool event is narrowed to shell or edit, a session start to startup, resume, clear, compact or fork; other events take no matcher.",
+                ));
+            }
+            if !is_cli_matcher(matcher) || !matchers.insert(matcher.as_str()) {
+                return Err(invalid(
+                    format!("{event_field}.matchers.{kind}"),
+                    "A matcher is a distinct CLI matcher of 1 to 256 characters without surrounding spaces or control characters.",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether `matcher` is a CLI's matcher a hooks declaration may give.
+fn is_cli_matcher(matcher: &str) -> bool {
+    !matcher.is_empty()
+        && matcher.trim() == matcher
+        && matcher.chars().count() <= MAX_HOOK_MATCHER_CHARS
+        && !matcher.chars().any(char::is_control)
+}
+
+fn check_mcp_servers(
+    servers: &McpServersDeclaration,
+    configuration: &ConfigurationDeclaration,
+    field: &str,
+) -> Validation<()> {
+    if configuration.read.is_none() {
+        return Err(invalid(
+            field,
+            "MCP server support describes the servers the read function reports.",
+        ));
+    }
+    if let Some(transports) = &servers.transports {
+        if transports.is_empty() {
+            return Err(invalid(
+                format!("{field}.transports"),
+                "A CLI takes at least one transport; leave transports out for all of them.",
+            ));
+        }
+        check_distinct_of(
+            transports,
+            &MCP_TRANSPORTS,
+            &format!("{field}.transports"),
+            "A transport is stdio, http or sse, listed once.",
+        )?;
+    }
+    check_distinct_of(
+        &servers.fields,
+        &MCP_SERVER_FIELDS,
+        &format!("{field}.fields"),
+        "A field is one of the contract's MCP server fields, listed once.",
+    )
+}
+
+/// Checks that every value of `values` is one of `known`, each once.
+fn check_distinct_of(
+    values: &[String],
+    known: &[&str],
+    field: &str,
+    message: &str,
+) -> Validation<()> {
+    let mut seen = BTreeSet::new();
+    for (index, value) in values.iter().enumerate() {
+        if !known.contains(&value.as_str()) || !seen.insert(value.as_str()) {
+            return Err(invalid(format!("{field}[{index}]"), message));
+        }
+    }
+    Ok(())
+}
+
+/// Checks `usage`: at least one feature, and function IDs.
+fn check_usage(usage: &UsageDeclaration, field: &str) -> Validation<()> {
+    if !usage.has_function() && !usage.custom_prices && !usage.rate_limit_alerts {
+        return Err(invalid(
+            field,
+            "A usage declaration declares at least one feature.",
+        ));
+    }
+    for (name, function) in [
+        ("rateLimits", &usage.rate_limits),
+        ("exchangeRates", &usage.exchange_rates),
+    ] {
+        if function
+            .as_deref()
+            .is_some_and(|function| !is_function_id(function))
+        {
+            return Err(invalid(
+                format!("{field}.{name}"),
+                "A usage function ID is dot-separated lowerCamelCase segments.",
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -746,6 +1366,7 @@ fn check_providers(
     for (name, function) in [
         ("read", Some(&providers.read)),
         ("edit", providers.edit.as_ref()),
+        ("probe", providers.probe.as_ref()),
     ] {
         if function.is_some_and(|function| !is_function_id(function)) {
             return Err(invalid(
@@ -775,6 +1396,44 @@ fn check_providers(
             return Err(invalid(
                 format!("{field}.operations[{index}]"),
                 "A provider operation is one of the contract's operations, listed once.",
+            ));
+        }
+    }
+    match (&providers.probe, providers.probes.is_empty()) {
+        (Some(_), true) => {
+            return Err(invalid(
+                format!("{field}.probes"),
+                "A providers probe function declares the requests it answers.",
+            ))
+        }
+        (None, false) => {
+            return Err(invalid(
+                format!("{field}.probe"),
+                "Provider probes need a probe function.",
+            ))
+        }
+        _ => {}
+    }
+    let mut seen = BTreeSet::new();
+    for (index, probe) in providers.probes.iter().enumerate() {
+        if !PROVIDER_PROBES.contains(&probe.as_str()) || !seen.insert(probe.as_str()) {
+            return Err(invalid(
+                format!("{field}.probes[{index}]"),
+                "A provider probe is one of the contract's probes, listed once.",
+            ));
+        }
+    }
+    if providers.edits_headers {
+        // Core keeps no header value, so a list Lithe keeps could not hand
+        // the plugin a saved provider's headers when it is chosen.
+        let saves_providers = providers
+            .operations
+            .iter()
+            .any(|op| op == "addProvider" || op == "updateProvider");
+        if !saves_providers || providers.list_kept_by == ListKeptBy::Lithe {
+            return Err(invalid(
+                format!("{field}.editsHeaders"),
+                "Headers are saved by addProvider or updateProvider where the CLI keeps the list of providers.",
             ));
         }
     }
@@ -833,6 +1492,12 @@ pub fn root_variables(agent: &AgentDeclaration) -> BTreeSet<String> {
                     .files
                     .iter()
                     .flat_map(|file| file.roots.iter()),
+            )
+            .chain(
+                configuration
+                    .declared_documents()
+                    .into_iter()
+                    .flat_map(|(_, declared)| declared.roots.iter()),
             )
     });
     agent
@@ -948,9 +1613,11 @@ pub fn launch_params(agent_id: &str, cwd: &str, resume: Option<&str>) -> Value {
     params
 }
 
-/// What the host shows of one agent: its forms and how it updates. The
-/// session functions stay inside Core.
-pub fn catalog_entry(plugin_id: &str, agent: &AgentDeclaration) -> Value {
+/// What the host shows of one agent: its forms, how it updates and how it is
+/// installed. The session and version functions stay inside Core.
+/// `installers` are the IDs of the plugin's command installers that provide
+/// a command of the agent's tool, which the manifest knows.
+pub fn catalog_entry(plugin_id: &str, agent: &AgentDeclaration, installers: &[String]) -> Value {
     let mut entry = json!({
         "pluginID": plugin_id,
         "agentID": agent.id,
@@ -959,7 +1626,14 @@ pub fn catalog_entry(plugin_id: &str, agent: &AgentDeclaration) -> Value {
         "modes": modes(agent),
         "forms": forms(agent),
         "readsSessions": !agent.session_sources.is_empty(),
+        "checksLatestVersion": agent.latest_version.is_some(),
     });
+    if !installers.is_empty() || agent.install.is_some() {
+        entry["install"] = json!({ "installers": installers });
+        if let Some(install) = &agent.install {
+            entry["install"]["url"] = json!(install.url);
+        }
+    }
     if let Some(configuration) = &agent.configuration {
         entry["configuration"] = json!({
             "instructions": configuration.instructions.is_some(),
@@ -968,11 +1642,28 @@ pub fn catalog_entry(plugin_id: &str, agent: &AgentDeclaration) -> Value {
             "editable": configuration.edit.is_some(),
         });
         if let Some(providers) = &configuration.providers {
-            entry["configuration"]["providers"] = json!({ "operations": providers.operations });
+            entry["configuration"]["providers"] = providers.summary();
+        }
+        if configuration.read.is_some() {
+            entry["configuration"]["mcpServers"] = json!(configuration.mcp_server_support());
+        }
+        if let Some(hooks) = &configuration.hooks {
+            entry["configuration"]["hooks"] = json!(hooks);
+        }
+        for (category, declared) in configuration.declared_documents() {
+            entry["configuration"][category] = json!({ "fields": declared.fields });
         }
     }
     if let Some(icon) = &agent.icon {
         entry["icon"] = json!(icon);
+    }
+    if let Some(usage) = &agent.usage {
+        entry["usage"] = json!({
+            "rateLimits": usage.rate_limits.is_some(),
+            "exchangeRates": usage.exchange_rates.is_some(),
+            "customPrices": usage.custom_prices,
+            "rateLimitAlerts": usage.rate_limit_alerts,
+        });
     }
     if let Some(native) = agent.native.as_ref().filter(|n| !n.image_types.is_empty()) {
         entry["imageTypes"] = json!(native.image_types);
@@ -991,9 +1682,10 @@ pub fn catalog_entry(plugin_id: &str, agent: &AgentDeclaration) -> Value {
 }
 
 /// The programs an agent runs, for the install review: each form with its
-/// fixed arguments, the update command, and where its session records are
-/// read. A native launch's arguments come from the backend at start, so the
-/// entry names the function that decides them.
+/// fixed arguments, the update command, the function that looks up the
+/// newest version over the network, and where its session records are read.
+/// A native launch's arguments come from the backend at start, so the entry
+/// names the function that decides them.
 pub fn programs(agent: &AgentDeclaration) -> Vec<Value> {
     let entry = |form: &str| {
         json!({
@@ -1030,6 +1722,16 @@ pub fn programs(agent: &AgentDeclaration) -> Vec<Value> {
             programs.push(program);
         }
     }
+    // The backend reaches the network to look the version up, so the user
+    // sees the function before installing the plugin.
+    if let Some(latest) = &agent.latest_version {
+        programs.push(json!({
+            "kind": "agentLatestVersion",
+            "agentID": agent.id,
+            "tool": agent.tool,
+            "function": latest.function,
+        }));
+    }
     for source in &agent.session_sources {
         programs.push(json!({
             "kind": "agentSessions",
@@ -1058,8 +1760,19 @@ pub fn programs(agent: &AgentDeclaration) -> Vec<Value> {
         if let Some(skills) = &configuration.skills {
             program["skills"] = json!(skills.roots);
         }
+        // The review shows the probes too: they reach the network when the
+        // user asks.
         if let Some(providers) = &configuration.providers {
-            program["providers"] = json!({ "operations": providers.operations });
+            program["providers"] = providers.summary();
+        }
+        if let Some(servers) = &configuration.mcp_servers {
+            program["mcpServers"] = json!(servers);
+        }
+        if let Some(hooks) = &configuration.hooks {
+            program["hooks"] = json!(hooks);
+        }
+        for (category, declared) in configuration.declared_documents() {
+            program[category] = json!({ "roots": declared.roots, "extension": declared.extension });
         }
         programs.push(program);
     }

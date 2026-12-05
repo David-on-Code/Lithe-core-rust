@@ -1,31 +1,40 @@
 //! Backups of the files Core replaces in an agent's configuration, and
-//! `agentProviders.restore`, which puts them back.
+//! `agentProviders.restore`, which puts them back; and the same backups of
+//! the library's own skills, which no restore command reads.
 //!
 //! Before Core replaces one of an agent's files, it keeps the file's bytes in
 //! the library directory, which the host puts in the platform's application
 //! data and never in the app bundle, an install directory, a temporary
 //! directory or next to the CLI's own files. Every replacement goes through
-//! here: a declared file that a library change (MCP servers, hooks) or a
-//! providers change edits, and the instruction file a library change writes.
-//! Linking a skill replaces no file and keeps nothing.
+//! here: a declared file that a library change (MCP servers, hooks,
+//! environment variables) or a providers change edits, the instruction file
+//! a library change writes, and a document file a library change writes or
+//! removes. Linking a skill replaces no file and keeps nothing.
 //!
 //! ```text
 //! <library>/backups/<agent>/record.json       what Core keeps per file
 //! <library>/backups/<agent>/baseline/<file>   the bytes before Lithe's first change
 //! <library>/backups/<agent>/history/<entry>   the bytes before each later change
+//! <library>/backups/<skill>/...               the same for a library skill's SKILL.md
+//! <library>/backups/<skill>/replaced/         the skill directory the last reinstall replaced
 //! ```
 //!
 //! `<agent>` and `<file>` are digests of the agent's record key and the
 //! file's backup ID (`AgentPaths::backup_id`), so no name a plugin chose
-//! becomes a path.
+//! becomes a path. A document file's own backup ID is
+//! `<category>:<file name>`, which `AgentPaths::backup_path` turns back
+//! into its path in the category's directory. `<skill>` is the digest of [`skill_key`], which holds a
+//! `:` that no agent key holds, so a skill and an agent never share one.
+//! A skill's backups go with the skill when it is removed.
 //!
 //! - One file has one backup ID, whichever kind of change reaches it, so it
 //!   has one baseline: the file as it was before Lithe's first change since
 //!   the last restore; later changes never replace it. A file that did not
 //!   exist is kept as "absent", and restoring it removes the file Lithe
 //!   created.
-//! - The record holds the digest of what Lithe last wrote, so a read can tell
-//!   whether something else changed the file since.
+//! - The record holds the digest of what Lithe last wrote, or that Lithe
+//!   removed the file, so a read can tell whether something else changed
+//!   the file since.
 //! - History keeps the bytes before each change and before each restore, the
 //!   newest [`MAX_HISTORY`] per agent.
 //! - Every directory is owner-only and every file is created owner-only. The
@@ -38,8 +47,9 @@
 
 use super::{
     agent_paths, configurable_agent, digest, ensure_private_directory, leftover_kept, read_bounded,
-    real_file, refusal, remove_leftover, require_user, write_replacing, Config, Leftover, Library,
-    INSTRUCTIONS_BACKUP_ID, MAX_CONFIGURATION_FILE_BYTES, MAX_LIBRARY_FILE_BYTES,
+    real_file, refusal, remove_leftover, require_user, user_action_required, write_failed,
+    write_replacing, Config, Leftover, Library, INSTRUCTIONS_BACKUP_ID,
+    MAX_CONFIGURATION_FILE_BYTES, MAX_LIBRARY_FILE_BYTES,
 };
 use crate::{log, Runtime};
 use lithe_protocol::{CoreError, ErrorCode};
@@ -53,11 +63,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 const BACKUPS_DIRECTORY: &str = "backups";
+/// The skill directory a reinstall replaced, in the skill's backups.
+const REPLACED_DIRECTORY: &str = "replaced";
 const RECORD_FILE: &str = "record.json";
 const BASELINE_DIRECTORY: &str = "baseline";
 const HISTORY_DIRECTORY: &str = "history";
 /// Suffix of a history entry that stands for a file that did not exist.
 const ABSENT_SUFFIX: &str = ".absent";
+/// What a record keeps as written for a file Lithe removed: no digest is
+/// this word.
+const REMOVED: &str = "removed";
 
 /// History entries kept per agent; the oldest go first.
 pub(super) const MAX_HISTORY: usize = 20;
@@ -70,8 +85,20 @@ struct FileRecord {
     existed: bool,
     /// When the baseline was kept, in milliseconds since the epoch.
     saved_at_ms: i64,
-    /// SHA-256 of the bytes Lithe last wrote, in lowercase hex.
+    /// SHA-256 of the bytes Lithe last wrote, in lowercase hex, or
+    /// [`REMOVED`] when Lithe last removed the file.
     written: String,
+}
+
+impl FileRecord {
+    /// Whether `current`, what the file holds now (`None`: nothing), is
+    /// what Lithe last left there.
+    fn left(&self, current: Option<&[u8]>) -> bool {
+        match current {
+            Some(bytes) => digest(bytes) == self.written,
+            None => self.written == REMOVED,
+        }
+    }
 }
 
 /// One agent's backups, by backup ID (`AgentPaths::backup_id`).
@@ -114,13 +141,31 @@ pub(super) struct Taken {
     history: PathBuf,
 }
 
-/// The refusal when a backup cannot be kept; the file is then not written.
-pub(super) fn backup_failed() -> CoreError {
-    refusal(
-        ErrorCode::PermissionDenied,
-        "agentProviders.backupFailed",
-        "The configuration file could not be backed up, so it was not changed.",
-    )
+/// A backup that could not be kept; the file is then not written. The
+/// command that wanted it refuses in its own domain.
+#[derive(Debug)]
+pub(super) struct BackupFailed;
+
+impl BackupFailed {
+    /// The refusal of an `agentLibrary.*` command:
+    /// `agentLibrary.backupFailed`.
+    pub(super) fn library(self) -> CoreError {
+        refusal(
+            ErrorCode::PermissionDenied,
+            "agentLibrary.backupFailed",
+            "The file could not be backed up, so it was not changed.",
+        )
+    }
+
+    /// The refusal of an `agentProviders.*` command:
+    /// `agentProviders.backupFailed`.
+    pub(super) fn providers(self) -> CoreError {
+        refusal(
+            ErrorCode::PermissionDenied,
+            "agentProviders.backupFailed",
+            "The configuration file could not be backed up, so it was not changed.",
+        )
+    }
 }
 
 fn restore_failed() -> CoreError {
@@ -180,8 +225,8 @@ fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 /// Creates the agent's backup directories owner-only.
-fn prepare(config: &Config, directory: &Path) -> Result<(), CoreError> {
-    let map = |_| backup_failed();
+fn prepare(config: &Config, directory: &Path) -> Result<(), BackupFailed> {
+    let map = |_| BackupFailed;
     ensure_private_directory(&config.directory).map_err(map)?;
     ensure_private_directory(&config.directory.join(BACKUPS_DIRECTORY)).map_err(map)?;
     ensure_private_directory(directory).map_err(map)?;
@@ -234,17 +279,18 @@ fn prune_history(history: &Path) {
 }
 
 /// Keeps a backup of `original` (none when the file does not exist) before
-/// Lithe writes `edited` to the agent's file of backup ID `file_id`: the
-/// baseline if this is the first change since the last restore, a history
-/// entry always, and the digest of `edited` in the record. Fails without
-/// changing anything kept so far when any of it cannot be written.
+/// Lithe writes `edited` to the agent's file of backup ID `file_id`, or
+/// removes the file when `edited` is `None`: the baseline if this is the
+/// first change since the last restore, a history entry always, and the
+/// digest of `edited` in the record. Fails without changing anything kept
+/// so far when any of it cannot be written.
 pub(super) fn take(
     config: &Config,
     agent_key: &str,
     file_id: &str,
     original: Option<&[u8]>,
-    edited: &[u8],
-) -> Result<Taken, CoreError> {
+    edited: Option<&[u8]>,
+) -> Result<Taken, BackupFailed> {
     let directory = agent_directory(config, agent_key);
     prepare(config, &directory)?;
     let previous = load(&directory);
@@ -256,7 +302,7 @@ pub(super) fn take(
         // stay, writing the new one fails, and the backup with it.
         remove_leftover(&path, Leftover::Backup);
         if let Some(bytes) = original {
-            write_private(&path, bytes).map_err(|_| backup_failed())?;
+            write_private(&path, bytes).map_err(|_| BackupFailed)?;
             baseline = Some(path);
         }
         record.files.insert(
@@ -277,16 +323,16 @@ pub(super) fn take(
         Ok(path) => path,
         Err(_) => {
             undo_baseline(&baseline);
-            return Err(backup_failed());
+            return Err(BackupFailed);
         }
     };
     if let Some(file) = record.files.get_mut(file_id) {
-        file.written = digest(edited);
+        file.written = edited.map_or_else(|| REMOVED.to_string(), digest);
     }
     if store(&directory, &record).is_err() {
         undo_baseline(&baseline);
         remove_leftover(&history, Leftover::Backup);
-        return Err(backup_failed());
+        return Err(BackupFailed);
     }
     Ok(Taken {
         directory,
@@ -307,32 +353,31 @@ pub(super) fn undo(taken: Taken) {
     remove_leftover(&taken.history, Leftover::Backup);
 }
 
-/// Whether the file at `path` differs from what Lithe last wrote.
+/// Whether the file at `path` differs from what Lithe last left there. A
+/// file that cannot be read counts as changed.
 fn modified(path: &Path, file: &FileRecord) -> bool {
     match real_file(path)
         .ok()
         .and_then(|real| read_bounded(&real, MAX_CONFIGURATION_FILE_BYTES).ok())
     {
-        Some(Some(bytes)) => digest(&bytes) != file.written,
-        _ => true,
+        Some(current) => !file.left(current.as_deref()),
+        None => true,
     }
 }
 
-/// The agent's backup as both reads report it, if it has one. `files` are
-/// the agent's files by backup ID (`AgentPaths::backed_up`).
+/// The agent's backup as both reads report it, if it has one. `path_of`
+/// turns a backup ID into the file's path (`AgentPaths::backup_path`).
 pub(super) fn status(
     config: &Config,
     agent_key: &str,
-    files: &[(String, PathBuf)],
+    path_of: &dyn Fn(&str) -> Option<PathBuf>,
 ) -> Option<Status> {
     let record = load(&agent_directory(config, agent_key))?;
     let saved_at_ms = record.files.values().map(|file| file.saved_at_ms).min()?;
-    let modified_since = record.files.iter().any(|(id, file)| {
-        files
-            .iter()
-            .find(|(declared, _)| declared == id)
-            .is_none_or(|(_, path)| modified(path, file))
-    });
+    let modified_since = record
+        .files
+        .iter()
+        .any(|(id, file)| path_of(id).is_none_or(|path| modified(&path, file)));
     Some(Status {
         saved_at_ms,
         modified_since,
@@ -349,14 +394,15 @@ pub(super) enum RestoreRefusal {
 /// Puts each backed-up file back as its baseline holds it, removing a file
 /// that did not exist, then forgets the backup. A file something else
 /// changed since Lithe's last write is put back only with `discard`. Each
-/// file's current bytes are kept in history first. `files` are the agent's
-/// files by backup ID. Once every check passed and before the first file is
-/// written, `before_write` gets the backup IDs about to be put back; when it
-/// fails, nothing is written. Answers how many files were restored.
+/// file's current bytes are kept in history first. `path_of` turns a backup
+/// ID into the file's path. Once every check passed and before the first
+/// file is written, `before_write` gets the backup IDs about to be put
+/// back; when it fails, nothing is written. Answers how many files were
+/// restored.
 pub(super) fn restore(
     config: &Config,
     agent_key: &str,
-    files: &[(String, PathBuf)],
+    path_of: &dyn Fn(&str) -> Option<PathBuf>,
     discard: bool,
     before_write: impl FnOnce(&[&str]) -> Result<(), CoreError>,
 ) -> Result<usize, RestoreRefusal> {
@@ -364,18 +410,11 @@ pub(super) fn restore(
     let record = load(&directory).ok_or(RestoreRefusal::NoBackup)?;
     let mut targets = Vec::with_capacity(record.files.len());
     for (id, file) in &record.files {
-        let (_, path) = files
-            .iter()
-            .find(|(declared, _)| declared == id)
-            .ok_or(RestoreRefusal::Failed)?;
-        let real = real_file(path).map_err(|_| RestoreRefusal::Failed)?;
+        let path = path_of(id).ok_or(RestoreRefusal::Failed)?;
+        let real = real_file(&path).map_err(|_| RestoreRefusal::Failed)?;
         let current = read_bounded(&real, MAX_CONFIGURATION_FILE_BYTES)
             .map_err(|_| RestoreRefusal::Failed)?;
-        if !discard
-            && current
-                .as_deref()
-                .is_none_or(|bytes| digest(bytes) != file.written)
-        {
+        if !discard && !file.left(current.as_deref()) {
             return Err(RestoreRefusal::ChangedSinceApply);
         }
         let baseline = if file.existed {
@@ -398,7 +437,12 @@ pub(super) fn restore(
     for (id, real, current, baseline) in &targets {
         keep_history(&directory, id, current.as_deref()).map_err(|_| RestoreRefusal::Failed)?;
         let put_back = match baseline {
-            Some(bytes) => write_replacing(real, bytes),
+            // A document file Lithe removed may have been its directory's
+            // last, and the directory removed since.
+            Some(bytes) => real
+                .parent()
+                .map_or(Ok(()), fs::create_dir_all)
+                .and_then(|()| write_replacing(real, bytes)),
             None => match fs::remove_file(real) {
                 Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
                 _ => Ok(()),
@@ -440,6 +484,68 @@ pub(super) fn restore_error(refusal_kind: &RestoreRefusal) -> CoreError {
 }
 
 // ---------------------------------------------------------------------------
+// Library skills.
+
+/// The key a library skill's backups are kept under, as an agent's are
+/// under its record key.
+pub(super) fn skill_key(name: &str) -> String {
+    format!("lithe:skill:{name}")
+}
+
+/// Puts the new version `fresh` of the library skill `name` in place of the
+/// directory `current`, which goes into the skill's backups as the version
+/// replaced, over the one an earlier reinstall left there. When `current`
+/// cannot go there nothing changes (`agentLibrary.backupFailed`); when
+/// `fresh` cannot then take its place, `current` is put back
+/// (`agentLibrary.writeFailed`).
+pub(super) fn replace_skill(
+    config: &Config,
+    name: &str,
+    current: &Path,
+    fresh: &Path,
+) -> Result<(), CoreError> {
+    let directory = agent_directory(config, &skill_key(name));
+    let map = |_| BackupFailed.library();
+    ensure_private_directory(&config.directory).map_err(map)?;
+    ensure_private_directory(&config.directory.join(BACKUPS_DIRECTORY)).map_err(map)?;
+    ensure_private_directory(&directory).map_err(map)?;
+    let replaced = directory.join(REPLACED_DIRECTORY);
+    // Should the older version stay, the rename below fails, and the
+    // reinstall with it.
+    remove_leftover(&replaced, Leftover::SkillBackup);
+    fs::rename(current, &replaced).map_err(|_| BackupFailed.library())?;
+    if lithe_platform::entries::rename_no_replace(fresh, current).is_err() {
+        if let Err(error) = fs::rename(&replaced, current) {
+            leftover_kept(Leftover::SkillReplaced, &error);
+        }
+        return Err(write_failed());
+    }
+    Ok(())
+}
+
+/// Undoes a [`replace_skill`] whose record could not be written: the new
+/// version goes back to `fresh` and the replaced one back to `current`.
+pub(super) fn put_back_skill(config: &Config, name: &str, current: &Path, fresh: &Path) {
+    let replaced = agent_directory(config, &skill_key(name)).join(REPLACED_DIRECTORY);
+    if let Err(error) = fs::rename(current, fresh) {
+        leftover_kept(Leftover::SkillImport, &error);
+        return;
+    }
+    if let Err(error) = fs::rename(&replaced, current) {
+        leftover_kept(Leftover::SkillReplaced, &error);
+    }
+}
+
+/// Removes every backup of the library skill `name`, once the skill is
+/// gone.
+pub(super) fn forget_skill(config: &Config, name: &str) {
+    remove_leftover(
+        &agent_directory(config, &skill_key(name)),
+        Leftover::SkillBackup,
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Command.
 
 /// `agentProviders.restore`'s payload.
@@ -460,7 +566,7 @@ impl Library {
     /// `discardLaterChanges`. Putting the instruction file back stops the
     /// agent following the library, answered as `unfollowed`.
     pub fn restore_backup(&self, runtime: &Runtime, payload: Value) -> Result<Value, CoreError> {
-        require_user()?;
+        require_user(user_action_required)?;
         let request: RestoreRequest = crate::decode(payload)?;
         let started = Instant::now();
         let agent = configurable_agent(runtime, &request.agent)?;
@@ -482,7 +588,7 @@ impl Library {
             restore(
                 &config,
                 &key,
-                &paths.backed_up(),
+                &|id| paths.backup_path(id),
                 request.discard_later_changes,
                 |restoring| {
                     // Lithe's text leaves the instruction file, so Core stops

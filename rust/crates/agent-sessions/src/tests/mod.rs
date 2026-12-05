@@ -6,6 +6,7 @@ mod pricing;
 mod stats;
 mod store;
 mod text;
+mod usage;
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -72,6 +73,12 @@ impl SessionParser for LinesParser {
             .and_then(|state| state.get("session"))
             .and_then(Value::as_str)
             .map(str::to_string);
+        // The last prompt line, which every later call names as its turn's
+        // prompt; kept across chunks as a parser keeps it in its state.
+        let mut prompt: Option<ByteRange> = chunk
+            .state
+            .and_then(|state| state.get("prompt"))
+            .and_then(|range| serde_json::from_value(range.clone()).ok());
         let mut output = ScanOutput::default();
         let mut position = chunk.offset;
         for line in chunk.bytes.split_inclusive(|byte| *byte == b'\n') {
@@ -114,6 +121,7 @@ impl SessionParser for LinesParser {
                 // Continues a session without describing it, as a file that
                 // carries on another file's session does.
                 Some("use") => session = Some(text("id").expect("session id")),
+                Some("prompt") => prompt = Some(range),
                 Some("call") => output.calls.push(CallRecord {
                     key: text("key").expect("call key"),
                     session_id: session.clone().expect("a session line first"),
@@ -137,12 +145,25 @@ impl SessionParser for LinesParser {
                     compaction: false,
                     request_id: None,
                     error_category: text("error"),
+                    account: text("account"),
+                    purpose: text("purpose"),
+                    cancelled: value.get("cancelled").and_then(Value::as_bool) == Some(true),
+                    tool_uses: number("toolUses"),
                     range: match value.get("badRange") {
                         Some(_) => ByteRange {
                             start: range.end + 10,
                             end: range.end + 20,
                         },
                         None => range,
+                    },
+                    // `badPrompt` names bytes after the call, which no prompt
+                    // of it can be.
+                    prompt_range: match value.get("badPrompt") {
+                        Some(_) => Some(ByteRange {
+                            start: range.end,
+                            end: range.end + 5,
+                        }),
+                        None => prompt,
                     },
                 }),
                 Some("text") => output.spans.push(IndexSpan {
@@ -163,7 +184,7 @@ impl SessionParser for LinesParser {
                 _ => {}
             }
         }
-        output.state = session.map(|session| json!({ "session": session }));
+        output.state = session.map(|session| json!({ "session": session, "prompt": prompt }));
         Ok(output)
     }
 }

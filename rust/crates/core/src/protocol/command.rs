@@ -248,6 +248,10 @@ pub enum AgentsCommand {
     WaitEvents,
     /// Reads or releases a bounded Agent conversation view.
     Projection,
+    /// Compares each installed agent CLI with the newest version its plugin
+    /// reports, with the update commands of the agents behind
+    /// (`agents.cliVersions`).
+    CliVersions,
     /// Opens the session record cache (`agentSessions.configure`).
     RecordsConfigure,
     /// Reads one agent's changed session files through its plugin (`agentSessions.sync`).
@@ -274,18 +278,63 @@ pub enum AgentsCommand {
     /// Lists a recorded session's subagents with their calls and usage
     /// (`agentSessions.subagents`).
     RecordsSubagents,
+    /// Reads the user's usage settings (`agentUsage.read`).
+    UsageRead,
+    /// Sets or removes the user's price of one model of an agent
+    /// (`agentUsage.setPrice`).
+    UsageSetPrice,
+    /// Sets or removes alert thresholds of an agent's rate-limit window
+    /// (`agentUsage.setAlert`).
+    UsageSetAlert,
+    /// Chooses the currency costs are shown in (`agentUsage.setCurrency`).
+    UsageSetCurrency,
+    /// Asks an agent's plugin for its current rate limits
+    /// (`agentUsage.refreshRateLimits`).
+    UsageRefreshRateLimits,
+    /// Asks an agent's plugin for exchange rates from US dollars
+    /// (`agentUsage.refreshExchangeRates`).
+    UsageRefreshExchangeRates,
+    /// Reads the kept readings of an agent's rate-limit windows
+    /// (`agentUsage.rateLimitHistory`).
+    UsageRateLimitHistory,
     /// Opens the agent library directory (`agentLibrary.configure`).
     LibraryConfigure,
     /// Reads the library and what each agent's configuration holds (`agentLibrary.read`).
     LibraryRead,
     /// Saves the library if it is unchanged since it was read (`agentLibrary.save`).
     LibrarySave,
+    /// Reads the MCP servers a pasted text describes, without saving them
+    /// (`agentLibrary.parseServers`).
+    LibraryParseServers,
     /// Applies one library change to one agent's configuration (`agentLibrary.apply`).
     LibraryApply,
+    /// Makes a library skill with front matter (`agentLibrary.createSkill`).
+    LibraryCreateSkill,
+    /// Reads a library skill's `SKILL.md` whole with its revision and lists
+    /// its other files (`agentLibrary.readSkill`).
+    LibraryReadSkill,
+    /// Replaces a library skill's `SKILL.md` if it is still at the revision
+    /// read (`agentLibrary.writeSkill`).
+    LibraryWriteSkill,
     /// Copies a skill into the library (`agentLibrary.importSkill`).
     LibraryImportSkill,
+    /// Compares library skills with the folders they were installed from
+    /// (`agentLibrary.checkSkillSources`).
+    LibraryCheckSkillSources,
+    /// Copies a library skill again from the folder it was installed from
+    /// (`agentLibrary.reinstallSkill`).
+    LibraryReinstallSkill,
     /// Removes a library skill and its links (`agentLibrary.removeSkill`).
     LibraryRemoveSkill,
+    /// Starts or reaches a library MCP server and lists its tools
+    /// (`agentLibrary.checkServer`).
+    LibraryCheckServer,
+    /// Lists the processes that run library MCP servers
+    /// (`agentLibrary.serverProcesses`).
+    LibraryServerProcesses,
+    /// Ends a process that runs a library MCP server, with its descendants
+    /// (`agentLibrary.endServerProcess`).
+    LibraryEndServerProcess,
     /// Reads each agent's model, providers and profiles (`agentProviders.read`).
     ProvidersRead,
     /// Applies one declared model or provider change (`agentProviders.apply`).
@@ -300,6 +349,27 @@ pub enum AgentsCommand {
     /// Applies an agent's model switches and selection as one group
     /// (`agentProviders.applyModelSettings`).
     ProvidersApplyModelSettings,
+    /// Lists the saved plans (`agentPlans.list`).
+    PlansList,
+    /// Keeps every agent's model and library switches as a plan
+    /// (`agentPlans.capture`).
+    PlansCapture,
+    /// Renames a plan and replaces its icon (`agentPlans.update`).
+    PlansUpdate,
+    /// Deletes a plan (`agentPlans.delete`).
+    PlansDelete,
+    /// Answers what applying a plan would change (`agentPlans.preview`).
+    PlansPreview,
+    /// Applies a plan as it was previewed (`agentPlans.apply`).
+    PlansApply,
+    /// Answers which plans the agents are as now (`agentPlans.current`).
+    PlansCurrent,
+    /// Lists the models one provider serves, through the agent's plugin
+    /// (`agentProviders.fetchModels`).
+    ProvidersFetchModels,
+    /// Sends one provider the smallest request of its protocol, through the
+    /// agent's plugin (`agentProviders.testConnection`).
+    ProvidersTestConnection,
 }
 
 impl AgentsCommand {
@@ -319,6 +389,7 @@ impl AgentsCommand {
             Self::Close => "agents.close",
             Self::WaitEvents => "agents.waitEvents",
             Self::Projection => "agents.projection",
+            Self::CliVersions => "agents.cliVersions",
             Self::RecordsConfigure => "agentSessions.configure",
             Self::RecordsSync => "agentSessions.sync",
             Self::RecordsForget => "agentSessions.forget",
@@ -331,18 +402,43 @@ impl AgentsCommand {
             Self::RecordsResume => "agentSessions.resume",
             Self::RecordsExport => "agentSessions.export",
             Self::RecordsSubagents => "agentSessions.subagents",
+            Self::UsageRead => "agentUsage.read",
+            Self::UsageSetPrice => "agentUsage.setPrice",
+            Self::UsageSetAlert => "agentUsage.setAlert",
+            Self::UsageSetCurrency => "agentUsage.setCurrency",
+            Self::UsageRefreshRateLimits => "agentUsage.refreshRateLimits",
+            Self::UsageRefreshExchangeRates => "agentUsage.refreshExchangeRates",
+            Self::UsageRateLimitHistory => "agentUsage.rateLimitHistory",
             Self::LibraryConfigure => "agentLibrary.configure",
             Self::LibraryRead => "agentLibrary.read",
             Self::LibrarySave => "agentLibrary.save",
+            Self::LibraryParseServers => "agentLibrary.parseServers",
             Self::LibraryApply => "agentLibrary.apply",
+            Self::LibraryCreateSkill => "agentLibrary.createSkill",
+            Self::LibraryReadSkill => "agentLibrary.readSkill",
+            Self::LibraryWriteSkill => "agentLibrary.writeSkill",
             Self::LibraryImportSkill => "agentLibrary.importSkill",
+            Self::LibraryCheckSkillSources => "agentLibrary.checkSkillSources",
+            Self::LibraryReinstallSkill => "agentLibrary.reinstallSkill",
             Self::LibraryRemoveSkill => "agentLibrary.removeSkill",
+            Self::LibraryCheckServer => "agentLibrary.checkServer",
+            Self::LibraryServerProcesses => "agentLibrary.serverProcesses",
+            Self::LibraryEndServerProcess => "agentLibrary.endServerProcess",
             Self::ProvidersRead => "agentProviders.read",
             Self::ProvidersApply => "agentProviders.apply",
             Self::ProvidersRestore => "agentProviders.restore",
             Self::ProvidersShowModels => "agentProviders.showModels",
             Self::ProvidersReadModelSettings => "agentProviders.readModelSettings",
             Self::ProvidersApplyModelSettings => "agentProviders.applyModelSettings",
+            Self::PlansList => "agentPlans.list",
+            Self::PlansCapture => "agentPlans.capture",
+            Self::PlansUpdate => "agentPlans.update",
+            Self::PlansDelete => "agentPlans.delete",
+            Self::PlansPreview => "agentPlans.preview",
+            Self::PlansApply => "agentPlans.apply",
+            Self::PlansCurrent => "agentPlans.current",
+            Self::ProvidersFetchModels => "agentProviders.fetchModels",
+            Self::ProvidersTestConnection => "agentProviders.testConnection",
         }
     }
 }
@@ -1348,6 +1444,7 @@ impl CoreCommand {
             "agents.close" => Some(Self::Agents(AgentsCommand::Close)),
             "agents.waitEvents" => Some(Self::Agents(AgentsCommand::WaitEvents)),
             "agents.projection" => Some(Self::Agents(AgentsCommand::Projection)),
+            "agents.cliVersions" => Some(Self::Agents(AgentsCommand::CliVersions)),
             "agentSessions.configure" => Some(Self::Agents(AgentsCommand::RecordsConfigure)),
             "agentSessions.sync" => Some(Self::Agents(AgentsCommand::RecordsSync)),
             "agentSessions.forget" => Some(Self::Agents(AgentsCommand::RecordsForget)),
@@ -1360,12 +1457,42 @@ impl CoreCommand {
             "agentSessions.resume" => Some(Self::Agents(AgentsCommand::RecordsResume)),
             "agentSessions.export" => Some(Self::Agents(AgentsCommand::RecordsExport)),
             "agentSessions.subagents" => Some(Self::Agents(AgentsCommand::RecordsSubagents)),
+            "agentUsage.read" => Some(Self::Agents(AgentsCommand::UsageRead)),
+            "agentUsage.setPrice" => Some(Self::Agents(AgentsCommand::UsageSetPrice)),
+            "agentUsage.setAlert" => Some(Self::Agents(AgentsCommand::UsageSetAlert)),
+            "agentUsage.setCurrency" => Some(Self::Agents(AgentsCommand::UsageSetCurrency)),
+            "agentUsage.refreshRateLimits" => {
+                Some(Self::Agents(AgentsCommand::UsageRefreshRateLimits))
+            }
+            "agentUsage.refreshExchangeRates" => {
+                Some(Self::Agents(AgentsCommand::UsageRefreshExchangeRates))
+            }
+            "agentUsage.rateLimitHistory" => {
+                Some(Self::Agents(AgentsCommand::UsageRateLimitHistory))
+            }
             "agentLibrary.configure" => Some(Self::Agents(AgentsCommand::LibraryConfigure)),
             "agentLibrary.read" => Some(Self::Agents(AgentsCommand::LibraryRead)),
             "agentLibrary.save" => Some(Self::Agents(AgentsCommand::LibrarySave)),
+            "agentLibrary.parseServers" => Some(Self::Agents(AgentsCommand::LibraryParseServers)),
             "agentLibrary.apply" => Some(Self::Agents(AgentsCommand::LibraryApply)),
+            "agentLibrary.createSkill" => Some(Self::Agents(AgentsCommand::LibraryCreateSkill)),
+            "agentLibrary.readSkill" => Some(Self::Agents(AgentsCommand::LibraryReadSkill)),
+            "agentLibrary.writeSkill" => Some(Self::Agents(AgentsCommand::LibraryWriteSkill)),
             "agentLibrary.importSkill" => Some(Self::Agents(AgentsCommand::LibraryImportSkill)),
+            "agentLibrary.checkSkillSources" => {
+                Some(Self::Agents(AgentsCommand::LibraryCheckSkillSources))
+            }
+            "agentLibrary.reinstallSkill" => {
+                Some(Self::Agents(AgentsCommand::LibraryReinstallSkill))
+            }
             "agentLibrary.removeSkill" => Some(Self::Agents(AgentsCommand::LibraryRemoveSkill)),
+            "agentLibrary.checkServer" => Some(Self::Agents(AgentsCommand::LibraryCheckServer)),
+            "agentLibrary.serverProcesses" => {
+                Some(Self::Agents(AgentsCommand::LibraryServerProcesses))
+            }
+            "agentLibrary.endServerProcess" => {
+                Some(Self::Agents(AgentsCommand::LibraryEndServerProcess))
+            }
             "agentProviders.read" => Some(Self::Agents(AgentsCommand::ProvidersRead)),
             "agentProviders.apply" => Some(Self::Agents(AgentsCommand::ProvidersApply)),
             "agentProviders.restore" => Some(Self::Agents(AgentsCommand::ProvidersRestore)),
@@ -1375,6 +1502,17 @@ impl CoreCommand {
             }
             "agentProviders.applyModelSettings" => {
                 Some(Self::Agents(AgentsCommand::ProvidersApplyModelSettings))
+            }
+            "agentPlans.list" => Some(Self::Agents(AgentsCommand::PlansList)),
+            "agentPlans.capture" => Some(Self::Agents(AgentsCommand::PlansCapture)),
+            "agentPlans.update" => Some(Self::Agents(AgentsCommand::PlansUpdate)),
+            "agentPlans.delete" => Some(Self::Agents(AgentsCommand::PlansDelete)),
+            "agentPlans.preview" => Some(Self::Agents(AgentsCommand::PlansPreview)),
+            "agentPlans.apply" => Some(Self::Agents(AgentsCommand::PlansApply)),
+            "agentPlans.current" => Some(Self::Agents(AgentsCommand::PlansCurrent)),
+            "agentProviders.fetchModels" => Some(Self::Agents(AgentsCommand::ProvidersFetchModels)),
+            "agentProviders.testConnection" => {
+                Some(Self::Agents(AgentsCommand::ProvidersTestConnection))
             }
             "plugins.declarative.validate" => {
                 Some(Self::Plugins(PluginsCommand::DeclarativeValidate))
